@@ -4,7 +4,7 @@ Generated from the Windows dependency graph in Cargo.lock with cargo-about. See 
 
 ## Apache License 2.0
 
-`dpi 0.1.2`, `tao 0.37.2`
+`dpi 0.1.2`, `tao 0.38.0`
 
 ```text
 Apache License
@@ -454,7 +454,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-`bitflags 2.13.2`, `log 0.4.35`, `regex-automata 0.4.18`, `regex-syntax 0.8.11`, `regex 1.13.1`
+`bitflags 2.13.2`, `log 0.4.35`, `regex-automata 0.4.19`, `regex-syntax 0.8.12`, `regex 1.13.2`
 
 ```text
 Copyright (c) 2014 The Rust Project Developers
@@ -520,7 +520,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-`hashbrown 0.17.1`
+`hashbrown 0.17.2`
 
 ```text
 Copyright (c) 2016 Amanieu d'Antras
@@ -784,7 +784,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-`bytes 1.12.1`
+`bytes 1.12.2`
 
 ```text
 Copyright (c) 2018 Carl Lerche
@@ -817,7 +817,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-`smallvec 1.16.5`
+`smallvec 1.16.6`
 
 ```text
 Copyright (c) 2018 The Servo Project Developers
@@ -904,7 +904,7 @@ SOFTWARE.
 
 ## MIT License
 
-`serde_spanned 1.1.3`, `toml 1.2.1+spec-1.1.0`, `toml_datetime 1.1.3+spec-1.1.0`, `toml_edit 0.25.19+spec-1.1.0`, `toml_parser 1.1.5+spec-1.1.0`, `toml_writer 1.2.0+spec-1.1.0`
+`serde_spanned 1.1.3`, `toml 1.2.3+spec-1.1.0`, `toml_datetime 1.1.3+spec-1.1.0`, `toml_edit 0.25.21+spec-1.1.0`, `toml_parser 1.1.7+spec-1.1.0`, `toml_writer 1.2.0+spec-1.1.0`
 
 ```text
 Copyright (c) Individual contributors
@@ -1157,7 +1157,7 @@ SOFTWARE.
 
 ## MIT License
 
-`wry 0.57.2`
+`wry 0.58.2`
 
 ```text
 MIT License
@@ -1186,7 +1186,7 @@ SOFTWARE.
 
 ## MIT License
 
-`dpi 0.1.2`, `taffy 0.15.1`, `webview2-com-macros 0.8.1`, `webview2-com-sys 0.39.1`, `webview2-com 0.39.1`, `windows-collections 0.3.2`, `windows-core 0.62.2`, `windows-future 0.3.2`, `windows-implement 0.60.2`, `windows-interface 0.59.3`, `windows-link 0.2.1`, `windows-numerics 0.3.1`, `windows-result 0.4.1`, `windows-strings 0.5.1`, `windows-threading 0.2.1`, `windows-version 0.1.7`, `windows 0.62.2`
+`dpi 0.1.2`, `taffy 0.16.0`, `webview2-com-macros 0.8.1`, `webview2-com-sys 0.39.1`, `webview2-com 0.39.1`, `windows-collections 0.3.2`, `windows-core 0.62.2`, `windows-future 0.3.2`, `windows-implement 0.60.2`, `windows-interface 0.59.3`, `windows-link 0.100.0`, `windows-link 0.2.1`, `windows-numerics 0.3.1`, `windows-registry 0.100.0`, `windows-result 0.100.0`, `windows-result 0.4.1`, `windows-strings 0.100.0`, `windows-strings 0.5.1`, `windows-threading 0.2.1`, `windows-version 0.1.7`, `windows 0.62.2`
 
 ```text
 MIT License
@@ -1212,7 +1212,37 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-`anyhow 1.0.104`, `displaydoc 0.2.7`, `dyn-clone 1.0.20`, `itoa 1.0.19`, `proc-macro2 1.0.107`, `quote 1.0.47`, `ref-cast-impl 1.0.27`, `ref-cast 1.0.27`, `serde 1.0.229`, `serde_core 1.0.229`, `serde_derive 1.0.229`, `serde_derive_internals 0.30.0`, `serde_json 1.0.154`, `syn 2.0.119`, `syn 3.0.10`, `thiserror-impl 2.0.21`, `thiserror 2.0.21`, `unicode-ident 1.0.27`, `zmij 1.0.23`
+`rustc-hash 2.1.3`
+
+```text
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+## MIT License
+
+`anyhow 1.0.105`, `displaydoc 0.2.7`, `dyn-clone 1.0.20`, `itoa 1.0.19`, `proc-macro2 1.0.107`, `quote 1.0.47`, `ref-cast-impl 1.0.27`, `ref-cast 1.0.27`, `serde 1.0.229`, `serde_core 1.0.229`, `serde_derive 1.0.229`, `serde_derive_internals 0.30.0`, `serde_json 1.0.154`, `syn 2.0.119`, `syn 3.0.10`, `thiserror-impl 2.0.21`, `thiserror 2.0.21`, `unicode-ident 1.0.27`, `zmij 1.0.23`
 
 ```text
 Permission is hereby granted, free of charge, to any

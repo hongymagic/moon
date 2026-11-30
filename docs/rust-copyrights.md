@@ -32,7 +32,7 @@ MIT License
 
 ## Taffy
 
-[Upstream source](https://github.com/DioxusLabs/taffy/blob/0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a/LICENSE)
+[Upstream source](https://github.com/DioxusLabs/taffy/blob/497de49c200daee81a18ce627bec98d5340ae57a/LICENSE)
 
 ```text
 MIT License

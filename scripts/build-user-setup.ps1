@@ -40,6 +40,9 @@ try {
     foreach ($notice in 'Symbols-LICENSE.txt','Symbols-NOTICES.txt') {
         Copy-PackageFile (Join-Path $root "crates/moon-win/assets/$notice") (Join-Path $payload "licenses/$notice")
     }
+    foreach ($notice in 'rust-licenses.md','rust-copyrights.md','webview2-notices.md','third-party-notices.md') {
+        Copy-PackageFile (Join-Path $root "docs/$notice") (Join-Path $payload "licenses/$notice")
+    }
     Copy-PackageFile (Get-Item -LiteralPath $RustLibraryNotices).FullName (Join-Path $payload 'licenses/Rust-library.html')
     $parts = @($Version -split '[.-]' | ForEach-Object { [uint16]$_ })
     if ($parts.Count -eq 3) { $parts += 0 }
