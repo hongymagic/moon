@@ -582,9 +582,10 @@ try {
         throw "Reload error omitted the file, line, invalid field or expected spelling: $reloadError"
     }
     if ((Invoke-Moon query config).gaps.inner -ne $beforeGap) { throw 'Invalid configuration replaced the last good configuration' }
-    [IO.File]::WriteAllText($configFile, "config-version=1`n[gaps]`ninner=24`n", $utf8)
+    $newGap = $beforeGap + 4
+    [IO.File]::WriteAllText($configFile, "config-version=1`n[gaps]`ninner=$newGap`n", $utf8)
     $null = Invoke-Moon reload
-    Wait-Until -Description 'valid reload changes gaps' -Condition { (Invoke-Moon query config).gaps.inner -eq 24 }
+    Wait-Until -Description 'valid reload changes gaps' -Condition { (Invoke-Moon query config).gaps.inner -eq $newGap }
     Assert-Placements
     Record-Pass 'invalid reload preserves state and valid reload applies'
 

@@ -37,7 +37,7 @@ try {
     }
     Copy-PackageFile (Join-Path $root 'LICENSE') (Join-Path $payload 'LICENSE')
     Copy-PackageFile (Join-Path $root 'crates/moon-win/assets/icons/moon.ico') (Join-Path $payload 'moon.ico')
-    foreach ($notice in 'Symbols-LICENSE.txt','Symbols-NOTICES.txt') {
+    foreach ($notice in 'JetBrainsMono-OFL.txt','Symbols-LICENSE.txt','Symbols-NOTICES.txt') {
         Copy-PackageFile (Join-Path $root "crates/moon-win/assets/$notice") (Join-Path $payload "licenses/$notice")
     }
     foreach ($notice in 'rust-licenses.md','rust-copyrights.md','webview2-notices.md','third-party-notices.md') {

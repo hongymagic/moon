@@ -39,7 +39,7 @@ public static class MoonSettingsValidation {
 $configDirectory=Join-Path $env:LOCALAPPDATA 'moon-dev\settings-ui-fixtures'
 [void][IO.Directory]::CreateDirectory($configDirectory)
 $config=Join-Path $configDirectory ('settings-'+[guid]::NewGuid().ToString('N')+'.toml')
-$original="# Owned native settings validation`r`nconfig-version = 1`r`n[bar]`r`nenabled = false`r`n[borders]`r`nenabled = false`r`n"
+$original="# Owned native settings validation`r`nconfig-version = 1`r`n[gaps]`r`ninner = 16`r`n[bar]`r`nenabled = false`r`n[borders]`r`nenabled = false`r`n"
 [IO.File]::WriteAllText($config,$original,[Text.UTF8Encoding]::new($false))
 $process=$null;$daemon=$null;$failure=$null;$cleanupErrors=[Collections.Generic.List[string]]::new()
 $journal=Join-Path $env:LOCALAPPDATA ('moon\journal-v1-session'+[Diagnostics.Process]::GetCurrentProcess().SessionId+'.json')

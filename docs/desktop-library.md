@@ -1,5 +1,26 @@
 # Desktop profiles and themes
 
+New installations start with **Moon Default**. It uses ten numbered workspaces with
+colored icons, a dark Mica bar, 24-pixel inner gaps and 32-pixel outer gaps at
+100% scaling. To restore the shipped layout and appearance, choose **Workspaces →
+Saved setups → Apply Moon Default**, then **Save changes**.
+
+Moon assigns new windows to these workspaces when the destination name exists.
+
+| Workspace | Apps |
+| --- | --- |
+| 1 | Arc |
+| 2 | Windows Terminal |
+| 3 | Visual Studio Code, Cursor, OpenCode |
+| 4 | Visual Studio Code Insiders, Antigravity |
+| 8 | Apple Music |
+| 9 | Windows Settings, Microsoft Store, Control Panel |
+| 10 | Processes matching `ChatGPT` or `claude` |
+
+Personal app rules run after the built-in assignments. If you rename or remove
+a destination workspace, Moon skips its built-in assignment. Personal rules
+that refer to that workspace need a new destination.
+
 Open **Appearance → Theme gallery** to try **Linen**, **Slate** or **Forest**, or
 save the appearance in your current draft with **Save your theme**. Each built-in
 theme includes light and dark palettes and follows the Windows colour setting.
@@ -23,9 +44,10 @@ workspace still named by one of your personal rules, and a theme cannot require
 borders wider than your current gaps.
 
 Names are unique within each kind, ignoring case. Replacing a saved item requires
-the explicit replacement checkbox. Built-in themes are read-only; save a copy
-under a different name to customise one. Removing a library item leaves the
-current draft and saved desktop settings intact.
+the explicit replacement checkbox. To customise a built-in theme or profile,
+save a copy with a new name. An existing personal profile named Moon Default
+keeps its name and contents on upgrade. Renaming it reveals the built-in profile.
+Removing a library item leaves the current draft and saved desktop settings intact.
 
 ## Import and export
 

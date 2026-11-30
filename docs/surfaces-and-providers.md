@@ -8,10 +8,11 @@ scenes do not redraw. GPU device loss recreates the graphics resources once and
 reports any subsequent failure to the daemon.
 
 DirectComposition surfaces retain the composited image without an animation
-loop. Only drawing updates acquire a DXGI render target. Font bytes are embedded
-and loaded through a private in-memory DirectWrite collection, so icon glyphs do
-not depend on the user's installed fonts. The asset source, pinned release,
-checksum and MIT license are in `crates/moon-win/assets/`.
+loop. Only drawing updates acquire a DXGI render target. A private in-memory
+DirectWrite collection supplies JetBrainsMono Nerd Font for default bar text
+and Symbols Nerd Font for icon glyphs. Other configured text families use the
+Windows font collection. The [font assets](../crates/moon-win/assets/README.md)
+list the pinned release, checksums and licenses.
 
 Each monitor has one layered underlay HWND and one reusable border atlas.
 Long edge strips are split into slices no longer than 1,024 pixels, with vertical

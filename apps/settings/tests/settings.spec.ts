@@ -135,24 +135,36 @@ function desktopFixture() {
   };
 }
 function libraryFixture() {
+  const themes = ["Linen", "Slate", "Forest"].map((name) => ({
+    kind: "theme",
+    name,
+    builtin: true,
+    values: {
+      theme: "system",
+      palette: {
+        terracotta: "#4d7056",
+        base: "#202020",
+        surface0: "#303030",
+        text: "#ffffff",
+      },
+      "light-palette": { terracotta: "#4d7056" },
+      bar: { background: "base" },
+    } as Record<string, unknown>,
+  }));
   return {
     source: "library-v1" as string | null,
-    entries: ["Linen", "Slate", "Forest"].map((name) => ({
-      kind: "theme",
-      name,
-      builtin: true,
-      values: {
-        theme: "system",
-        palette: {
-          terracotta: "#4d7056",
-          base: "#202020",
-          surface0: "#303030",
-          text: "#ffffff",
-        },
-        "light-palette": { terracotta: "#4d7056" },
-        bar: { background: "base" },
-      } as Record<string, unknown>,
-    })),
+    entries: [
+      ...themes,
+      {
+        kind: "profile",
+        name: "Moon Default",
+        builtin: true,
+        values: {
+          appearance: { palette: defaults.palette },
+          workspaces: defaults.workspaces,
+        } as Record<string, unknown>,
+      },
+    ],
   };
 }
 
@@ -471,6 +483,7 @@ async function open(
         "styles.css",
         "moon.svg",
         "moon-symbols.ttf",
+        "moon-bar.ttf",
       ].includes(file)
     ) {
       await route.abort();
@@ -776,13 +789,13 @@ for (const kind of ["validation", "conflict"])
           : "Inner gap is smaller than the border width.",
       help: "Reload or correct the draft before saving.",
     };
-    await change(page, "Inner gap", "24");
+    await change(page, "Inner gap", "28");
     await page
       .getByRole("button", { name: "Save changes", exact: true })
       .click();
     await expect(page.getByRole("alert")).toContainText(host.error.message);
     await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue(
-      "24",
+      "28",
     );
     await expect(
       page.getByRole("button", { name: "Save changes", exact: true }),
@@ -861,9 +874,9 @@ test("saving makes the draft inert and returns to the saved state", async ({
   });
   host.config = {
     ...structuredClone(defaults),
-    gaps: { inner: 24, outer: 32 },
+    gaps: { inner: 28, outer: 32 },
   };
-  await change(page, "Inner gap", "24");
+  await change(page, "Inner gap", "28");
   await page.clock.install();
   await page.keyboard.press("Control+s");
   await expect.poll(() => saveCalls(host).length).toBe(1);
@@ -874,7 +887,7 @@ test("saving makes the draft inert and returns to the saved state", async ({
   ).toBeDisabled();
   release();
   await expect(page.locator(".page")).not.toHaveAttribute("inert", "");
-  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("24");
+  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("28");
   await expect(
     page.getByRole("button", { name: "Save changes", exact: true }),
   ).toBeDisabled();
@@ -944,7 +957,7 @@ test("conflict reload requires confirmation and replaces the draft only after ac
     message: "The configuration changed after these settings were opened.",
     help: "Reload settings before saving.",
   };
-  await change(page, "Inner gap", "24");
+  await change(page, "Inner gap", "28");
   await page.getByRole("button", { name: "Save changes", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText(host.error.message);
   host.config = {
@@ -953,7 +966,7 @@ test("conflict reload requires confirmation and replaces the draft only after ac
   };
   await page.getByRole("button", { name: "Reload", exact: true }).click();
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
-  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("24");
+  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("28");
   expect(host.calls.filter((call) => call.method === "load")).toHaveLength(1);
   await page.getByRole("button", { name: "Reload", exact: true }).click();
   await page
@@ -988,7 +1001,7 @@ test("reload keeps the draft inert until the requested file has arrived", async 
 }) => {
   const host = await open(page);
   let release!: () => void;
-  await change(page, "Inner gap", "24");
+  await change(page, "Inner gap", "28");
   host.loadGate = new Promise<void>((resolve) => {
     release = resolve;
   });
@@ -1000,10 +1013,12 @@ test("reload keeps the draft inert until the requested file has arrived", async 
   await expect(
     page.getByRole("button", { name: "Reload", exact: true }),
   ).toBeDisabled();
-  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("24");
+  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("28");
   release();
   await expect(page.locator(".page")).not.toHaveAttribute("inert", "");
-  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("16");
+  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue(
+    String(defaults.gaps.inner),
+  );
 });
 
 test("polish: confirmation owns shortcuts and repeated close requests", async ({
@@ -1011,7 +1026,7 @@ test("polish: confirmation owns shortcuts and repeated close requests", async ({
 }) => {
   const host = await open(page);
   const field = page.getByLabel("Inner gap", { exact: true });
-  await field.fill("24");
+  await field.fill("28");
   const close = () =>
     page.evaluate(() =>
       (
@@ -1042,7 +1057,7 @@ test("polish: save failure receives focus after the editor becomes available", a
     message: "Another editor changed this file.",
     help: "Reload before saving.",
   };
-  await change(page, "Inner gap", "24");
+  await change(page, "Inner gap", "28");
   await page.getByRole("button", { name: "Save changes", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText(host.error.message);
   await expect(page.getByRole("alert")).toBeFocused();
@@ -1070,7 +1085,7 @@ test("polish: review errors returns to an invalid field with its explanation", a
           ?.textContent,
     ),
   ).toMatch(/fill|value|number/i);
-  await field.fill("24");
+  await field.fill("28");
   await expect(
     page.getByRole("button", { name: "Review errors", exact: true }),
   ).toHaveCount(0);
@@ -1165,16 +1180,16 @@ test("polish: keyboard save returns focus to the edited field", async ({
   const host = await open(page);
   host.config = {
     ...structuredClone(defaults),
-    gaps: { inner: 24, outer: 32 },
+    gaps: { inner: 28, outer: 32 },
   };
   const field = page.getByLabel("Inner gap", { exact: true });
-  await field.fill("24");
+  await field.fill("28");
   await page.keyboard.press("Control+s");
   await expect(
     page.getByText("All changes saved", { exact: true }),
   ).toBeVisible();
   await expect(field).toBeFocused();
-  await expect(field).toHaveValue("24");
+  await expect(field).toHaveValue("28");
 });
 
 test("polish: preview shows both gradient colors and follows system theme changes", async ({
@@ -1336,7 +1351,7 @@ test("polish: navigating during save does not focus an unrelated field", async (
   host.saveGate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await page.getByLabel("Inner gap", { exact: true }).fill("24");
+  await page.getByLabel("Inner gap", { exact: true }).fill("28");
   await page.keyboard.press("Control+s");
   await expect.poll(() => saveCalls(host).length).toBe(1);
   await page
@@ -1357,7 +1372,7 @@ test("polish: a 200 percent reflow viewport keeps navigation and saving reachabl
   const gap = page.getByLabel("Inner gap", { exact: true });
   await gap.focus();
   await expect(gap).toBeInViewport();
-  await gap.fill("24");
+  await gap.fill("28");
   await page.screenshot({
     animations: "disabled",
     path: "../../target/settings-polish/reflow-200-percent-field.png",
@@ -1489,7 +1504,7 @@ test("live help: refresh reflects paused mode and reconnects without discarding 
   page,
 }) => {
   const host = await open(page);
-  await change(page, "Inner gap", "24");
+  await change(page, "Inner gap", "28");
   await navigate(page, "Shortcuts");
   host.shortcuts = {
     hook_enabled: true,
@@ -1528,7 +1543,7 @@ test("live help: refresh reflects paused mode and reconnects without discarding 
     page.getByRole("list", { name: "Available shortcuts" }),
   ).toBeVisible();
   await navigate(page, "General");
-  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("24");
+  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("28");
   await expect(
     page.getByRole("button", { name: "Save changes", exact: true }),
   ).toBeEnabled();
@@ -1648,7 +1663,7 @@ test("saved state persists through navigation and rechecks application without c
     message:
       "Saved and loaded by Moon. Latest Moon error: Monitor Office is unavailable.",
   };
-  await change(page, "Inner gap", "24");
+  await change(page, "Inner gap", "28");
   await page.getByRole("button", { name: "Save changes", exact: true }).click();
   await expect(page.locator(".application-state")).toContainText(
     "Monitor Office is unavailable.",
@@ -1718,7 +1733,7 @@ test("current desktop help refreshes on page return and native activation while 
   page,
 }) => {
   const host = await open(page);
-  await change(page, "Inner gap", "24");
+  await change(page, "Inner gap", "28");
   await navigate(page, "Shortcuts");
   await expect(page.getByText(/Mode: default/)).toBeVisible();
   await navigate(page, "Appearance");
@@ -1762,7 +1777,7 @@ test("current desktop help refreshes on page return and native activation while 
   await expect(
     page.getByText("Current workspace: Research", { exact: true }),
   ).toBeVisible();
-  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("24");
+  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("28");
   expect(saveCalls(host)).toHaveLength(0);
 });
 
@@ -2006,6 +2021,14 @@ test("Profiles use source tokens, apply to draft, rename and confirm removal", a
 }) => {
   const host = await open(page);
   await page.getByRole("button", { name: "Workspaces", exact: true }).click();
+  const builtIn = page
+    .locator(".library-card")
+    .filter({ hasText: "Moon Default" });
+  await expect(
+    builtIn.getByRole("button", { name: "Apply Moon Default" }),
+  ).toBeEnabled();
+  await expect(builtIn).toContainText("10 workspaces · included with Moon");
+  await expect(builtIn.getByRole("button", { name: "Remove" })).toHaveCount(0);
   await page.getByRole("button", { name: "Save this setup" }).click();
   await page.getByRole("textbox", { name: "Saved item name" }).fill("Desk");
   await page.getByRole("button", { name: "Save to library" }).click();
@@ -2821,7 +2844,7 @@ test("startup preference changes immediately without saving or discarding the de
   page,
 }) => {
   const host = await open(page);
-  await change(page, "Inner gap", "24");
+  await change(page, "Inner gap", "28");
   let release!: () => void;
   host.startupGate = new Promise<void>((resolve) => {
     release = resolve;
@@ -2839,11 +2862,11 @@ test("startup preference changes immediately without saving or discarding the de
   release();
   await expect(startup).toBeEnabled();
   await expect(startup).not.toBeChecked();
-  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("24");
+  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("28");
   await page.getByRole("button", { name: "Save changes", exact: true }).click();
   await expect.poll(() => saveCalls(host).length).toBe(1);
   expect(saveCalls(host)[0]!.params.edits).toEqual([
-    { op: "set", path: ["gaps", "inner"], value: 24 },
+    { op: "set", path: ["gaps", "inner"], value: 28 },
   ]);
   expect(host.calls.some((call) => call.method.startsWith("location-"))).toBe(
     false,
@@ -3056,6 +3079,32 @@ test("workspace icon picker loads the bundled font and preserves unrelated works
   expect(saveCalls(host)[0]!.params.edits).toEqual([
     { op: "set", path: ["workspaces", 0, "icon"], value: "\uf121" },
   ]);
+});
+
+test("the appearance preview uses the shipped bar font and default workspace icons", async ({
+  page,
+}) => {
+  await open(page);
+  const font = page.waitForResponse((response) =>
+    response.url().endsWith("/moon-bar.ttf"),
+  );
+  await navigate(page, "Appearance");
+  expect((await font).ok()).toBe(true);
+  const bar = page.locator(".mini-bar");
+  for (const workspace of defaults.workspaces.slice(0, 4)) {
+    await expect(bar.locator(`[title="${workspace.name}"]`)).toHaveText(
+      workspace.icon,
+    );
+  }
+  expect(
+    await bar.evaluate(async (element) => {
+      await document.fonts.ready;
+      return [
+        getComputedStyle(element).fontFamily,
+        document.fonts.check('14px "JetBrainsMono Nerd Font"'),
+      ];
+    }),
+  ).toEqual([expect.stringContaining("JetBrainsMono"), true]);
 });
 
 test("common app rules use behavior and workspace choices while custom rules remain untouched", async ({

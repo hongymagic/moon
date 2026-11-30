@@ -13,3 +13,7 @@ await copyFile(
   "../../crates/moon-win/assets/SymbolsNerdFont-Regular.ttf",
   "dist/moon-symbols.ttf",
 );
+await copyFile(
+  "../../crates/moon-win/assets/JetBrainsMonoNerdFont-Regular.ttf",
+  "dist/moon-bar.ttf",
+);

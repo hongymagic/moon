@@ -47,7 +47,8 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 const APPBAR_MESSAGE: u32 = WM_APP + 41;
 const TRAY_MESSAGE: u32 = WM_APP + 42;
-const FONT: &[u8] = include_bytes!("../assets/SymbolsNerdFont-Regular.ttf");
+const BAR_FONT: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf");
+const SYMBOL_FONT: &[u8] = include_bytes!("../assets/SymbolsNerdFont-Regular.ttf");
 
 /// Sizes observed on temporary BeginDraw surfaces, not allocation sizes or
 /// simultaneously live buffers. DirectComposition may return shared backing.
@@ -136,9 +137,22 @@ struct Graphics {
     bar_surfaces: IDCompositionSurfaceFactory,
     border_surfaces: IDCompositionSurfaceFactory,
     write: IDWriteFactory5,
-    symbols: IDWriteFontCollection,
-    loader: IDWriteInMemoryFontFileLoader,
+    fonts: IDWriteFontCollection,
+    _font_loader: RegisteredFontLoader,
     diagnostics: Rc<RefCell<RendererDiagnostics>>,
+}
+
+struct RegisteredFontLoader {
+    factory: IDWriteFactory5,
+    loader: IDWriteInMemoryFontFileLoader,
+}
+
+impl Drop for RegisteredFontLoader {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.factory.UnregisterFontFileLoader(&self.loader);
+        }
+    }
 }
 
 impl Graphics {
@@ -198,20 +212,23 @@ impl Graphics {
             let write: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let loader = write.CreateInMemoryFontFileLoader()?;
             write.RegisterFontFileLoader(&loader)?;
-            // A non-null owner avoids DirectWrite copying the embedded font. The
-            // static bytes outlive this device reference and every font collection.
-            let font = loader.CreateInMemoryFontFileReference(
-                &write,
-                FONT.as_ptr().cast(),
-                FONT.len() as u32,
-                Some(&d3d.cast::<windows::core::IUnknown>()?),
-            )?;
+            let font_loader = RegisteredFontLoader { factory: write.clone(), loader };
             let factory3: IDWriteFactory3 = write.cast()?;
-            let reference =
-                factory3.CreateFontFaceReference(&font, 0, DWRITE_FONT_SIMULATIONS_NONE)?;
             let builder = factory3.CreateFontSetBuilder()?;
-            builder.AddFontFaceReference2(&reference)?;
-            let symbols =
+            // A non-null owner lets DirectWrite borrow the static bytes without copying.
+            let owner = d3d.cast::<windows::core::IUnknown>()?;
+            for bytes in [BAR_FONT, SYMBOL_FONT] {
+                let file = font_loader.loader.CreateInMemoryFontFileReference(
+                    &write,
+                    bytes.as_ptr().cast(),
+                    bytes.len() as u32,
+                    Some(&owner),
+                )?;
+                let face =
+                    factory3.CreateFontFaceReference(&file, 0, DWRITE_FONT_SIMULATIONS_NONE)?;
+                builder.AddFontFaceReference2(&face)?;
+            }
+            let fonts =
                 factory3.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?.cast()?;
             let mut counters = diagnostics.borrow_mut();
             counters.devices_created = counters.devices_created.saturating_add(1);
@@ -225,17 +242,10 @@ impl Graphics {
                 bar_surfaces,
                 border_surfaces,
                 write,
-                symbols,
-                loader,
+                fonts,
+                _font_loader: font_loader,
                 diagnostics,
             })
-        }
-    }
-}
-impl Drop for Graphics {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = self.write.UnregisterFontFileLoader(&self.loader);
         }
     }
 }
@@ -958,7 +968,7 @@ fn text_layout(
             {
                 let range = DWRITE_TEXT_RANGE { startPosition: offset, length: len };
                 unsafe {
-                    layout.SetFontCollection(&graphics.symbols, range)?;
+                    layout.SetFontCollection(&graphics.fonts, range)?;
                     layout.SetFontFamilyName(w!("Symbols Nerd Font"), range)?;
                 }
             }
@@ -979,10 +989,14 @@ fn text_format(
 ) -> Result<IDWriteTextFormat> {
     if cached.as_ref().is_none_or(|cached| cached.font != font || cached.size != size) {
         unsafe {
-            let family = wide(font);
+            let name = wide(font);
+            let family = PCWSTR(name.as_ptr());
+            let mut index = 0;
+            let mut bundled = BOOL::default();
+            graphics.fonts.FindFamilyName(family, &mut index, &mut bundled)?;
             let format = graphics.write.CreateTextFormat(
-                PCWSTR(family.as_ptr()),
-                None,
+                family,
+                bundled.as_bool().then_some(&graphics.fonts),
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
@@ -2395,6 +2409,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_bar_uses_bundled_faces_for_text_and_every_configured_icon() -> Result<()> {
+        let _apartment = crate::platform::Apartment::new()?;
+        let graphics = Graphics::new(Rc::default())?;
+        let config = moon_core::config::Config::default();
+        let mut format = None;
+        let bar_format =
+            text_format(&graphics, &mut format, &config.bar.font, config.bar.font_size)?;
+        unsafe {
+            assert_eq!(bar_format.GetFontCollection()?.as_raw(), graphics.fonts.as_raw());
+            let face = |name: &str| -> Result<IDWriteFont> {
+                let name = wide(name);
+                let mut index = 0;
+                let mut exists = BOOL::default();
+                graphics.fonts.FindFamilyName(PCWSTR(name.as_ptr()), &mut index, &mut exists)?;
+                assert!(exists.as_bool(), "family missing from embedded collection");
+                graphics.fonts.GetFontFamily(index)?.GetFirstMatchingFont(
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                )
+            };
+            let text = face(&config.bar.font)?;
+            for c in "Moon 0123456789".chars() {
+                assert!(text.HasCharacter(c as u32)?.as_bool(), "missing {c}");
+            }
+            let symbols = face("Symbols Nerd Font")?;
+            for icon in config
+                .workspaces
+                .iter()
+                .map(|workspace| workspace.icon.as_deref().unwrap())
+                .chain(config.bar.widgets.iter().filter_map(|widget| widget.icon.as_deref()))
+            {
+                for c in icon.chars() {
+                    assert!(symbols.HasCharacter(c as u32)?.as_bool(), "missing {c}");
+                }
+            }
+            let custom = text_format(&graphics, &mut format, "Segoe UI", config.bar.font_size)?;
+            assert_ne!(custom.GetFontCollection()?.as_raw(), graphics.fonts.as_raw());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn workspace_glyph_pixels_are_centered_at_multiple_scales() -> Result<()> {
         let _apartment = crate::platform::Apartment::new()?;
         let graphics = Graphics::new(Rc::default())?;
@@ -2634,7 +2691,7 @@ mod tests {
                 assert_eq!(String::from_utf16_lossy(&family[..length]), "Symbols Nerd Font");
                 let mut collection = None;
                 initial.GetFontCollection(position, &mut collection, None).unwrap();
-                assert_eq!(collection.unwrap().as_raw(), graphics.symbols.as_raw());
+                assert_eq!(collection.unwrap().as_raw(), graphics.fonts.as_raw());
             }
             let mut effect = None;
             initial.GetDrawingEffect(0, &mut effect, None).unwrap();

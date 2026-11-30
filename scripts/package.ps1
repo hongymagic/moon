@@ -41,6 +41,7 @@ foreach($document in Get-ChildItem -LiteralPath (Join-Path $repository 'docs') -
 $sources['LICENSE']=Join-Path $repository 'LICENSE'
 $sources['licenses/Symbols-NOTICES.txt']=Join-Path $repository 'crates/moon-win/assets/Symbols-NOTICES.txt'
 $sources['licenses/Symbols-LICENSE.txt']=Join-Path $repository 'crates/moon-win/assets/Symbols-LICENSE.txt'
+$sources['licenses/JetBrainsMono-OFL.txt']=Join-Path $repository 'crates/moon-win/assets/JetBrainsMono-OFL.txt'
 $rustLicenseFile='licenses/Rust-library.html'
 if($PSCmdlet.ParameterSetName -eq 'Staged' -and (Test-Path -LiteralPath (Join-Path $StageDirectory $rustLicenseFile))) {
     $RustLibraryNotices=Join-Path $StageDirectory $rustLicenseFile

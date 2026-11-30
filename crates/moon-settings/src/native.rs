@@ -503,6 +503,7 @@ pub fn run() -> Result<(), String> {
                 "/styles.css" => ("text/css; charset=utf-8",include_bytes!("../../../apps/settings/dist/styles.css")),
                 "/app.js" => ("text/javascript; charset=utf-8",include_bytes!("../../../apps/settings/dist/app.js")),
                 "/moon-symbols.ttf" => ("font/ttf",include_bytes!("../../moon-win/assets/SymbolsNerdFont-Regular.ttf")),
+                "/moon-bar.ttf" => ("font/ttf",include_bytes!("../../moon-win/assets/JetBrainsMonoNerdFont-Regular.ttf")),
                 "/moon.svg" => ("image/svg+xml",include_bytes!("../../moon-win/assets/icons/moon.svg")),
                 _ => return Response::builder().status(404).body(Vec::new().into()).unwrap(),
             };

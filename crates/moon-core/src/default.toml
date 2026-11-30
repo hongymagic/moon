@@ -1,18 +1,30 @@
 # moon defaults. User bindings merge by chord, rules append, other lists replace.
+# Built-in app assignments apply when the named workspace exists.
 config-version = 1
 workspace-animation = true
 theme = "dark"
 cursor-jump = true
 focus-follows-cursor = false
 monitors = []
-workspaces = [{name="1"}, {name="2"}, {name="3"}, {name="4"}, {name="5"}, {name="6"}, {name="7"}, {name="8"}, {name="9"}, {name="10"}]
+workspaces = [
+  {name="1", icon="", color="ember"},
+  {name="2", icon="", color="olive"},
+  {name="3", icon="", color="rust"},
+  {name="4", icon="", color="terracotta"},
+  {name="5", icon="", color="denim"},
+  {name="6", icon="", color="amber"},
+  {name="7", icon="", color="gold"},
+  {name="8", icon="", color="rosewood"},
+  {name="9", icon="", color="slate"},
+  {name="10", icon="", color="text"},
+]
 
 [gaming]
 automatic = true
 pass-every-key = false
 
 [gaps]
-inner = 16
+inner = 24
 outer = 32
 
 [bindings]
@@ -79,7 +91,7 @@ font-size = 14.0
 background = "base"
 foreground = "text"
 opacity = 1.0
-backdrop = "none"
+backdrop = "mica"
 widgets = [
   {id="logo", format="☾", color="terracotta", click="cheatsheet"},
   {id="workspaces", format="{workspaces}"},
@@ -182,3 +194,43 @@ matches = [
   {process={regex="Discord|Teams|Zoom"}, title={regex="Microsoft Teams Notification|Call in progress|Zoom Meeting"}},
   {process={regex="1Password|Bitwarden"}},
 ]
+
+[[rules]]
+commands = ["move-to-workspace 1"]
+matches = [{process={equals="Arc"}}]
+
+[[rules]]
+commands = ["move-to-workspace 2"]
+matches = [{process={equals="WindowsTerminal"}}]
+
+[[rules]]
+commands = ["move-to-workspace 3"]
+matches = [
+  {process={equals="Code"}},
+  {process={equals="Cursor"}},
+  {process={equals="OpenCode"}},
+]
+
+[[rules]]
+commands = ["move-to-workspace 4"]
+matches = [
+  {process={equals="Code - Insiders"}},
+  {process={equals="Antigravity"}},
+]
+
+[[rules]]
+commands = ["move-to-workspace 8"]
+matches = [{process={equals="AppleMusic"}}]
+
+[[rules]]
+commands = ["move-to-workspace 9"]
+matches = [
+  {process={equals="SystemSettings"}},
+  {process={equals="WinStore.App"}},
+  {process={equals="control"}},
+  {title={regex="^(Settings|Microsoft Store|Control Panel)$"}},
+]
+
+[[rules]]
+commands = ["move-to-workspace 10"]
+matches = [{process={regex="ChatGPT|claude"}}]

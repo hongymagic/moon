@@ -1,6 +1,7 @@
-Glyph notices for the unmodified Symbols Nerd Font v3.5.1 supplied with Moon.
+Glyph notices for the unmodified Symbols Nerd Font and JetBrainsMono Nerd Font v3.5.1 supplied with Moon.
 Upstream font and included glyph set attributions:
 https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/patched-fonts/NerdFontsSymbolsOnly
+https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/patched-fonts/JetBrainsMono/Ligatures
 
 Microsoft Codicons
 https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/src/glyphs/codicons/LICENSE.txt

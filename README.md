@@ -39,6 +39,8 @@ For a windowed game or a title Windows misses, open **Settings → Rules → Add
 
 Open Settings to change shortcuts, workspace names and icons, gaps, or border colors. Choose **Save changes** to apply your changes. Under **General**, you can also choose whether Moon launches when you sign in.
 
+Moon starts with ten color-coded workspace icons, a dark Mica bar, and 24-pixel inner gaps at 100% display scaling. The bar includes its own JetBrainsMono Nerd Font and icon font. Open **Workspaces → Saved setups → Moon Default** to restore the shipped appearance and layout.
+
 You can edit the same settings as TOML in `%USERPROFILE%\.config\moon\config.toml`. For example, this sets the space between tiles to 12 pixels at 100% display scaling.
 
 ```toml
@@ -56,4 +58,4 @@ To update, run the newer setup EXE. To remove Moon, open **Settings → Apps →
 
 [Contribute or build from source](CONTRIBUTING.md) · [Report a bug](https://github.com/hongymagic/moon/issues/new/choose) · [Report a security issue](SECURITY.md)
 
-Moon's original code, artwork and documentation use the [MIT license](LICENSE). The bundled font and software dependencies have their own [third-party notices](docs/third-party-notices.md).
+Moon's original code, artwork and documentation use the [MIT license](LICENSE). The bundled fonts and software dependencies have their own [third-party notices](docs/third-party-notices.md).

@@ -1274,6 +1274,11 @@ textarea[aria-invalid="true"] {
 }
 
 @font-face {
+  font-family: "JetBrainsMono Nerd Font";
+  src: url("moon-bar.ttf") format("truetype");
+  font-display: swap;
+}
+@font-face {
   font-family: "Moon Symbols";
   src: url("moon-symbols.ttf") format("truetype");
   font-display: block;

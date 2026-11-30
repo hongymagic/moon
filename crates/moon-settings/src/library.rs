@@ -14,7 +14,8 @@ use std::{
 const VERSION: u32 = 1;
 const MAX_PRESET_BYTES: usize = 65_536;
 const MAX_ENTRIES: usize = 64;
-const BUILTINS: [&str; 3] = ["Linen", "Slate", "Forest"];
+const BUILTIN_THEMES: [&str; 3] = ["Linen", "Slate", "Forest"];
+const DEFAULT_PROFILE: &str = "Moon Default";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -102,6 +103,22 @@ struct Profile {
     focus_follows_cursor: bool,
 }
 
+impl Profile {
+    fn capture(config: &Config) -> Self {
+        Self {
+            appearance: Theme::capture(config),
+            bar_enabled: config.bar.enabled,
+            borders_enabled: config.borders.enabled,
+            gaps: config.gaps.clone(),
+            workspaces: config.workspaces.clone(),
+            monitors: config.monitors.clone(),
+            workspace_animation: config.workspace_animation,
+            cursor_jump: config.cursor_jump,
+            focus_follows_cursor: config.focus_follows_cursor,
+        }
+    }
+}
+
 pub struct Library {
     config_path: PathBuf,
 }
@@ -133,17 +150,7 @@ impl Library {
         config.validate().map_err(invalid)?;
         let values = match kind {
             Kind::Theme => to_value(&Theme::capture(config))?,
-            Kind::Profile => to_value(&Profile {
-                appearance: Theme::capture(config),
-                bar_enabled: config.bar.enabled,
-                borders_enabled: config.borders.enabled,
-                gaps: config.gaps.clone(),
-                workspaces: config.workspaces.clone(),
-                monitors: config.monitors.clone(),
-                workspace_animation: config.workspace_animation,
-                cursor_jump: config.cursor_jump,
-                focus_follows_cursor: config.focus_follows_cursor,
-            })?,
+            Kind::Profile => to_value(&Profile::capture(config))?,
         };
         self.put(expected, Saved { kind, name: name.into(), values }, replace)
     }
@@ -155,9 +162,9 @@ impl Library {
         name: &str,
         new_name: &str,
     ) -> Result<Catalog, SettingsError> {
-        mutable_name(kind, name)?;
-        mutable_name(kind, new_name)?;
         self.change(expected, |entries| {
+            mutable_name(entries, kind, name)?;
+            mutable_name(entries, kind, new_name)?;
             let index = find(entries, kind, name).ok_or_else(not_found)?;
             if find(entries, kind, new_name).is_some_and(|other| other != index) {
                 return Err(duplicate());
@@ -173,8 +180,8 @@ impl Library {
         kind: Kind,
         name: &str,
     ) -> Result<Catalog, SettingsError> {
-        mutable_name(kind, name)?;
         self.change(expected, |entries| {
+            mutable_name(entries, kind, name)?;
             let index = find(entries, kind, name).ok_or_else(not_found)?;
             entries.remove(index);
             Ok(())
@@ -242,6 +249,7 @@ impl Library {
     ) -> Result<Catalog, SettingsError> {
         validate_saved(&saved)?;
         self.change(expected, |entries| {
+            mutable_name(entries, saved.kind, &saved.name)?;
             if let Some(index) = find(entries, saved.kind, &saved.name) {
                 if !replace {
                     return Err(duplicate());
@@ -476,10 +484,14 @@ fn valid_name(name: &str) -> Result<(), SettingsError> {
     }
     Ok(())
 }
-fn mutable_name(kind: Kind, name: &str) -> Result<(), SettingsError> {
+fn mutable_name(entries: &[Saved], kind: Kind, name: &str) -> Result<(), SettingsError> {
     valid_name(name)?;
-    if kind == Kind::Theme && BUILTINS.iter().any(|builtin| same_name(builtin, name)) {
-        return Err(invalid("Built-in themes are read-only. Save a copy with another name."));
+    let builtin = match kind {
+        Kind::Theme => BUILTIN_THEMES.iter().any(|builtin| same_name(builtin, name)),
+        Kind::Profile => same_name(name, DEFAULT_PROFILE) && find(entries, kind, name).is_none(),
+    };
+    if builtin {
+        return Err(invalid("This preset ships with Moon. Choose another name to save a copy."));
     }
     Ok(())
 }
@@ -488,7 +500,6 @@ fn find(entries: &[Saved], kind: Kind, name: &str) -> Option<usize> {
 }
 
 fn validate_saved(saved: &Saved) -> Result<(), SettingsError> {
-    mutable_name(saved.kind, &saved.name)?;
     let exchange = Exchange {
         version: VERSION,
         kind: saved.kind,
@@ -500,7 +511,7 @@ fn validate_saved(saved: &Saved) -> Result<(), SettingsError> {
     }
     // A theme has no gap settings. Validate its own ranges here; compatibility
     // with the recipient's gaps is checked against that draft when applying.
-    let mut validation_base = Config::default();
+    let mut validation_base = Config { rules: Vec::new(), ..Config::default() };
     if saved.kind == Kind::Theme {
         validation_base.gaps = Gaps { inner: 512, outer: 512 };
     }
@@ -518,6 +529,7 @@ fn parse_document(source: Option<&str>) -> Result<Document, SettingsError> {
     }
     let mut names = BTreeSet::new();
     for saved in &document.entries {
+        mutable_name(&document.entries, saved.kind, &saved.name)?;
         validate_saved(saved)?;
         if !names.insert((saved.kind as u8, saved.name.to_lowercase())) {
             return Err(duplicate());
@@ -527,12 +539,21 @@ fn parse_document(source: Option<&str>) -> Result<Document, SettingsError> {
 }
 fn catalog(source: Option<String>, document: Document) -> Result<Catalog, SettingsError> {
     let mut entries = Vec::new();
-    for name in BUILTINS {
+    for name in BUILTIN_THEMES {
         entries.push(Entry {
             kind: Kind::Theme,
             name: name.into(),
             builtin: true,
             values: to_value(&builtin(name))?,
+        });
+    }
+    // A profile saved under this name before it became built in keeps its identity.
+    if find(&document.entries, Kind::Profile, DEFAULT_PROFILE).is_none() {
+        entries.push(Entry {
+            kind: Kind::Profile,
+            name: DEFAULT_PROFILE.into(),
+            builtin: true,
+            values: to_value(&Profile::capture(&Config::default()))?,
         });
     }
     entries.extend(document.entries.into_iter().map(|entry| Entry {
@@ -613,20 +634,34 @@ mod tests {
         value
     }
 
+    fn draft(source: &str) -> Config {
+        let snapshot = settings::Snapshot::load(Some(source)).unwrap();
+        let rules =
+            serde_json::from_value(snapshot.overrides.get("rules").cloned().unwrap_or(json!([])))
+                .unwrap();
+        Config { rules, ..snapshot.config }
+    }
+
     #[test]
     fn builtins_offer_valid_light_dark_pairs_without_creating_any_files() {
         let fixture = Fixture::new();
         let library = fixture.library();
         let catalog = library.load().unwrap();
         assert!(catalog.source.is_none());
-        assert_eq!(catalog.entries.len(), 3);
+        assert_eq!(catalog.entries.len(), 4);
         for entry in catalog.entries {
             assert!(entry.builtin);
-            assert_eq!(entry.values["theme"], "system");
-            assert_ne!(entry.values["palette"]["base"], entry.values["light-palette"]["base"]);
             let edits = library.apply(entry.kind, &entry.name, &Config::default()).unwrap();
             let update = settings::prepare_update(None, None, &edits).unwrap();
             update.config.validate().unwrap();
+            if entry.kind == Kind::Profile {
+                assert_eq!(entry.name, DEFAULT_PROFILE);
+                assert_eq!(entry.values, to_value(&Profile::capture(&Config::default())).unwrap());
+                assert_eq!(update.config, Config::default());
+                continue;
+            }
+            assert_eq!(entry.values["theme"], "system");
+            assert_ne!(entry.values["palette"]["base"], entry.values["light-palette"]["base"]);
             for mode in ["dark", "light"] {
                 update.config.color_for("base", Some(mode)).unwrap();
                 update.config.color_for("text", Some(mode)).unwrap();
@@ -636,13 +671,32 @@ mod tests {
     }
 
     #[test]
+    fn existing_profile_named_moon_default_stays_editable() {
+        let fixture = Fixture::new();
+        let library = fixture.library();
+        let config = Config::load("workspaces=[{name='Studio'}]").unwrap();
+        assert!(library.save(None, Kind::Profile, DEFAULT_PROFILE, &config, true).is_err());
+        let legacy = json!({"version":1, "entries":[{"kind":"profile", "name":"moon default",
+            "values":to_value(&Profile::capture(&config)).unwrap()}]})
+        .to_string();
+        fs::create_dir_all(&fixture.0).unwrap();
+        fs::write(library.path().unwrap(), &legacy).unwrap();
+        let entry = library.entry(Kind::Profile, DEFAULT_PROFILE).unwrap();
+        assert!(!entry.builtin);
+        assert_eq!(entry.values["workspaces"][0]["name"], "Studio");
+        library.rename(Some(&legacy), Kind::Profile, DEFAULT_PROFILE, "Studio").unwrap();
+        assert!(library.entry(Kind::Profile, DEFAULT_PROFILE).unwrap().builtin);
+        assert_eq!(library.entry(Kind::Profile, "Studio").unwrap().values, entry.values);
+    }
+
+    #[test]
     fn profile_roundtrip_keeps_commands_and_private_settings_out_of_shared_json() {
         let fixture = Fixture::new();
         let library = fixture.library();
         let source = "# personal header\ntheme='dark'\n[hooks]\nstartup=['exec private-startup-sentinel']\n[aliases]\nprivate_alias=['exec private-alias-sentinel']\n[[bar.widgets]]\nid='personal'\nformat='private-format-sentinel'\nexec='private-widget-sentinel'\nclick='exec private-click-sentinel'\n[weather]\nlatitude=12.3456\nlongitude=78.9012\n";
         fs::create_dir_all(&fixture.0).unwrap();
         fs::write(fixture.config_path(), source).unwrap();
-        let mut config = Config::load(source).unwrap();
+        let mut config = draft(source);
         config.gaps.inner = 18;
         config.workspaces[0].name = "Writing".into();
         config.workspaces[0].monitor = Some("DISPLAY1".into());
@@ -655,8 +709,7 @@ mod tests {
         {
             assert!(!json.contains(secret), "shared {secret}");
         }
-        let edits =
-            library.apply(Kind::Profile, "Writing desk", &Config::load(source).unwrap()).unwrap();
+        let edits = library.apply(Kind::Profile, "Writing desk", &draft(source)).unwrap();
         let update = settings::prepare_update(Some(source), Some(source), &edits).unwrap();
         assert!(update.source.contains("# personal header"));
         assert!(update.source.contains("startup=['exec private-startup-sentinel']"));
@@ -664,7 +717,7 @@ mod tests {
         assert_eq!(update.config.hooks, config.hooks);
         assert_eq!(update.config.aliases, config.aliases);
         assert_eq!(update.config.bindings, config.bindings);
-        assert_eq!(update.config.rules, config.rules);
+        assert!(!update.config.rules.iter().any(|r| r.commands == ["move-to-workspace 1"]));
         assert_eq!(update.config.weather, config.weather);
         assert_eq!(update.config.gaps.inner, 18);
         assert_eq!(update.config.workspaces[0].name, "Writing");
@@ -807,7 +860,7 @@ mod tests {
             library.save(renamed.source.as_deref(), Kind::Theme, "Linen", &changed, true).is_err()
         );
         let deleted = library.delete(renamed.source.as_deref(), Kind::Theme, "renamed").unwrap();
-        assert_eq!(deleted.entries.len(), 3);
+        assert_eq!(deleted.entries.len(), 4);
         assert!(!fixture.config_path().exists());
     }
 
@@ -842,7 +895,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(fixture.library().load().unwrap().entries.len(), 4);
+        assert_eq!(fixture.library().load().unwrap().entries.len(), 5);
     }
 
     #[test]
@@ -872,14 +925,13 @@ mod tests {
     fn applying_profile_checks_existing_rules_instead_of_dropping_them() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let mut minimal = Config::default();
-        minimal.workspaces.truncate(1);
+        let minimal = Config::load("workspaces=[{name='1'}]").unwrap();
         library.save(None, Kind::Profile, "One workspace", &minimal, false).unwrap();
         let source =
             "[[rules]]\ncommands=['move-to-workspace 2']\nmatches=[{process={equals='notepad'}}]\n";
-        let config = Config::load(source).unwrap();
+        let config = draft(source);
         assert!(library.apply(Kind::Profile, "One workspace", &config).is_err());
-        assert_eq!(Config::load(source).unwrap(), config);
+        assert_eq!(draft(source), config);
     }
 
     #[test]

@@ -29,39 +29,59 @@
     "pass-every-key": false
   },
   "gaps": {
-    "inner": 16,
+    "inner": 24,
     "outer": 32
   },
   "workspaces": [
     {
-      "name": "1"
+      "name": "1",
+      "icon": "",
+      "color": "ember"
     },
     {
-      "name": "2"
+      "name": "2",
+      "icon": "",
+      "color": "olive"
     },
     {
-      "name": "3"
+      "name": "3",
+      "icon": "",
+      "color": "rust"
     },
     {
-      "name": "4"
+      "name": "4",
+      "icon": "",
+      "color": "terracotta"
     },
     {
-      "name": "5"
+      "name": "5",
+      "icon": "",
+      "color": "denim"
     },
     {
-      "name": "6"
+      "name": "6",
+      "icon": "",
+      "color": "amber"
     },
     {
-      "name": "7"
+      "name": "7",
+      "icon": "",
+      "color": "gold"
     },
     {
-      "name": "8"
+      "name": "8",
+      "icon": "",
+      "color": "rosewood"
     },
     {
-      "name": "9"
+      "name": "9",
+      "icon": "",
+      "color": "slate"
     },
     {
-      "name": "10"
+      "name": "10",
+      "icon": "",
+      "color": "text"
     }
   ],
   "bindings": {
@@ -140,11 +160,11 @@
           }
         },
         {
-          "class": {
-            "regex": "Chrome_WidgetWin_1|MozillaDialogClass"
-          },
           "title": {
             "regex": "[Pp]icture.in.[Pp]icture|Mini Player"
+          },
+          "class": {
+            "regex": "Chrome_WidgetWin_1|MozillaDialogClass"
           }
         },
         {
@@ -262,6 +282,106 @@
           }
         }
       ]
+    },
+    {
+      "commands": ["move-to-workspace 1"],
+      "matches": [
+        {
+          "process": {
+            "equals": "Arc"
+          }
+        }
+      ]
+    },
+    {
+      "commands": ["move-to-workspace 2"],
+      "matches": [
+        {
+          "process": {
+            "equals": "WindowsTerminal"
+          }
+        }
+      ]
+    },
+    {
+      "commands": ["move-to-workspace 3"],
+      "matches": [
+        {
+          "process": {
+            "equals": "Code"
+          }
+        },
+        {
+          "process": {
+            "equals": "Cursor"
+          }
+        },
+        {
+          "process": {
+            "equals": "OpenCode"
+          }
+        }
+      ]
+    },
+    {
+      "commands": ["move-to-workspace 4"],
+      "matches": [
+        {
+          "process": {
+            "equals": "Code - Insiders"
+          }
+        },
+        {
+          "process": {
+            "equals": "Antigravity"
+          }
+        }
+      ]
+    },
+    {
+      "commands": ["move-to-workspace 8"],
+      "matches": [
+        {
+          "process": {
+            "equals": "AppleMusic"
+          }
+        }
+      ]
+    },
+    {
+      "commands": ["move-to-workspace 9"],
+      "matches": [
+        {
+          "process": {
+            "equals": "SystemSettings"
+          }
+        },
+        {
+          "process": {
+            "equals": "WinStore.App"
+          }
+        },
+        {
+          "process": {
+            "equals": "control"
+          }
+        },
+        {
+          "title": {
+            "regex": "^(Settings|Microsoft Store|Control Panel)$"
+          }
+        }
+      ]
+    },
+    {
+      "commands": ["move-to-workspace 10"],
+      "matches": [
+        {
+          "process": {
+            "regex": "ChatGPT|claude"
+          }
+        }
+      ]
     }
   ],
   "bar": {
@@ -272,11 +392,11 @@
     "background": "base",
     "foreground": "text",
     "opacity": 1.0,
-    "backdrop": "none",
+    "backdrop": "mica",
     "widgets": [
       {
         "id": "logo",
-        "format": "\u263e",
+        "format": "☾",
         "align": "left",
         "color": "terracotta",
         "click": "cheatsheet",
@@ -320,7 +440,7 @@
       {
         "id": "media",
         "background": "surface0",
-        "icon": "\uf001",
+        "icon": "",
         "icon-color": "rose-dust",
         "format": "{media}",
         "align": "right",
@@ -330,7 +450,7 @@
       {
         "id": "keyboard",
         "background": "surface0",
-        "icon": "\uf11c",
+        "icon": "",
         "icon-color": "clay",
         "format": "{keyboard}",
         "align": "right",
@@ -340,7 +460,7 @@
       {
         "id": "network",
         "background": "surface0",
-        "icon": "\uf1eb",
+        "icon": "",
         "icon-color": "terracotta",
         "format": "{network}",
         "align": "right",
@@ -350,7 +470,7 @@
       {
         "id": "memory",
         "background": "surface0",
-        "icon": "\uefc5",
+        "icon": "",
         "icon-color": "olive",
         "format": "{memory}",
         "align": "right",
@@ -360,7 +480,7 @@
       {
         "id": "cpu",
         "background": "surface0",
-        "icon": "\uf4bc",
+        "icon": "",
         "icon-color": "amber",
         "format": "{cpu}",
         "align": "right",
@@ -370,7 +490,7 @@
       {
         "id": "battery",
         "background": "surface0",
-        "icon": "\uf240",
+        "icon": "",
         "icon-color": "gold",
         "format": "{battery}",
         "align": "right",
@@ -380,7 +500,7 @@
       {
         "id": "volume",
         "background": "surface0",
-        "icon": "\uf028",
+        "icon": "",
         "icon-color": "amber",
         "format": "{volume}",
         "align": "right",
@@ -390,7 +510,7 @@
       {
         "id": "weather",
         "background": "surface0",
-        "icon": "\uf0c2",
+        "icon": "",
         "icon-color": "steel",
         "format": "{weather}",
         "align": "right",

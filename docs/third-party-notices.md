@@ -4,6 +4,7 @@ Moon's original source, documentation and crescent artwork use the MIT license. 
 
 | Component | Where it is used | Notices |
 | --- | --- | --- |
+| JetBrainsMono Nerd Font Regular 3.5.1 (JetBrains Mono 2.304) | Default bar text and the Settings bar preview | Windows packages include `licenses/JetBrainsMono-OFL.txt` and the shared glyph notices. [Pinned font, license and upstream credits](https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/patched-fonts/JetBrainsMono/Ligatures) |
 | Symbols Nerd Font 3.5.1 | Private-use glyphs in the native bar and the Settings icon picker | Windows packages include `licenses/Symbols-LICENSE.txt` and `licenses/Symbols-NOTICES.txt`. See the [pinned upstream font and icon-set credits](https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/patched-fonts/NerdFontsSymbolsOnly). |
 | Rust crates | Native applications and Windows helpers | [Crate versions and license texts](rust-licenses.md) and [supplemental copyright notices](rust-copyrights.md) |
 | Rust standard library | Native Windows binaries | Windows releases include the toolchain’s `licenses/Rust-library.html`. See the [Rust project copyright](https://github.com/rust-lang/rust/blob/1.100.1/COPYRIGHT) and [license texts](https://github.com/rust-lang/rust/tree/1.100.1/LICENSES) |

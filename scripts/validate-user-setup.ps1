@@ -58,7 +58,7 @@ try {
     }
     $unexpected = @(Get-ChildItem -LiteralPath $install -File -Recurse | Where-Object Extension -in '.ps1','.cmd','.bat')
     if ($unexpected.Count -ne 0) { throw 'The per-user installer shipped shell scripts.' }
-    foreach ($notice in 'rust-licenses.md','rust-copyrights.md','webview2-notices.md','third-party-notices.md') {
+    foreach ($notice in 'rust-licenses.md','rust-copyrights.md','webview2-notices.md','third-party-notices.md','JetBrainsMono-OFL.txt','Symbols-LICENSE.txt','Symbols-NOTICES.txt') {
         if (!(Test-Path -LiteralPath (Join-Path $install "licenses/$notice") -PathType Leaf)) {
             throw "Missing installed dependency notice: $notice"
         }

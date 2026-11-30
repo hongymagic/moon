@@ -585,6 +585,7 @@ mod tests {
         for (font_size, scale) in [(18.0, 1.0), (18.0, 1.25), (18.0, 1.5), (24.0, 1.25)] {
             let mut config = Config::default();
             config.bar.font = "Arial".into();
+            config.workspaces[9].icon = None;
             config.bar.font_size = font_size;
             let world = World::new(
                 config,
@@ -626,12 +627,11 @@ mod tests {
             .unwrap();
             derive(&world, &BTreeMap::new(), None).bars.remove(0).items.remove(0)
         };
-        let mut config = Config::default();
+        let mut config =
+            Config::load("workspaces=[{name='A deliberately very long workspace name'}]").unwrap();
         config.bar.font_size = 18.0;
         config.bar.widgets.retain(|widget| widget.id == "workspaces");
         config.bar.widgets[0].max_width = 160;
-        config.workspaces.truncate(1);
-        config.workspaces[0].name = "A deliberately very long workspace name".into();
         let long = item(config.clone());
         assert_eq!(long.rect.width, 200); // The configured 160-DIP cap at 125%.
         assert!(long.label.contains(&config.workspaces[0].name));

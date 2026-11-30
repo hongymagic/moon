@@ -774,6 +774,7 @@ mod tests {
     fn optional_json_nulls_in_complete_rows_become_absent_toml_fields() {
         let mut rows = serde_json::to_value(Config::default().workspaces).unwrap();
         rows[0]["icon"] = json!("home");
+        rows[1]["icon"] = Json::Null;
         let updated = prepare_update(None, None, &[edit(json!(["workspaces"]), rows)]).unwrap();
         assert_eq!(updated.config.workspaces[0].icon.as_deref(), Some("home"));
         assert!(updated.config.workspaces[1].icon.is_none());

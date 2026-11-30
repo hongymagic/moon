@@ -2204,7 +2204,7 @@ async function applyLibrary(entry: LibraryEntry): Promise<void> {
     const result = await request<{ edits: Edit[] }>("library-apply", {
       kind: entry.kind,
       name: entry.name,
-      config: draft,
+      config: libraryDraft(),
     });
     stageLibraryEdits(result.edits);
     toast(
@@ -2283,7 +2283,7 @@ function libraryNameDialog(kind: LibraryKind, entry?: LibraryEntry): void {
                     expected_source: snapshot.source,
                     kind,
                     name: text,
-                    config: draft,
+                    config: libraryDraft(),
                     replace: replace.checked,
                   },
             );
@@ -2323,7 +2323,7 @@ function libraryNameDialog(kind: LibraryKind, entry?: LibraryEntry): void {
         note.textContent = invalidName
           ? name.validationMessage
           : match?.builtin
-            ? "This name belongs to a built-in theme. Choose another name."
+            ? "This preset ships with Moon. Choose another name."
             : !entry && match
               ? "Saving will replace this library item only after you confirm above."
               : "";
@@ -2618,10 +2618,10 @@ function paintLibrary(kind: LibraryKind): void {
       el(
         "p",
         "note",
-        entry.builtin
-          ? "Built-in theme · light and dark palettes"
-          : kind === "profile"
-            ? `${array(entry.values.workspaces).length} workspaces · saved locally`
+        kind === "profile"
+          ? `${array(entry.values.workspaces).length} workspaces · ${entry.builtin ? "included with Moon" : "saved locally"}`
+          : entry.builtin
+            ? "Built-in theme · light and dark palettes"
             : "Your saved theme",
       ),
     );
@@ -2872,6 +2872,7 @@ function updatePreview(): void {
   const miniBar = preview.querySelector<HTMLElement>(".mini-bar")!;
   miniBar.style.background = resolveColor(bar.background, "#141417");
   miniBar.style.color = resolveColor(bar.foreground, "#f0ebe0");
+  miniBar.style.fontFamily = `"Moon Symbols", ${CSS.escape(String(bar.font))}, sans-serif`;
   miniBar.style.visibility = bar.enabled ? "visible" : "hidden";
   preview.querySelectorAll<HTMLElement>(".mini-window").forEach((window, i) => {
     const surface = resolveColor(i ? "surface0" : "base", "#fffdf9");
@@ -2892,9 +2893,19 @@ function renderAppearance(): void {
   const preview = el("div", "preview");
   preview.setAttribute("aria-label", "Illustrative desktop preview");
   const bar = el("div", "mini-bar");
-  ["☾", "1", "2", "3", "4"].forEach((s, i) =>
-    bar.append(el("span", i === 1 ? "active" : "", s)),
-  );
+  bar.append(el("span", "", "☾"));
+  array(draft.workspaces)
+    .slice(0, 4)
+    .forEach((value, i) => {
+      const workspace = object(value);
+      const item = el(
+        "span",
+        i === 0 ? "active" : "",
+        String(workspace.icon || workspace.name),
+      );
+      item.title = String(workspace.name);
+      bar.append(item);
+    });
   const layout = el("div", "mini-layout");
   for (let i = 0; i < 2; i++) {
     const window = el("div", "mini-window");
@@ -3038,11 +3049,16 @@ const workspaceSymbols = [
   ["Code", "\uf121"],
   ["Terminal", "\uf120"],
   ["Browser", "\uf0ac"],
+  ["Chrome", "\uf268"],
   ["Reading", "\uf02d"],
   ["Music", "\uf001"],
   ["Chat", "\uf086"],
+  ["Comment", "\uf075"],
   ["Games", "\uf11b"],
   ["Photos", "\uf03e"],
+  ["Video", "\uf03d"],
+  ["Settings", "\uf013"],
+  ["Circle", "\uf10c"],
   ["Files", "\uf07b"],
   ["Mail", "\uf0e0"],
 ] as const;
@@ -3917,6 +3933,11 @@ function personalRules(): Json[] {
     ? array(edit.value)
     : array(loaded.snapshot.overrides.rules);
 }
+function libraryDraft() {
+  // Only personal assignments can constrain a profile's workspace names.
+  // Moon resolves the built-in assignments against the workspaces at save time.
+  return { ...draft, rules: personalRules() };
+}
 function renderRules(): void {
   const rules = personalRules();
   const toolbar = el("div", "toolbar");
@@ -4317,7 +4338,7 @@ function renderAdvanced(): void {
   field(
     typography,
     "Font family",
-    "The bundled Nerd Font supplies the default bar icons.",
+    "Moon includes JetBrainsMono Nerd Font for bar text and Symbols Nerd Font for icons.",
     ["bar", "font"],
   );
   field(typography, "Bar background", "A palette name or hex color.", [
