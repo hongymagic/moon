@@ -1,5 +1,10 @@
 //! Surfaces are immutable projections of the world and provider values.
-use crate::{command::workspace_command, geometry::Rect, ids::MonitorId, world::World};
+use crate::{
+    command::workspace_command,
+    geometry::Rect,
+    ids::{MonitorId, WindowId},
+    world::World,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use taffy::prelude::*;
@@ -37,6 +42,7 @@ pub struct BarItem {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BorderScene {
+    pub window: WindowId,
     pub monitor: MonitorId,
     pub rect: Rect,
     pub focused: bool,
@@ -292,6 +298,7 @@ pub fn derive_with_bar_bounds<E>(
                 let focused = world.focused == Some(placement.id);
                 let width = config.borders.width as f32 * scale;
                 scene.borders.push(BorderScene {
+                    window: placement.id,
                     monitor: monitor.id,
                     rect: placement.rect.outset(width.ceil() as i32),
                     focused,
@@ -494,6 +501,7 @@ mod tests {
         .world;
         let scene = derive(&world, &BTreeMap::new(), None);
         assert_eq!(scene.bars[0].rect.height, 50);
+        assert_eq!(scene.borders[0].window, WindowId(1));
         assert_eq!(scene.borders[0].width, 5.0);
         assert!(scene.borders[0].focused);
         assert!(scene.bars[0].items.iter().any(|i| i.text == "Hello"));

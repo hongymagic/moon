@@ -2097,6 +2097,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bindings.len(), count);
+        assert!(!bindings.iter().any(
+            |binding| binding.key == u32::from(VK_TAB.0) && matches!(binding.modifiers, 1 | 3)
+        ));
         assert!(
             bindings
                 .iter()

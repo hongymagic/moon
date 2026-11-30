@@ -299,7 +299,6 @@ struct Layout {
     active: BTreeMap<MonitorId, WorkspaceId>,
     focused: Option<WindowId>,
     active_monitor: MonitorId,
-    recent_workspace: Option<WorkspaceId>,
 }
 impl Layout {
     fn capture(world: &World) -> Self {
@@ -309,7 +308,6 @@ impl Layout {
             active: world.active.clone(),
             focused: world.focused,
             active_monitor: world.active_monitor,
-            recent_workspace: world.recent_workspace,
         }
     }
 }
@@ -429,7 +427,6 @@ impl LayoutUndo {
         next.active = checkpoint.layout.active.clone();
         next.focused = checkpoint.layout.focused;
         next.active_monitor = checkpoint.layout.active_monitor;
-        next.recent_workspace = checkpoint.layout.recent_workspace;
         for (&id, saved) in &checkpoint.layout.windows {
             let window = next.windows.get_mut(&id).expect("matched window set");
             window.workspace = saved.workspace;
@@ -750,32 +747,29 @@ mod tests {
             scale: 1.25,
         });
         before = reduce(&before, Event::MonitorsChanged(monitors)).unwrap().world;
-        for command in
-            [Command::MoveToMonitor(Direction::Right), Command::MoveWorkspace(Direction::Right)]
-        {
-            let changed = reduce(&before, Event::Command(command.clone())).unwrap().world;
-            let mut history = LayoutUndo::default();
-            history.record(&before, &changed, command.layout_label().unwrap());
-            assert!(history.status(&changed, false).available);
-            let ignored = Event::WindowAdded(WindowInfo {
-                id: WindowId(99),
-                process_id: 99,
-                process: "moon-settings".into(),
-                class: "Settings".into(),
-                title: "Desktop overview".into(),
-                rect: Rect::new(20, 20, 800, 600),
-                monitor: MonitorId(1),
-            });
-            history.observe(&ignored);
-            let after = reduce(&changed, ignored).unwrap().world;
-            assert!(!after.windows.contains_key(&WindowId(99)));
-            history.reconcile(&after);
-            assert!(history.status(&after, false).available);
-            assert_eq!(
-                Layout::capture(&history.transition(&after).unwrap().world),
-                Layout::capture(&before)
-            );
-        }
+        let command = Command::MoveToMonitor(Direction::Right);
+        let changed = reduce(&before, Event::Command(command.clone())).unwrap().world;
+        let mut history = LayoutUndo::default();
+        history.record(&before, &changed, command.layout_label().unwrap());
+        assert!(history.status(&changed, false).available);
+        let ignored = Event::WindowAdded(WindowInfo {
+            id: WindowId(99),
+            process_id: 99,
+            process: "moon-settings".into(),
+            class: "Settings".into(),
+            title: "Desktop overview".into(),
+            rect: Rect::new(20, 20, 800, 600),
+            monitor: MonitorId(1),
+        });
+        history.observe(&ignored);
+        let after = reduce(&changed, ignored).unwrap().world;
+        assert!(!after.windows.contains_key(&WindowId(99)));
+        history.reconcile(&after);
+        assert!(history.status(&after, false).available);
+        assert_eq!(
+            Layout::capture(&history.transition(&after).unwrap().world),
+            Layout::capture(&before)
+        );
         let same_workspace = action(
             &fixture(),
             1,

@@ -27,7 +27,9 @@ Open two ordinary app windows on the same workspace, then try these default shor
 | Find a window across all workspaces | **Ctrl + Alt + Space** |
 | Undo your last layout change | **Ctrl + Alt + Z** |
 
-Click the crescent in the bar for your current shortcuts. To stop Moon and restore your windows, press **Ctrl + Alt + Shift + F12**.
+**Alt + Tab** and **Alt + Shift + Tab** switch apps using the Windows task switcher. Click the crescent in the bar for your current Moon shortcuts. To stop Moon and restore your windows, press **Ctrl + Alt + Shift + F12**.
+
+When loading an older profile, Moon skips its retired `recent-workspace` and `move-workspace` commands. Other actions you assigned to the same shortcut still run.
 
 ## Play a game
 

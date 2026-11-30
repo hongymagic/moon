@@ -123,6 +123,9 @@ mod tests {
         w = world::reduce(&w, Event::WindowAdded(neighbor)).unwrap().world;
         let baseline = w.plan();
         let workspaces = w.workspaces.clone();
+        for chord in ["alt+tab", "alt+shift+tab"] {
+            w.config.bindings.insert(chord.into(), vec!["workspace 2".into()]);
+        }
         let game = WindowId(1);
         let mut games = Games { foreground: Some(game), ..Default::default() };
         games.sessions.insert(
@@ -162,6 +165,7 @@ mod tests {
         assert_eq!(placement.rect, w.tiling_area(w.windows[&desktop].workspace));
         assert_eq!(w.workspaces, workspaces);
         w = world::reduce(&w, Event::GamesChanged(Games::default())).unwrap().world;
+        assert!(crate::help::shortcuts(&w, true).bindings.iter().any(|b| b.chord == "alt+tab"));
         assert_eq!(w.plan(), baseline);
         assert!(scene::derive(&w, &BTreeMap::new(), None).bars.iter().all(|b| b.visible));
     }

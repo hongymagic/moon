@@ -104,7 +104,7 @@ $snapshots=[Collections.Generic.List[object]]::new()
 $report=[ordered]@{
  started_at=[DateTime]::UtcNow.ToString('o');automated_passed=$false;visual_review_status='pending';
  inspection_underlay_override=[bool]$InspectUnderlay;
- z_order_scope=$(if($InspectUnderlay){'Inspection only: each window crop places owned underlays immediately below that verified target helper; bar crops use the lowest owned helper. Each image records the anchor list and before/after pixel-copy ordering checks. These images do not validate normal product Z-order.'}else{'Unmodified product Z-order; ignored background windows may obscure portions of the underlay.'});
+ z_order_scope=$(if($InspectUnderlay){'Inspection only: each window crop places owned underlays immediately below that verified target helper; bar crops use the lowest owned helper. Each image records the anchor list and before/after pixel-copy ordering checks. These images do not validate normal product Z-order.'}else{'Product Z-order: each tile has its own underlay immediately below its window.'});
  visual_review_scope='Review the captured rings, corners, focus colors, ellipsis and bundled glyphs; screenshot capture alone is not visual acceptance.';
  moon=[ordered]@{path=$moon;sha256=(Get-FileHash -LiteralPath $moon -Algorithm SHA256).Hash};
  testwin=[ordered]@{path=$testwin;sha256=(Get-FileHash -LiteralPath $testwin -Algorithm SHA256).Hash};
@@ -271,7 +271,7 @@ function Capture-Rectangle([string]$Name,[int]$Left,[int]$Top,[int]$Width,[int]$
 function Capture-State([string]$Name,[int]$Count) {
  $script:phase=$Name
  Wait-Placement $Count
- # Settle before inspection: any later Moon update may restore HWND_BOTTOM.
+ # Settle before inspection: a later Moon update can restore each ring's tile-relative order.
  # This is not a timing measurement; each inspection copy is separately guarded.
  Start-Sleep -Milliseconds 250
  $stats=Assert-Daemon;$world=Invoke-MoonRpc query world -DevelopmentPath $moon

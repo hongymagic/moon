@@ -19,10 +19,8 @@ pub enum Command {
     SetTiling,
     Workspace(String),
     MoveToWorkspace { workspace: String, follow: bool },
-    RecentWorkspace,
     FocusMonitor(Direction),
     MoveToMonitor(Direction),
-    MoveWorkspace(Direction),
     Pause,
     Reload,
     Restart,
@@ -92,7 +90,6 @@ impl FromStr for Command {
             _ => Err(format!("unknown axis {text:?}; use width or height")),
         };
         match words.as_slice() {
-            ["recent-workspace"] | ["focus", "--recent-workspace"] => Ok(Self::RecentWorkspace),
             ["focus", d] | ["focus", "--direction", d] => Ok(Self::Focus(direction(d)?)),
             ["move", d] | ["move", "--direction", d] => Ok(Self::Move(direction(d)?)),
             ["resize", a, amount] => {
@@ -114,9 +111,6 @@ impl FromStr for Command {
             }
             ["set-floating"] => Ok(Self::SetFloating),
             ["set-tiling"] => Ok(Self::SetTiling),
-            ["move-workspace", "--direction", d] | ["move-workspace", d] => {
-                Ok(Self::MoveWorkspace(direction(d)?))
-            }
             ["focus-monitor", d] => Ok(Self::FocusMonitor(direction(d)?)),
             ["move-to-monitor", d] => Ok(Self::MoveToMonitor(direction(d)?)),
             ["pause" | "toggle-pause"] => Ok(Self::Pause),
@@ -149,7 +143,6 @@ impl Command {
             Self::ToggleFullscreen => "Change fullscreen state",
             Self::MoveToWorkspace { .. } => "Move window to workspace",
             Self::MoveToMonitor(_) => "Move window to monitor",
-            Self::MoveWorkspace(_) => "Move workspace to monitor",
             _ => return None,
         })
     }

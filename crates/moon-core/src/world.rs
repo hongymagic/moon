@@ -56,7 +56,6 @@ pub struct World {
     pub active: BTreeMap<MonitorId, WorkspaceId>,
     pub focused: Option<WindowId>,
     pub active_monitor: MonitorId,
-    pub recent_workspace: Option<WorkspaceId>,
     pub paused: bool,
     #[serde(default)]
     pub native_fullscreen: Option<(WindowId, MonitorId)>,
@@ -160,7 +159,6 @@ impl World {
             active,
             focused: None,
             active_monitor,
-            recent_workspace: None,
             paused: false,
             native_fullscreen: None,
             games: Default::default(),
@@ -225,13 +223,6 @@ impl World {
         // Preserve the workspace in use when the user's display goes away or returns.
         let workspace = previous.current_workspace();
         self.active_monitor = self.workspaces[workspace.index()].monitor;
-        if let Some(&displaced) = self.active.get(&self.active_monitor)
-            && displaced != workspace
-            && previous.active.get(&self.active_monitor) == Some(&displaced)
-            && previous.workspaces[workspace.index()].monitor != self.active_monitor
-        {
-            self.recent_workspace = Some(displaced);
-        }
         self.active.insert(self.active_monitor, workspace);
         for window in self.windows.values_mut() {
             let monitor = self.workspaces[window.workspace.index()].monitor;
@@ -355,9 +346,6 @@ impl World {
         if self.workspaces.is_empty() || self.workspaces.len() != self.config.workspaces.len() {
             return Err("workspace/config count differs or is empty".into());
         }
-        if self.recent_workspace.is_some_and(|id| id.index() >= self.workspaces.len()) {
-            return Err("recent workspace is absent".into());
-        }
         let mut tiled = BTreeSet::new();
         for (index, workspace) in self.workspaces.iter().enumerate() {
             if workspace.id.index() != index || self.monitor(workspace.monitor).is_none() {
@@ -437,12 +425,8 @@ impl World {
     }
     fn switch_workspace(&mut self, id: WorkspaceId) {
         let monitor = self.workspaces[id.index()].monitor;
-        let old = self.current_workspace();
         self.active.insert(monitor, id);
         self.active_monitor = monitor;
-        if old != id {
-            self.recent_workspace = Some(old);
-        }
         self.set_focus(self.fallback_focus(id));
     }
     fn remove_window(&mut self, id: WindowId) {
@@ -521,15 +505,9 @@ impl World {
             self.workspaces[workspace.index()].tree.insert(id, None);
         }
     }
-    fn neighbor_monitor(
-        &self,
-        from: MonitorId,
-        direction: Direction,
-        wrap: bool,
-    ) -> Option<MonitorId> {
+    fn neighbor_monitor(&self, from: MonitorId, direction: Direction) -> Option<MonitorId> {
         let origin = self.monitor(from)?.bounds.center();
-        let directional = self
-            .monitors
+        self.monitors
             .iter()
             .filter(|m| m.id != from)
             .filter_map(|m| {
@@ -545,15 +523,7 @@ impl World {
                 (primary > 0).then_some((primary * primary + secondary * secondary, m.id))
             })
             .min_by_key(|(distance, _)| *distance)
-            .map(|(_, id)| id);
-        directional.or_else(|| {
-            if wrap && self.monitors.len() > 1 {
-                let index = self.monitors.iter().position(|m| m.id == from)?;
-                Some(self.monitors[(index + 1) % self.monitors.len()].id)
-            } else {
-                None
-            }
-        })
+            .map(|(_, id)| id)
     }
     fn command(
         &mut self,
@@ -571,8 +541,7 @@ impl World {
                 });
                 if let Some(next) = neighbor {
                     self.set_focus(Some(next));
-                } else if let Some(monitor) =
-                    self.neighbor_monitor(self.active_monitor, direction, false)
+                } else if let Some(monitor) = self.neighbor_monitor(self.active_monitor, direction)
                 {
                     self.active_monitor = monitor;
                     self.set_focus(self.fallback_focus(self.current_workspace()));
@@ -677,14 +646,8 @@ impl World {
                     self.move_window_to(id, target, follow);
                 }
             }
-            Command::RecentWorkspace => {
-                if let Some(id) = self.recent_workspace {
-                    self.switch_workspace(id);
-                }
-            }
             Command::FocusMonitor(direction) => {
-                if let Some(monitor) = self.neighbor_monitor(self.active_monitor, direction, false)
-                {
+                if let Some(monitor) = self.neighbor_monitor(self.active_monitor, direction) {
                     self.active_monitor = monitor;
                     self.set_focus(self.fallback_focus(self.current_workspace()));
                 }
@@ -694,35 +657,9 @@ impl World {
                     && let Some(monitor) = self.neighbor_monitor(
                         self.workspaces[self.windows[&id].workspace.index()].monitor,
                         direction,
-                        false,
                     )
                 {
                     self.move_window_to(id, self.active[&monitor], true);
-                }
-            }
-            Command::MoveWorkspace(direction) => {
-                if let Some(monitor) = self.neighbor_monitor(self.active_monitor, direction, true) {
-                    let source = self.active_monitor;
-                    let ws = self.current_workspace();
-                    let other = self.active[&monitor];
-                    let from = self.monitor(source).unwrap().work_area;
-                    let to = self.monitor(monitor).unwrap().work_area;
-                    self.workspaces[ws.index()].monitor = monitor;
-                    self.workspaces[other.index()].monitor = source;
-                    self.disconnected_workspaces.remove(&self.workspaces[ws.index()].name);
-                    self.disconnected_workspaces.remove(&self.workspaces[other.index()].name);
-                    self.active.insert(monitor, ws);
-                    self.active.insert(source, other);
-                    self.active_monitor = monitor;
-                    for window in self.windows.values_mut() {
-                        if window.workspace == ws {
-                            window.info.monitor = monitor;
-                            window.floating_rect = window.floating_rect.remapped(&from, &to);
-                        } else if window.workspace == other {
-                            window.info.monitor = source;
-                            window.floating_rect = window.floating_rect.remapped(&to, &from);
-                        }
-                    }
                 }
             }
             Command::Pause => self.paused = !self.paused,
@@ -763,10 +700,8 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
         } | Event::Command(
             Command::Focus(_)
                 | Command::Workspace(_)
-                | Command::RecentWorkspace
                 | Command::FocusMonitor(_)
                 | Command::MoveToMonitor(_)
-                | Command::MoveWorkspace(_)
                 | Command::MoveToWorkspace { follow: true, .. }
         )
     );
@@ -970,9 +905,6 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                 rebuilt.active.insert(rebuilt.active_monitor, workspace);
                 rebuilt.set_focus(Some(id));
             }
-            rebuilt.recent_workspace = next
-                .recent_workspace
-                .and_then(|id| rebuilt.workspace_named(&next.workspaces[id.index()].name).ok());
             next = rebuilt;
         }
         Event::MonitorsChanged(monitors) => {
@@ -1098,7 +1030,7 @@ mod tests {
         *world = reduce(world, event).unwrap().world;
     }
     #[test]
-    fn switch_move_recent_and_serialization_preserve_layout() {
+    fn move_follow_switch_and_serialization_preserve_layout() {
         let mut w = world();
         for id in 1..=4 {
             apply(&mut w, Event::WindowAdded(window(id)));
@@ -1106,7 +1038,7 @@ mod tests {
         apply(&mut w, Event::Command("move-to-workspace 2 --follow".parse().unwrap()));
         assert_eq!(w.current_workspace(), WorkspaceId(1));
         assert_eq!(w.plan().placements.iter().filter(|p| p.visible).count(), 1);
-        apply(&mut w, Event::Command(Command::RecentWorkspace));
+        apply(&mut w, Event::Command(Command::Workspace("1".into())));
         assert_eq!(w.current_workspace(), WorkspaceId(0));
         let restored: World = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
         restored.check().unwrap();
@@ -1183,15 +1115,13 @@ mod tests {
         assert_eq!(w.workspaces[0].tree.windows(), [WindowId(3), WindowId(2), WindowId(1)]);
     }
     #[test]
-    fn reload_retains_recent_workspace_by_name_when_order_changes() {
+    fn reload_retains_active_workspace_by_name_when_order_changes() {
         let mut w = world();
         apply(&mut w, Event::Command(Command::Workspace("2".into())));
         let mut config = w.config.clone();
-        config.workspaces.swap(0, 2);
+        config.workspaces.swap(1, 2);
         apply(&mut w, Event::ConfigChanged(Box::new(config)));
         assert_eq!(w.workspaces[w.current_workspace().index()].name, "2");
-        apply(&mut w, Event::Command(Command::RecentWorkspace));
-        assert_eq!(w.workspaces[w.current_workspace().index()].name, "1");
     }
     #[test]
     fn reload_removes_workspace_without_losing_windows() {
@@ -1410,8 +1340,6 @@ matches=[{process={regex="^(chat|assistant)$"}}]
             "alt+shift+oem_plus",
             "alt+oem_question",
             "alt+shift+space",
-            "alt+tab",
-            "alt+shift+tab",
             "alt+shift+r",
             "alt+shift+e",
             "alt+shift+q",
@@ -1442,7 +1370,6 @@ matches=[{process={regex="^(chat|assistant)$"}}]
         assert_eq!(transition.plan.focus, Some(WindowId(1)));
         w = transition.world;
         assert_eq!(w.current_workspace(), WorkspaceId(0));
-        assert_eq!(w.recent_workspace, Some(WorkspaceId(1)));
         assert_eq!(w.workspaces[0].tree.snapshot(), original_tree);
         assert_eq!(w.workspaces[1].tree.snapshot(), other_tree);
         assert_eq!(
@@ -1464,14 +1391,12 @@ matches=[{process={regex="^(chat|assistant)$"}}]
             apply(&mut w, Event::WindowAdded(info));
         }
         let active = w.active.clone();
-        let recent = w.recent_workspace;
         let trees: Vec<_> = w.workspaces.iter().map(|ws| ws.tree.snapshot()).collect();
         let placements = w.plan().placements;
         for id in [3, 4, 1, 2] {
             apply(&mut w, Event::WindowFocused(WindowId(id)));
             assert_eq!(w.focused, Some(WindowId(id)));
             assert_eq!(w.active, active);
-            assert_eq!(w.recent_workspace, recent);
             assert_eq!(w.plan().placements, placements);
             assert_eq!(w.workspaces.iter().map(|ws| ws.tree.snapshot()).collect::<Vec<_>>(), trees);
         }
@@ -1564,7 +1489,7 @@ matches=[{process={regex="^(chat|assistant)$"}}]
                         workspace: ((seed >> 12) % 10 + 1).to_string(),
                         follow: true,
                     },
-                    _ => Command::RecentWorkspace,
+                    _ => Command::MoveToMonitor(direction),
                 };
                 apply(&mut w, Event::Command(command));
                 let placements = w.plan().placements;

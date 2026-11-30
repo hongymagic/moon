@@ -149,6 +149,17 @@ mod tests {
     }
 
     #[test]
+    fn default_and_legacy_profiles_leave_the_windows_task_switcher_free() {
+        for config in [
+            Config::default(),
+            Config::load("[bindings]\n'Alt + Tab'=['recent-workspace']\n'alt+shift+tab'=['move-workspace right']").unwrap(),
+        ] {
+            let bindings = configured_bindings(&world(config));
+            assert!(bindings.iter().all(|binding| !crate::config::parse_chord(&binding.chord).unwrap().is_task_switch()));
+        }
+    }
+
+    #[test]
     fn live_shortcuts_follow_mode_pause_aliases_and_disabled_bindings() {
         let config = Config::load(
             "[bindings]\n'alt+h'=[]\n'alt+l'=['nothing']\n[aliases]\nnothing=[]\nresume=['pause']\n[modes.edit]\n'alt+p'=['resume']\n'alt+h'=['focus left']\n",

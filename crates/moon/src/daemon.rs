@@ -50,6 +50,7 @@ struct Daemon {
     carousel: Carousel,
     values: BTreeMap<String, String>,
     error: Option<String>,
+    last_focus_refusal: Option<String>,
     transactions: VecDeque<Value>,
     subscribers: Vec<(Value, SyncSender<Value>)>,
     started: Instant,
@@ -232,6 +233,7 @@ pub fn run(options: Options) -> Result<()> {
             record = Journal::read(&path)?;
             let mut saved: World =
                 serde_json::from_value(record.world.clone()).context("read restart state")?;
+            saved.config.remove_retired_workspace_commands();
             saved.config.validate().map_err(anyhow::Error::msg)?;
             saved.check().map_err(anyhow::Error::msg)?;
             let mut stale = Vec::new();
@@ -349,6 +351,7 @@ pub fn run(options: Options) -> Result<()> {
         carousel: Carousel::new()?,
         values: BTreeMap::new(),
         error: None,
+        last_focus_refusal: None,
         transactions: VecDeque::new(),
         subscribers: Vec::new(),
         started,
@@ -1030,9 +1033,12 @@ impl Daemon {
                 && !platform::is_minimized(id)
                 && platform::window_on_current_virtual_desktop(id).unwrap_or(false)
                 && self.world.windows.get(&id).is_some_and(|window| !window.suspended)
-                && let Err(error) = platform::focus(id)
+                && platform::foreground() != Some(id)
+                && platform::focus(id).is_err()
             {
-                self.error = Some(format!("Focus was refused: {error}"));
+                // Windows may keep the foreground even between ordinary applications.
+                // This is diagnostic history, not an error a config reload can fix.
+                self.last_focus_refusal = Some(format!("Windows declined to focus window {id}"));
             }
             for id in plan.close {
                 if self.world.game_protected(id) {
@@ -1634,7 +1640,7 @@ impl Daemon {
             "undo" => serde_json::to_value(self.undo.status(&self.world, self.session_suspended))?,
             "transactions" => serde_json::to_value(&self.transactions)?,
             "stats" => {
-                json!({"process_id":process::id(),"executable":std::env::current_exe()?,"config_path":config_path(&self.options),"config_explicit":self.options.config.is_some(),"carousel_active":self.carousel.is_active(),"session_suspended":self.session_suspended,"paused":self.world.paused,"token":platform::token_capabilities(process::id())?,"uptime_seconds":self.started.elapsed().as_secs_f64(),"ready_us":self.ready_us,"revision":self.world.revision,"managed_windows":self.world.windows.len(),"resources":runtime::resource_stats()?,"surface_pixel_bytes":self.surfaces.as_ref().map_or(0, Surfaces::surface_pixel_bytes),"renderer":self.surfaces.as_ref().map(Surfaces::diagnostics),"hooks":hooks::stats(),"key_to_placed_us":self.key_latencies,"key_to_dispatch_us":self.dispatch_latencies,"recent_transactions":self.transactions,"last_error":self.error})
+                json!({"process_id":process::id(),"executable":std::env::current_exe()?,"config_path":config_path(&self.options),"config_explicit":self.options.config.is_some(),"carousel_active":self.carousel.is_active(),"session_suspended":self.session_suspended,"paused":self.world.paused,"token":platform::token_capabilities(process::id())?,"uptime_seconds":self.started.elapsed().as_secs_f64(),"ready_us":self.ready_us,"revision":self.world.revision,"managed_windows":self.world.windows.len(),"resources":runtime::resource_stats()?,"surface_pixel_bytes":self.surfaces.as_ref().map_or(0, Surfaces::surface_pixel_bytes),"renderer":self.surfaces.as_ref().map(Surfaces::diagnostics),"hooks":hooks::stats(),"key_to_placed_us":self.key_latencies,"key_to_dispatch_us":self.dispatch_latencies,"recent_transactions":self.transactions,"last_error":self.error,"last_focus_refusal":self.last_focus_refusal})
             }
             _ => bail!("unknown query {query:?}"),
         })

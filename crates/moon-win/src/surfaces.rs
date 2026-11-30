@@ -8,7 +8,7 @@ use moon_core::{
 };
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
     sync::{Arc, Mutex},
     time::Instant,
@@ -1054,11 +1054,10 @@ struct BorderBrush {
 
 fn border_brush(
     graphics: &Graphics,
-    cached: &mut Vec<BorderBrush>,
-    index: usize,
+    cached: &mut Option<BorderBrush>,
     colors: &[String; 2],
 ) -> Result<ID2D1LinearGradientBrush> {
-    if cached.get(index).is_none_or(|cached| cached.colors != *colors) {
+    if cached.as_ref().is_none_or(|cached| cached.colors != *colors) {
         unsafe {
             let stops = [
                 D2D1_GRADIENT_STOP { position: 0.0, color: parse_color(&colors[0], 1.0) },
@@ -1075,17 +1074,12 @@ fn border_brush(
                 None,
                 &collection,
             )?;
-            let cached_brush = BorderBrush { colors: colors.clone(), brush };
-            if index == cached.len() {
-                cached.push(cached_brush);
-            } else {
-                cached[index] = cached_brush;
-            }
+            *cached = Some(BorderBrush { colors: colors.clone(), brush });
         }
         let mut counters = graphics.diagnostics.borrow_mut();
         counters.gradient_brushes_created = counters.gradient_brushes_created.saturating_add(1);
     }
-    Ok(cached[index].brush.clone())
+    Ok(cached.as_ref().expect("created brush").brush.clone())
 }
 
 struct Canvas {
@@ -1101,7 +1095,7 @@ struct Canvas {
     // Entries are replaced in place; no text or widget history is retained.
     text_format: Option<TextFormat>,
     text_layouts: TextLayouts,
-    border_brushes: Vec<BorderBrush>,
+    border_brush: Option<BorderBrush>,
     _target: IDCompositionTarget,
     visual: IDCompositionVisual,
     visible: bool,
@@ -1225,7 +1219,7 @@ impl Canvas {
                 return Err(error);
             }
             if border {
-                // The last ring disappears by destroying this monitor's underlay.
+                // Removing the ring destroys its underlay.
                 // Keep DWM from animating a snapshot of the retired border.
                 let disabled = BOOL::from(true);
                 let _ = DwmSetWindowAttribute(
@@ -1297,7 +1291,7 @@ impl Canvas {
                 border_atlas: None,
                 text_format: None,
                 text_layouts: TextLayouts::default(),
-                border_brushes: Vec::new(),
+                border_brush: None,
                 _target: target,
                 visual,
                 visible: false,
@@ -1309,22 +1303,15 @@ impl Canvas {
         }
     }
 
-    fn position(&mut self, requested: Rect, visible: bool) -> Result<()> {
+    fn position_bar(&mut self, requested: Rect, visible: bool) -> Result<()> {
         unsafe {
-            let (is_appbar, click_through, appbar_dirty) = {
-                let data = self.data.borrow();
-                (data.appbar, data.click_through, data.appbar_dirty)
-            };
-            let rect = if is_appbar {
-                if requested != self.requested_rect || self.visible != visible || appbar_dirty {
-                    self.appbar_position(requested, visible)
-                } else {
-                    self.rect
-                }
+            let dirty = self.data.borrow().appbar_dirty;
+            let rect = if requested != self.requested_rect || self.visible != visible || dirty {
+                self.appbar_position(requested, visible)
             } else {
-                requested
+                self.rect
             };
-            if self.visible && !visible && is_appbar {
+            if self.visible && !visible {
                 if let Some(tooltip) = &mut self.tooltip {
                     tooltip.update(&[]);
                 }
@@ -1334,13 +1321,13 @@ impl Canvas {
                 data.pressed = None;
             }
             let resized = self.rect.width != rect.width || self.rect.height != rect.height;
-            if is_appbar && resized {
+            if resized {
                 self.surface = None;
             }
             if self.rect != rect || self.visible != visible {
                 SetWindowPos(
                     self.hwnd,
-                    Some(if click_through { HWND_BOTTOM } else { HWND_TOPMOST }),
+                    Some(HWND_TOPMOST),
                     rect.x,
                     rect.y,
                     rect.width,
@@ -1353,6 +1340,39 @@ impl Canvas {
             self.visible = visible;
             Ok(())
         }
+    }
+
+    /// Keep this ring immediately behind its own tile even if only Z order changed.
+    /// A disappearing target is an ordinary window event during a render pass.
+    fn position_border(&mut self, rect: Rect, window: WindowId, process_id: u32) -> Result<bool> {
+        if crate::platform::process_id(window) != process_id || process_id == 0 {
+            return Ok(false);
+        }
+        let target = crate::platform::hwnd(window);
+        unsafe {
+            if self.rect != rect
+                || !self.visible
+                || GetWindow(self.hwnd, GW_HWNDPREV).ok() != Some(target)
+            {
+                if let Err(error) = SetWindowPos(
+                    self.hwnd,
+                    Some(target),
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                ) {
+                    if crate::platform::process_id(window) != process_id {
+                        return Ok(false);
+                    }
+                    return Err(error);
+                }
+                self.rect = rect;
+                self.visible = true;
+            }
+        }
+        Ok(true)
     }
 
     fn appbar_position(&mut self, requested: Rect, visible: bool) -> Rect {
@@ -1556,16 +1576,12 @@ impl Canvas {
         }
     }
 
-    fn draw_borders(&mut self, graphics: &Graphics, borders: &[&BorderScene]) -> Result<()> {
+    fn draw_border(&mut self, graphics: &Graphics, border: &BorderScene) -> Result<()> {
         unsafe {
             let bounds = Rect::new(0, 0, self.rect.width, self.rect.height);
-            let regions = borders.iter().flat_map(|border| {
-                ring_regions(
-                    border.rect.translated(-self.rect.x, -self.rect.y),
-                    border.radius.max(border.width).ceil() as i32 + 2,
-                    bounds,
-                )
-            });
+            let rect = border.rect.translated(-self.rect.x, -self.rect.y);
+            let regions =
+                ring_regions(rect, border.radius.max(border.width).ceil() as i32 + 2, bounds);
             let (pieces, needed) = pack_border_atlas(regions);
             if self
                 .border_atlas
@@ -1618,31 +1634,21 @@ impl Canvas {
                 };
                 visual.SetTransform2(&transform)?;
             }
-            self.border_brushes.truncate(borders.len());
-            let painted = borders
-                .iter()
-                .enumerate()
-                .map(|(index, border)| -> Result<_> {
-                    let rect = border.rect.translated(-self.rect.x, -self.rect.y);
-                    let brush =
-                        border_brush(graphics, &mut self.border_brushes, index, &border.colors)?;
-                    let span = (rect.width + rect.height) as f32 / 2.0;
-                    brush.SetStartPoint(Vector2 { X: rect.x as f32, Y: rect.y as f32 });
-                    brush.SetEndPoint(Vector2 { X: rect.x as f32 + span, Y: rect.y as f32 + span });
-                    let half = border.width / 2.0;
-                    let outline = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: rect.x as f32 + half,
-                            top: rect.y as f32 + half,
-                            right: rect.right() as f32 - half,
-                            bottom: rect.bottom() as f32 - half,
-                        },
-                        radiusX: border.radius,
-                        radiusY: border.radius,
-                    };
-                    Ok((rect, outline, brush, border.width))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let brush = border_brush(graphics, &mut self.border_brush, &border.colors)?;
+            let span = (rect.width + rect.height) as f32 / 2.0;
+            brush.SetStartPoint(Vector2 { X: rect.x as f32, Y: rect.y as f32 });
+            brush.SetEndPoint(Vector2 { X: rect.x as f32 + span, Y: rect.y as f32 + span });
+            let half = border.width / 2.0;
+            let outline = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.x as f32 + half,
+                    top: rect.y as f32 + half,
+                    right: rect.right() as f32 - half,
+                    bottom: rect.bottom() as f32 - half,
+                },
+                radiusX: border.radius,
+                radiusY: border.radius,
+            };
             let drawing = Drawing::begin(graphics, surface, *capacity, DrawKind::Border)?;
             self.context.Clear(Some(&D2D1_COLOR_F::default()));
             let mut base = Matrix3x2::default();
@@ -1672,11 +1678,7 @@ impl Canvas {
                     }
                 };
                 self.context.SetTransform(&transform);
-                for (_, outline, brush, width) in
-                    painted.iter().filter(|(rect, _, _, _)| rect.intersects(&piece.target))
-                {
-                    self.context.DrawRoundedRectangle(outline, brush, *width, None);
-                }
+                self.context.DrawRoundedRectangle(&outline, &brush, border.width, None);
             }
             drawing.finish()?;
             Ok(())
@@ -1850,7 +1852,7 @@ impl NativeEdge {
 /// Keep this on the message-loop thread, dropping it before COM is uninitialized.
 pub struct Surfaces {
     bars: BTreeMap<MonitorId, Canvas>,
-    borders: BTreeMap<MonitorId, Canvas>,
+    borders: BTreeMap<WindowId, Canvas>,
     graphics: Graphics,
     commands: Arc<Mutex<Vec<String>>>,
     previous: Option<Scene>,
@@ -1928,7 +1930,6 @@ impl Surfaces {
             .and_then(|id| world.games.sessions.get(&id))
             .or_else(|| world.games.sessions.values().next());
         self._tray.update(world.paused, error.is_some(), self.preferences.contrast, game)?;
-        self.update_native_edges(world, values.get("system.theme").map(String::as_str));
         match self.render(world, values, error) {
             Ok(()) => Ok(()),
             Err(_) => {
@@ -1948,7 +1949,9 @@ impl Surfaces {
                 self.graphics = Graphics::new(diagnostics)?;
                 self.render(world, values, error)
             }
-        }
+        }?;
+        self.update_native_edges(world, values.get("system.theme").map(String::as_str));
+        Ok(())
     }
     fn update_native_edges(&mut self, world: &World, system_theme: Option<&str>) {
         self.native_edges.retain(|id, edge| {
@@ -2010,8 +2013,10 @@ impl Surfaces {
                     )
                     .map(rgb_to_colorref)
                     .unwrap_or(0xffff_ffff)
-            } else {
+            } else if self.borders.contains_key(id) {
                 0xffff_fffe
+            } else {
+                edge.original
             };
             if edge.current != desired {
                 edge.apply(*id, desired);
@@ -2042,21 +2047,40 @@ impl Surfaces {
                 if visible && !canvas.visible {
                     entering.push(id);
                 }
-                canvas.position(requested, visible)?;
+                canvas.position_bar(requested, visible)?;
                 Ok::<_, windows::core::Error>(canvas.rect)
             })?;
         self.preferences.apply(&mut scene);
-        // Border scenes contain absolute ring rectangles, not monitor bounds.
-        // A bounds change can require a new canvas even when those rings match.
-        let changed = self.previous.as_ref() != Some(&scene)
-            || self.bars.values().any(|canvas| canvas.data.borrow().interaction_dirty)
-            || world.monitors.iter().any(|monitor| {
-                scene.borders.iter().any(|border| border.monitor == monitor.id)
-                    && self
-                        .borders
-                        .get(&monitor.id)
-                        .is_none_or(|canvas| canvas.rect != monitor.bounds)
-            });
+        let mut visible_borders = BTreeSet::new();
+        let mut redraw_borders = Vec::new();
+        for (index, border) in scene.borders.iter().enumerate() {
+            let bounds = world.monitor(border.monitor).expect("scene monitor").bounds;
+            let Some(rect) = clipped_rect(border.rect, bounds) else { continue };
+            let pid = world.windows[&border.window].info.process_id;
+            let canvas = match self.borders.entry(border.window) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    if crate::platform::process_id(border.window) != pid {
+                        continue;
+                    }
+                    entry.insert(Canvas::new(&self.graphics, rect, true, self.commands.clone())?)
+                }
+            };
+            let redraw = !canvas.visible
+                || canvas.rect != rect
+                || self.previous.as_ref().and_then(|scene| scene.borders.get(index))
+                    != Some(border);
+            if canvas.position_border(rect, border.window, pid)? {
+                if redraw {
+                    redraw_borders.push(border);
+                }
+                visible_borders.insert(border.window);
+            }
+        }
+        self.borders.retain(|id, _| visible_borders.contains(id));
+        let changed = !redraw_borders.is_empty()
+            || self.previous.as_ref() != Some(&scene)
+            || self.bars.values().any(|canvas| canvas.data.borrow().interaction_dirty);
         if changed {
             let mut counters = self.graphics.diagnostics.borrow_mut();
             counters.changed_scenes = counters.changed_scenes.saturating_add(1);
@@ -2069,7 +2093,6 @@ impl Surfaces {
             // the message loop free immediately after this scene is submitted.
             unsafe { self.graphics.composition.WaitForCommitCompletion()? };
         }
-        self.borders.retain(|id, _| world.monitors.iter().any(|monitor| monitor.id == *id));
         for bar in &scene.bars {
             let canvas = self.bars.get_mut(&bar.monitor).expect("inserted canvas");
             canvas.text_layouts.prepare(bar.items.len(), bar.visible);
@@ -2113,35 +2136,11 @@ impl Surfaces {
             }
             canvas.data.borrow_mut().interaction_dirty = false;
         }
-        for monitor in &world.monitors {
-            let rings: Vec<_> =
-                scene.borders.iter().filter(|border| border.monitor == monitor.id).collect();
-            if rings.is_empty() {
-                self.borders.remove(&monitor.id);
-                continue;
-            }
-            let recreated =
-                self.borders.get(&monitor.id).is_none_or(|canvas| canvas.rect != monitor.bounds);
-            if recreated {
-                self.borders.remove(&monitor.id);
-            }
-            if !self.borders.contains_key(&monitor.id) {
-                self.borders.insert(
-                    monitor.id,
-                    Canvas::new(&self.graphics, monitor.bounds, true, self.commands.clone())?,
-                );
-            }
-            let canvas = self.borders.get_mut(&monitor.id).expect("inserted canvas");
-            canvas.position(monitor.bounds, true)?;
-            let same = self.previous.as_ref().is_some_and(|old| {
-                old.borders
-                    .iter()
-                    .filter(|border| border.monitor == monitor.id)
-                    .eq(rings.iter().copied())
-            });
-            if !same || recreated {
-                canvas.draw_borders(&self.graphics, &rings)?;
-            }
+        for border in redraw_borders {
+            self.borders
+                .get_mut(&border.window)
+                .expect("positioned border")
+                .draw_border(&self.graphics, border)?;
         }
         if changed {
             unsafe {
@@ -2392,16 +2391,18 @@ fn ring_regions(rect: Rect, thickness: i32, bounds: Rect) -> Vec<Rect> {
         ),
     ]
     .into_iter()
-    .filter_map(|region| {
-        let clipped = Rect::from_edges(
-            region.x.max(bounds.x),
-            region.y.max(bounds.y),
-            region.right().min(bounds.right()),
-            region.bottom().min(bounds.bottom()),
-        );
-        (!clipped.is_empty()).then_some(clipped)
-    })
+    .filter_map(|region| clipped_rect(region, bounds))
     .collect()
+}
+
+fn clipped_rect(rect: Rect, bounds: Rect) -> Option<Rect> {
+    let clipped = Rect::from_edges(
+        rect.x.max(bounds.x),
+        rect.y.max(bounds.y),
+        rect.right().min(bounds.right()),
+        rect.bottom().min(bounds.bottom()),
+    );
+    (!clipped.is_empty()).then_some(clipped)
 }
 
 #[cfg(test)]
@@ -2631,12 +2632,12 @@ mod tests {
             assert!(ellipsis.is_some());
         }
 
-        let mut brushes = Vec::new();
+        let mut brushes: [Option<BorderBrush>; 8] = Default::default();
         let colors = ["#ff0000".into(), "#0000ff".into()];
-        let first = border_brush(&graphics, &mut brushes, 0, &colors).unwrap();
+        let first = border_brush(&graphics, &mut brushes[0], &colors).unwrap();
         for _ in 0..128 {
-            for index in 0..8 {
-                let reused = border_brush(&graphics, &mut brushes, index, &colors).unwrap();
+            for (index, brush) in brushes.iter_mut().enumerate() {
+                let reused = border_brush(&graphics, brush, &colors).unwrap();
                 if index == 0 {
                     assert_eq!(reused.as_raw(), first.as_raw());
                 }
@@ -2644,7 +2645,7 @@ mod tests {
         }
         assert_eq!(diagnostics.borrow().gradient_brushes_created, 8);
         let recolored =
-            border_brush(&graphics, &mut brushes, 0, &["#00ff00".into(), "#ffffff".into()])
+            border_brush(&graphics, &mut brushes[0], &["#00ff00".into(), "#ffffff".into()])
                 .unwrap();
         assert_ne!(recolored.as_raw(), first.as_raw());
         assert_eq!(diagnostics.borrow().gradient_brushes_created, 9);
@@ -2970,33 +2971,98 @@ mod tests {
         assert_eq!(data.release(Point::new(35, 5)), None);
     }
 
-    #[test]
-    fn native_edge_rejects_wrong_process_owner() {
-        struct OwnedWindow(HWND);
-        impl Drop for OwnedWindow {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = DestroyWindow(self.0);
-                }
+    struct OwnedWindow(HWND);
+    impl OwnedWindow {
+        fn new() -> Result<Self> {
+            unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!("Moon border test"),
+                    WS_POPUP,
+                    -20000,
+                    -20000,
+                    64,
+                    64,
+                    None,
+                    None,
+                    Some(GetModuleHandleW(None)?.into()),
+                    None,
+                )
+                .map(Self)
             }
         }
-        let window = OwnedWindow(unsafe {
-            CreateWindowExW(
-                WS_EX_NOACTIVATE,
-                w!("STATIC"),
-                w!("moon native edge ownership test"),
-                WS_POPUP,
+    }
+    impl Drop for OwnedWindow {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn tile_borders_follow_their_windows_when_another_app_changes_z_order() -> Result<()> {
+        let _apartment = crate::platform::Apartment::new()?;
+        let graphics = Graphics::new(Rc::default())?;
+        let upper = OwnedWindow::new()?;
+        let lower = OwnedWindow::new()?;
+        let other = OwnedWindow::new()?;
+        let place_after = |window, anchor| unsafe {
+            SetWindowPos(
+                window,
+                Some(anchor),
                 0,
                 0,
-                64,
-                64,
-                None,
-                None,
-                Some(GetModuleHandleW(None).unwrap().into()),
-                None,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
             )
-            .unwrap()
-        });
+        };
+        place_after(upper.0, HWND_BOTTOM)?;
+        place_after(lower.0, upper.0)?;
+        place_after(other.0, upper.0)?;
+        let upper_id = crate::platform::window_id(upper.0);
+        let lower_id = crate::platform::window_id(lower.0);
+        let pid = std::process::id();
+        let rect = Rect::new(-20004, -20004, 72, 72);
+        let mut upper_ring = Canvas::new(&graphics, rect, true, Default::default())?;
+        let mut lower_ring = Canvas::new(&graphics, rect, true, Default::default())?;
+        assert!(upper_ring.position_border(rect, upper_id, pid)?);
+        assert!(lower_ring.position_border(rect, lower_id, pid)?);
+        let ring = BorderScene {
+            window: upper_id,
+            monitor: MonitorId(1),
+            rect,
+            focused: true,
+            width: 4.0,
+            radius: 8.0,
+            colors: ["#ff0000".into(), "#0000ff".into()],
+        };
+        upper_ring.draw_border(&graphics, &ring)?;
+        lower_ring.draw_border(&graphics, &BorderScene { window: lower_id, ..ring })?;
+        unsafe {
+            graphics.composition.Commit()?;
+            graphics.composition.WaitForCommitCompletion()?;
+        }
+        let below = |window| unsafe { GetWindow(window, GW_HWNDNEXT) };
+        assert_eq!(below(upper.0)?, upper_ring.hwnd);
+        assert_eq!(below(upper_ring.hwnd)?, other.0);
+        assert_eq!(below(lower.0)?, lower_ring.hwnd);
+        place_after(other.0, upper.0)?;
+        assert_eq!(below(upper.0)?, other.0);
+        assert!(upper_ring.position_border(rect, upper_id, pid)?);
+        assert_eq!(below(upper.0)?, upper_ring.hwnd);
+        assert_eq!(below(upper_ring.hwnd)?, other.0);
+        assert!(!upper_ring.position_border(rect, upper_id, pid.wrapping_add(1))?);
+        drop(upper);
+        assert!(!upper_ring.position_border(rect, upper_id, pid)?);
+        Ok(())
+    }
+
+    #[test]
+    fn native_edge_rejects_wrong_process_owner() {
+        let window = OwnedWindow::new().unwrap();
         let id = crate::platform::window_id(window.0);
         let process_id = crate::platform::process_id(id);
         let wrong_owner = process_id.wrapping_add(1).max(1);

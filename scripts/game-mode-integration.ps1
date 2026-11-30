@@ -114,6 +114,8 @@ automatic=false
 pass-every-key=true
 [bindings]
 "alt+minus"=["pause"]
+"alt+tab"=["recent-workspace"]
+"alt+shift+tab"=["move-workspace right"]
 [[rules]]
 game-mode="always"
 matches=[{process={equals="testwin"},title={equals="moon test window 1"}}]
@@ -194,6 +196,14 @@ try {
     Wait-MoonCondition -Description 'one-off end overrides the executable rule' -Condition {
         @(Query-GameFixture windows | Where-Object id -eq $game).Count -eq 1
     }
+    if (@((Query-GameFixture shortcuts).bindings | Where-Object { $_.chord -in @('alt+tab','alt+shift+tab') }).Count) {
+        throw 'A retired binding still intercepts the Windows task switcher outside game mode.'
+    }
+    [MoonGameFixture]::Chord($game,$helper.Id,9,$false)
+    Wait-GameFocus $desktop $false
+    [MoonGameFixture]::Chord($desktop,$helper.Id,9,$false)
+    Wait-GameFocus $game $false
+    Passed 'An upgraded profile uses native app switching with both windows outside game mode'
     $null=Invoke-MoonRpc -Method command -Commands @('restart') -DevelopmentPath $moon
     Wait-MoonCondition -Description 'restarted daemon owns this test configuration' -Condition {
         $current=Query-GameFixture stats

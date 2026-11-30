@@ -330,8 +330,50 @@ impl Config {
                 config.rules.push(rule);
             }
         }
+        config.remove_retired_workspace_commands();
         config.validate().map_err(ConfigError::from)?;
         Ok(config)
+    }
+    /// Old profiles and restart journals can contain the former workspace commands.
+    /// Keep empty binding lists as explicit unbindings when they override a default.
+    pub fn remove_retired_workspace_commands(&mut self) {
+        fn retired(text: &str) -> bool {
+            let mut words = text.split_whitespace();
+            match words.next() {
+                Some("recent-workspace") => words.next().is_none(),
+                Some("focus") => {
+                    words.next() == Some("--recent-workspace") && words.next().is_none()
+                }
+                Some("move-workspace") => {
+                    let direction = match words.next() {
+                        Some("--direction") => words.next(),
+                        direction => direction,
+                    };
+                    direction.and_then(crate::geometry::Direction::parse).is_some()
+                        && words.next().is_none()
+                }
+                _ => false,
+            }
+        }
+        // An exact, user-defined alias takes precedence over a built-in verb.
+        let aliases: BTreeSet<_> =
+            self.aliases.keys().filter(|name| retired(name)).cloned().collect();
+        let keep = |text: &String| !retired(text) || aliases.contains(text);
+        for commands in self
+            .bindings
+            .values_mut()
+            .chain(self.modes.values_mut().flat_map(|bindings| bindings.values_mut()))
+            .chain(self.aliases.values_mut())
+            .chain(self.rules.iter_mut().map(|rule| &mut rule.commands))
+            .chain([&mut self.hooks.startup, &mut self.hooks.reload, &mut self.hooks.shutdown])
+        {
+            commands.retain(keep);
+        }
+        for widget in &mut self.bar.widgets {
+            if widget.click.as_ref().is_some_and(|command| !keep(command)) {
+                widget.click = None;
+            }
+        }
     }
     pub fn game_rule(&self, process: &str, class: &str, title: &str) -> Option<GameRule> {
         self.rules.iter().rev().find_map(|rule| {
@@ -781,6 +823,43 @@ pub fn migrate(source: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retired_commands_leave_other_actions_and_personal_aliases_intact() {
+        let config = Config::load(
+            r#"
+[bindings]
+'alt+tab' = ['previous', 'focus right']
+'alt+h' = ['move-workspace right']
+[aliases]
+previous = ['focus --recent-workspace']
+'move-workspace left' = ['workspace 2']
+[modes.edit]
+'alt+shift+tab' = ['move-workspace --direction down']
+[hooks]
+startup = ['recent-workspace', 'move-workspace left']
+"#,
+        )
+        .unwrap();
+        assert!(config.commands("previous").unwrap().is_empty());
+        assert_eq!(config.bindings["alt+tab"], ["previous", "focus right"]);
+        assert!(config.bindings["alt+h"].is_empty());
+        assert!(config.modes["edit"]["alt+shift+tab"].is_empty());
+        assert_eq!(config.hooks.startup, ["move-workspace left"]);
+        assert_eq!(
+            config.commands("move-workspace left").unwrap(),
+            [Command::Workspace("2".into())]
+        );
+        for old in [
+            "recent-workspace",
+            "focus --recent-workspace",
+            "move-workspace right",
+            "move-workspace --direction down",
+        ] {
+            assert!(config.commands(old).is_err());
+        }
+        assert!(Config::load("[bindings]\n'alt+tab'=['move-workspace typo']").is_err());
+    }
+
     #[test]
     fn defaults_are_valid_and_round_trip() {
         let config = Config::load(DEFAULT_CONFIG).unwrap();

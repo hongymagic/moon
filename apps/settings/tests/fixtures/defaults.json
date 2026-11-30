@@ -133,9 +133,7 @@
     "alt+shift+r": ["reload"],
     "alt+shift+right": ["move right"],
     "alt+shift+space": ["toggle-floating"],
-    "alt+shift+tab": ["move-workspace right"],
     "alt+shift+up": ["move up"],
-    "alt+tab": ["recent-workspace"],
     "alt+up": ["focus up"],
     "alt+ctrl+space": ["overview"],
     "alt+ctrl+z": ["undo"]

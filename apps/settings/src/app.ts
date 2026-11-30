@@ -836,7 +836,6 @@ function describeCommand(command: string): string {
     "toggle-fullscreen": "Toggle fullscreen",
     "set-floating": "Float this window",
     "set-tiling": "Tile this window",
-    "recent-workspace": "Return to the previous workspace",
     pause: "Pause or resume Moon",
     reload: "Reload saved settings",
     exit: "Stop Moon and restore windows",

@@ -568,10 +568,10 @@ try {
     Assert-Placements
     $visibleAfterMove = @(Invoke-Moon query windows | Where-Object visible).Count
     if ($visibleAfterMove -ne 1) { throw "Move-and-follow did not isolate destination workspace (visible=$visibleAfterMove)" }
-    $null = Invoke-Moon recent-workspace
+    $null = Invoke-Moon workspace 1
     Assert-Placements
-    if (@(Invoke-Moon query windows | Where-Object visible).Count -ne 3) { throw 'Recent-workspace did not restore the previous workspace' }
-    Record-Pass 'workspace cloak uncloak and back-and-forth'
+    if (@(Invoke-Moon query windows | Where-Object visible).Count -ne 3) { throw 'Switching to workspace 1 did not restore its three windows' }
+    Record-Pass 'workspace cloak and uncloak after move-and-follow'
 
     $beforeGap = (Invoke-Moon query config).gaps.inner
     [IO.File]::WriteAllText($configFile, "config-version=1`n[gaps]`ninnre=99`n", $utf8)

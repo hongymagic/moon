@@ -333,9 +333,8 @@ moon focus|move left|right|up|down\n\
 moon resize width|height +2%|-2%\n\
 moon workspace NAME          Switch workspace\n\
 moon move-to-workspace NAME [--follow]\n\
-moon recent-workspace        Return to previous workspace\n\
 moon toggle-direction|toggle-floating|toggle-fullscreen|close\n\
-moon focus-monitor|move-to-monitor|move-workspace left|right|up|down\n\
+moon focus-monitor|move-to-monitor left|right|up|down\n\
 moon game-mode start|end\\n\\
 moon query games\\n\\
 moon pause|reload|restart|exit|restore|cheatsheet\n\

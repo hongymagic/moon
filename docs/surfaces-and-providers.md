@@ -2,7 +2,7 @@
 
 The main thread owns `Surfaces`. It renders immutable `moon-core::scene` values
 using one shared Direct3D 11 / Direct2D / DirectComposition device and DirectWrite
-text. Each monitor has a bar and a click-through border underlay. Bar clicks only
+text. Each monitor has a bar and each visible tiled window has a click-through border underlay. Bar clicks only
 enqueue commands. Notification-area controls use that same queue. Unchanged
 scenes do not redraw. GPU device loss recreates the graphics resources once and
 reports any subsequent failure to the daemon.
@@ -14,11 +14,14 @@ and Symbols Nerd Font for icon glyphs. Other configured text families use the
 Windows font collection. The [font assets](../crates/moon-win/assets/README.md)
 list the pinned release, checksums and licenses.
 
-Each monitor has one layered underlay HWND and one reusable border atlas.
+Each tile's layered underlay sits immediately behind that application window.
+Moon checks their relative order even when the layout has not changed. An app
+behind the tile stays behind its border. A dialog in front of the tile can
+cover both. Each underlay fits its ring within the monitor and reuses its border atlas.
 Long edge strips are split into slices no longer than 1,024 pixels, with vertical
 slices transposed into horizontal atlas rows. Longest-first shelf packing bounds
 unused space. Child visuals reference clipped regions of that shared atlas;
-their transforms put every slice back into physical monitor coordinates. Atlas
+their transforms put every slice back into its position around the tile. Atlas
 capacity grows only when needed. Global gradient coordinates stay consistent
 across slices, including rounded corners. A provider-only bar update does not
 redraw borders. All surfaces share one main-thread Direct2D device context.
@@ -124,15 +127,17 @@ otherwise unnecessary copy of its static bytes.
 Actual cross-process mouse injection proved that
 `WS_EX_LAYERED | WS_EX_TRANSPARENT` passes clicks through, while a disabled,
 nonlayered HWND did not. Compact per-edge HWNDs did not materially improve memory
-in the comparison, so the implementation retains the plan's one-underlay-HWND
-design. The major additional allocation came from WARP's lazy raster-worker
+in that comparison. The major additional allocation came from WARP's lazy raster-worker
 pool and queued composition frames.
 
 The AppBar reserves the configured height and removes that reservation on drop.
 It re-registers when Explorer restarts. The AppBar and tray allow only their
 required callback and Explorer-restart messages through the per-window message
 filter when running with UIAccess. Fullscreen hides the bar and releases
-its reservation. Native DWM edges are suppressed for ringed tiled windows and
+its reservation. Windows can decline a foreground request under its ordinary
+focus rules. Moon records the last refusal in `moon query stats` under
+`last_focus_refusal` and keeps the active-window title in the bar.
+Native DWM edges are suppressed for ringed tiled windows and
 colored for floating windows. Shutdown restores a captured original color when
 Windows permits reading it; otherwise it resets to Windows' default border color.
 `DWMWA_BORDER_COLOR` is documented as a setter attribute, and this machine

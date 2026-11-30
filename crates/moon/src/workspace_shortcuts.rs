@@ -245,9 +245,7 @@ mod tests {
         for input in [
             "move-to-workspace 2",
             "move-to-workspace 2 --follow",
-            "recent-workspace",
             "focus left",
-            "move-workspace left",
             "pause",
             "reload",
             "mode default",
