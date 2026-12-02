@@ -7,7 +7,10 @@ use crate::{
     tree::Tree,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Monitor {
@@ -64,6 +67,9 @@ pub struct World {
     pub games: crate::gaming::Games,
     pub mode: String,
     pub revision: u64,
+    // App placement history outlives the recovery journal and is stored separately.
+    #[serde(skip)]
+    pub app_workspaces: Arc<BTreeMap<String, String>>,
     // Preserve automatic assignments across a temporarily disconnected display.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     disconnected_workspaces: BTreeMap<String, MonitorId>,
@@ -164,6 +170,7 @@ impl World {
             games: Default::default(),
             mode: "default".into(),
             revision: 0,
+            app_workspaces: previous.map(|world| world.app_workspaces.clone()).unwrap_or_default(),
             disconnected_workspaces: previous
                 .map(|world| world.disconnected_workspaces.clone())
                 .unwrap_or_default(),
@@ -184,6 +191,30 @@ impl World {
     }
     pub fn workspace_visible(&self, id: WorkspaceId) -> bool {
         self.active.values().any(|&active| active == id)
+    }
+    fn window_commands(&self, info: &WindowInfo) -> Result<Vec<Command>, String> {
+        let mut commands = Vec::new();
+        for rule in &self.config.rules {
+            if rule.matches.iter().any(|m| m.matches(&info.process, &info.class, &info.title)) {
+                for command in &rule.commands {
+                    commands.extend(self.config.commands(command)?);
+                }
+            }
+        }
+        Ok(commands)
+    }
+    fn remember_app_workspace(&mut self, app: String, workspace: WorkspaceId) {
+        let name = &self.workspaces[workspace.index()].name;
+        if self.app_workspaces.get(&app) != Some(name) {
+            Arc::make_mut(&mut self.app_workspaces).insert(app, name.clone());
+        }
+    }
+    pub(crate) fn remember_window_workspace(&mut self, id: WindowId) -> Result<(), String> {
+        let window = &self.windows[&id];
+        if let Some(app) = unassigned_app(&window.info, &self.window_commands(&window.info)?) {
+            self.remember_app_workspace(app, window.workspace);
+        }
+        Ok(())
     }
     fn preserve_visible_workspaces(&mut self, previous: &World) {
         for (monitor, active) in &mut self.active {
@@ -644,6 +675,7 @@ impl World {
                 let target = self.workspace_named(&workspace)?;
                 if let Some(id) = focused {
                     self.move_window_to(id, target, follow);
+                    self.remember_window_workspace(id)?;
                 }
             }
             Command::FocusMonitor(direction) => {
@@ -660,6 +692,7 @@ impl World {
                     )
                 {
                     self.move_window_to(id, self.active[&monitor], true);
+                    self.remember_window_workspace(id)?;
                 }
             }
             Command::Pause => self.paused = !self.paused,
@@ -690,6 +723,18 @@ impl World {
     }
 }
 
+fn unassigned_app(info: &WindowInfo, commands: &[Command]) -> Option<String> {
+    let process = crate::config::executable_stem(&info.process);
+    (!process.is_empty()
+        && !commands.iter().any(|command| {
+            matches!(
+                command,
+                Command::Ignore | Command::MoveToWorkspace { .. } | Command::MoveToMonitor(_)
+            )
+        }))
+    .then(|| process.to_ascii_lowercase())
+}
+
 pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
     let focus_requested = matches!(
         &event,
@@ -709,25 +754,24 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
     next.revision = next.revision.saturating_add(1);
     let mut effects = Plan::default();
     match event {
-        Event::WindowAdded(info) => {
+        Event::WindowAdded(mut info) => {
             if next.windows.contains_key(&info.id) {
                 return reduce(world, Event::WindowChanged(info));
             }
-            let mut commands = Vec::new();
-            for rule in &next.config.rules {
-                if rule.matches.iter().any(|m| m.matches(&info.process, &info.class, &info.title)) {
-                    for command in &rule.commands {
-                        commands.extend(next.config.commands(command)?);
-                    }
-                }
-            }
+            let commands = next.window_commands(&info)?;
             if !commands.contains(&Command::Ignore) {
                 let monitor = if next.monitor(info.monitor).is_some() {
                     info.monitor
                 } else {
                     next.active_monitor
                 };
-                let workspace = next.active[&monitor];
+                let app = unassigned_app(&info, &commands);
+                let workspace = app
+                    .as_ref()
+                    .and_then(|app| next.app_workspaces.get(app))
+                    .and_then(|name| next.workspace_named(name).ok())
+                    .unwrap_or(next.active[&monitor]);
+                info.monitor = next.workspaces[workspace.index()].monitor;
                 let id = info.id;
                 let rect = info.rect;
                 next.windows.insert(
@@ -747,6 +791,9 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                 next.workspaces[workspace.index()].tree.insert(id, anchor);
                 for command in commands {
                     next.command(command, &mut effects, Some(id))?;
+                }
+                if let Some(app) = app {
+                    next.remember_app_workspace(app, next.windows[&id].workspace);
                 }
                 if let Some(window) = next.windows.get(&id)
                     && window.floating
@@ -1019,7 +1066,7 @@ mod tests {
         WindowInfo {
             id: WindowId(id),
             process_id: id as u32,
-            process: "testwin".into(),
+            process: format!("testwin-{id}"),
             class: "Test".into(),
             title: format!("Test {id}"),
             rect: Rect::new(100, 100, 600, 400),
@@ -1029,6 +1076,103 @@ mod tests {
     fn apply(world: &mut World, event: Event) {
         *world = reduce(world, event).unwrap().world;
     }
+
+    #[test]
+    fn unassigned_app_reopens_in_its_last_workspace() {
+        let mut w = world();
+        apply(&mut w, Event::Command(Command::Workspace("2".into())));
+        let mut app = window(1);
+        app.process = "Reader.EXE".into();
+        apply(&mut w, Event::WindowAdded(app.clone()));
+        assert_eq!(w.windows[&app.id].workspace, w.workspace_named("2").unwrap());
+
+        apply(
+            &mut w,
+            Event::WindowAction {
+                id: app.id,
+                action: crate::command::WindowAction::MoveToWorkspace {
+                    workspace: "3".into(),
+                    follow: false,
+                },
+            },
+        );
+        apply(&mut w, Event::WindowRemoved(app.id));
+        apply(&mut w, Event::WindowAdded(window(2)));
+        app.id = WindowId(3);
+        app.process_id = 481;
+        app.process = "reader".into();
+        app.title = "Another document".into();
+        apply(&mut w, Event::WindowAdded(app.clone()));
+
+        assert_eq!(w.windows[&app.id].workspace, w.workspace_named("3").unwrap());
+        assert_eq!(w.windows[&WindowId(2)].workspace, w.workspace_named("2").unwrap());
+        assert_eq!(w.focused, Some(WindowId(2)));
+    }
+
+    #[test]
+    fn an_explicit_workspace_alias_takes_precedence_over_app_history() {
+        let config = Config::load(
+            r#"[aliases]
+route-reader=['move-to-workspace 4']
+[[rules]]
+commands=['route-reader']
+matches=[{title={equals='Assigned document'}}]
+[[rules]]
+commands=['ignore']
+matches=[{title={equals='Ignored document'}}]
+[[rules]]
+commands=['set-floating']
+matches=[{class={equals='Reader tools'}}]
+"#,
+        )
+        .unwrap();
+        let mut w = World::new(config, vec![monitor(1, 0)]).unwrap();
+        apply(&mut w, Event::Command(Command::Workspace("2".into())));
+        let mut app = window(1);
+        app.process = "reader".into();
+        apply(&mut w, Event::WindowAdded(app.clone()));
+        apply(&mut w, Event::WindowRemoved(app.id));
+
+        apply(&mut w, Event::Command(Command::Workspace("5".into())));
+        app.id = WindowId(2);
+        app.title = "Assigned document".into();
+        apply(&mut w, Event::WindowAdded(app.clone()));
+        assert_eq!(w.windows[&app.id].workspace, w.workspace_named("4").unwrap());
+        app.id = WindowId(3);
+        app.title = "Ignored document".into();
+        apply(&mut w, Event::WindowAdded(app.clone()));
+        assert!(!w.windows.contains_key(&app.id));
+        app.id = WindowId(4);
+        app.title.clear();
+        app.class = "Reader tools".into();
+        apply(&mut w, Event::WindowAdded(app.clone()));
+        assert_eq!(w.windows[&app.id].workspace, w.workspace_named("2").unwrap());
+        assert!(w.windows[&app.id].floating);
+    }
+
+    #[test]
+    fn remembered_workspace_uses_its_name_and_falls_back_when_removed() {
+        let config = Config::load("workspaces=[{name='Desk'},{name='Read'}]").unwrap();
+        let mut w = World::new(config, vec![monitor(1, 0)]).unwrap();
+        apply(&mut w, Event::Command(Command::Workspace("Read".into())));
+        let app = window(1);
+        apply(&mut w, Event::WindowAdded(app.clone()));
+        apply(&mut w, Event::WindowRemoved(app.id));
+
+        let reordered = Config::load("workspaces=[{name='Read'},{name='Desk'}]").unwrap();
+        apply(&mut w, Event::ConfigChanged(Box::new(reordered)));
+        apply(&mut w, Event::Command(Command::Workspace("Desk".into())));
+        apply(&mut w, Event::WindowAdded(app.clone()));
+        assert_eq!(w.windows[&app.id].workspace, WorkspaceId(0));
+        apply(&mut w, Event::WindowRemoved(app.id));
+
+        let removed = Config::load("workspaces=[{name='Desk'}]").unwrap();
+        apply(&mut w, Event::ConfigChanged(Box::new(removed)));
+        apply(&mut w, Event::WindowAdded(app.clone()));
+        assert_eq!(w.windows[&app.id].workspace, w.workspace_named("Desk").unwrap());
+        assert_eq!(w.app_workspaces[&app.process], "Desk");
+    }
+
     #[test]
     fn move_follow_switch_and_serialization_preserve_layout() {
         let mut w = world();
@@ -1237,6 +1381,7 @@ matches=[{process={equals="testwin"},class={equals="#32770"}}]
         .unwrap();
         let mut w = World::new(config, vec![monitor(1, 0)]).unwrap();
         let mut info = window(1);
+        info.process = "testwin".into();
         info.class = "#32770".into();
         apply(&mut w, Event::WindowAdded(info));
         let placement = &w.plan().placements[0];

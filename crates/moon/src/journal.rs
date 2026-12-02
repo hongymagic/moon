@@ -2,19 +2,19 @@
 use anyhow::{Context, Result, bail};
 use moon_core::{geometry::Rect, ids::WindowId};
 use serde::{Deserialize, Serialize};
-#[cfg(windows)]
-use std::path::PathBuf;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
 };
 
 const JOURNAL_VERSION: u32 = 1;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_WORKSPACE_HISTORY_BYTES: u64 = 1024 * 1024;
+type AppWorkspaces = BTreeMap<String, String>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OriginalWindow {
@@ -35,6 +35,8 @@ pub struct Journal {
     pub successor: Option<u32>,
     pub windows: BTreeMap<WindowId, OriginalWindow>,
     pub world: serde_json::Value,
+    #[serde(skip)]
+    pub app_workspaces: Arc<AppWorkspaces>,
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub game_overrides: crate::gaming::Overrides,
@@ -49,6 +51,7 @@ impl Journal {
             successor: None,
             windows: BTreeMap::new(),
             world: serde_json::Value::Null,
+            app_workspaces: Arc::default(),
             #[cfg(windows)]
             game_overrides: Default::default(),
         }
@@ -70,23 +73,87 @@ impl Journal {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let parent = path.parent().context("journal has no parent directory")?;
-        fs::create_dir_all(parent)?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let content = serde_json::to_vec(self)?;
         if content.len() as u64 > MAX_JOURNAL_BYTES {
             bail!("recovery journal exceeds 16 MiB");
         }
-        let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
-        file.write_all(&content)?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(windows)]
-        moon_win::runtime::atomic_replace(&tmp, path)?;
-        #[cfg(not(windows))]
-        fs::rename(&tmp, path)?;
+        save_atomic(path, &content)
+    }
+}
+
+fn save_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path.parent().context("state file has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    moon_win::runtime::atomic_replace(&tmp, path)?;
+    #[cfg(not(windows))]
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub struct WorkspaceHistory {
+    path: PathBuf,
+    pub saved: Arc<AppWorkspaces>,
+}
+
+impl WorkspaceHistory {
+    pub fn open(path: PathBuf) -> Self {
+        let saved = read_app_workspaces(&path).unwrap_or_else(|error| {
+            eprintln!("moon: read app workspace history {}: {error:#}", path.display());
+            AppWorkspaces::new()
+        });
+        Self { path, saved: Arc::new(saved) }
+    }
+
+    fn save_changes(&mut self, updated: &Arc<AppWorkspaces>) -> Result<()> {
+        if self.saved == *updated {
+            return Ok(());
+        }
+        let parent = self.path.parent().context("app workspace history has no parent directory")?;
+        fs::create_dir_all(parent)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("lock"))?;
+        lock.lock()?;
+        // Another Moon session can share this profile. Merge only this session's changes.
+        let mut history = read_app_workspaces(&self.path)?;
+        for (app, name) in updated.iter() {
+            if self.saved.get(app) != Some(name) {
+                history.insert(app.clone(), name.clone());
+            }
+        }
+        let content = serde_json::to_vec(&history)?;
+        if content.len() as u64 > MAX_WORKSPACE_HISTORY_BYTES {
+            bail!("app workspace history exceeds 1 MiB");
+        }
+        save_atomic(&self.path, &content)?;
+        self.saved = updated.clone();
         Ok(())
     }
+}
+
+fn read_app_workspaces(path: &Path) -> Result<AppWorkspaces> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AppWorkspaces::new());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut content = Vec::new();
+    file.take(MAX_WORKSPACE_HISTORY_BYTES + 1).read_to_end(&mut content)?;
+    if content.len() as u64 > MAX_WORKSPACE_HISTORY_BYTES {
+        bail!("app workspace history exceeds 1 MiB");
+    }
+    serde_json::from_slice(&content).context("parse app workspace history")
 }
 
 #[derive(Default)]
@@ -107,8 +174,25 @@ pub struct JournalWriter {
 }
 
 impl JournalWriter {
-    pub fn start(path: std::path::PathBuf) -> Result<Self> {
-        Self::spawn(move |journal| journal.save(&path))
+    pub fn start(path: PathBuf, mut history: Option<WorkspaceHistory>) -> Result<Self> {
+        let mut history_error = false;
+        Self::spawn(move |journal| {
+            journal.save(&path)?;
+            if let Some(history) = &mut history {
+                match history.save_changes(&journal.app_workspaces) {
+                    Ok(()) => history_error = false,
+                    Err(error) if !history_error => {
+                        eprintln!(
+                            "moon: save app workspace history {}: {error:#}",
+                            history.path.display()
+                        );
+                        history_error = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+            Ok(())
+        })
     }
 
     fn spawn(mut save: impl FnMut(Journal) -> Result<()> + Send + 'static) -> Result<Self> {
@@ -315,7 +399,7 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("moon-journal-barrier-{}", std::process::id()));
         let path = directory.join("journal.json");
-        let writer = JournalWriter::start(path.clone()).unwrap();
+        let writer = JournalWriter::start(path.clone(), None).unwrap();
         writer.flush().unwrap();
         writer.submit(checkpoint(1)).unwrap();
         writer.submit(checkpoint(2)).unwrap();
@@ -323,6 +407,46 @@ mod tests {
         writer.check().unwrap();
         assert_eq!(Journal::read(&path).unwrap().world["revision"], 2);
         drop(writer);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn app_history_survives_recovery_cleanup_and_merges_session_changes() {
+        let directory =
+            std::env::temp_dir().join(format!("moon-workspace-history-{}", std::process::id()));
+        let path = directory.join("history.json");
+        let first_journal = directory.join("session1.json");
+        let second_journal = directory.join("session2.json");
+        let first =
+            JournalWriter::start(first_journal.clone(), Some(WorkspaceHistory::open(path.clone())))
+                .unwrap();
+        let second = JournalWriter::start(
+            second_journal.clone(),
+            Some(WorkspaceHistory::open(path.clone())),
+        )
+        .unwrap();
+
+        let mut reader = checkpoint(1);
+        Arc::make_mut(&mut reader.app_workspaces).insert("reader".into(), "2".into());
+        let mut editor = checkpoint(1);
+        Arc::make_mut(&mut editor.app_workspaces).insert("editor".into(), "7".into());
+        first.submit(reader.clone()).unwrap();
+        second.submit(editor).unwrap();
+        first.flush().unwrap();
+        second.flush().unwrap();
+        Arc::make_mut(&mut reader.app_workspaces).insert("reader".into(), "4".into());
+        first.submit(reader).unwrap();
+        first.flush().unwrap();
+        assert!(Journal::read(&first_journal).unwrap().app_workspaces.is_empty());
+        drop(first);
+        drop(second);
+        fs::remove_file(first_journal).unwrap();
+        fs::remove_file(second_journal).unwrap();
+
+        let reopened = WorkspaceHistory::open(path);
+        assert_eq!(reopened.saved.len(), 2);
+        assert_eq!(reopened.saved["reader"], "4");
+        assert_eq!(reopened.saved["editor"], "7");
         fs::remove_dir_all(directory).unwrap();
     }
 
