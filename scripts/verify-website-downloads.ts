@@ -17,13 +17,13 @@ await new HTMLRewriter()
   .transform(homepage)
   .text();
 
-for (const [query, file] of [
-  ["", "windows-x64-setup.exe"],
-  ["?arch=arm64", "windows-arm64-setup.exe"],
-  ["?format=zip", "windows-x64.zip"],
-  ["?arch=arm64&format=zip", "windows-arm64.zip"],
+for (const [query, architecture, versionedSuffix, downloadSuffix] of [
+  ["", "x64", "-uiaccess.exe", "-setup.exe"],
+  ["?arch=arm64", "arm64", "-uiaccess.exe", "-setup.exe"],
+  ["?format=zip", "x64", ".zip", ".zip"],
+  ["?arch=arm64&format=zip", "arm64", ".zip", ".zip"],
 ]) {
-  const versioned = `moon-${release.tagName}-${file}`;
+  const versioned = `moon-${release.tagName}-windows-${architecture}${versionedSuffix}`;
   const expected = release.assets.find((asset) => asset.name === versioned);
   if (!expected?.digest) {
     throw new Error(`Missing release digest for ${versioned}`);
@@ -36,7 +36,10 @@ for (const [query, file] of [
     signal: AbortSignal.timeout(20_000),
   });
   const download = response.headers.get("Location");
-  if (response.status !== 307 || download !== `${latest}/moon-${file}`) {
+  if (
+    response.status !== 307 ||
+    download !== `${latest}/moon-windows-${architecture}${downloadSuffix}`
+  ) {
     throw new Error(
       `${url} returned HTTP ${response.status} with Location ${download}`,
     );

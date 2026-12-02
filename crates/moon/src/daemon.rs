@@ -1945,7 +1945,6 @@ fn takeover(competitors: &[String]) -> Result<()> {
 }
 
 pub fn doctor(options: &Options, words: &[String]) -> Result<()> {
-    let _com = platform::Apartment::new()?;
     if words == ["--token"] {
         println!(
             "{}",
@@ -1953,14 +1952,53 @@ pub fn doctor(options: &Options, words: &[String]) -> Result<()> {
         );
         return Ok(());
     }
+    if !words.is_empty() {
+        bail!("unknown doctor arguments: {}", words.join(" "));
+    }
+
+    let _com = platform::Apartment::new()?;
     let _ = platform::enable_dpi_awareness();
     let config = load_config(options);
-    let report = json!({"version":env!("MOON_VERSION"),"session":runtime::session_id()?,"token":platform::token_capabilities(process::id())?,"config_path":config_path(options),"config_valid":config.is_ok(),"config_error":config.err().map(|e|format!("{e:#}")),"competing_managers":competing_managers()?,"monitors":platform::monitors()?,"manageable_windows":platform::enumerate_windows()?,"resources":runtime::resource_stats()?,"journal_exists":journal::default_path().exists(),"uiaccess_build":cfg!(feature="uiaccess")});
-    if words.is_empty() {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
+    let token = platform::token_capabilities(process::id())?;
+    let mut manageable_windows = Vec::new();
+    let mut windows_blocked_by_token = Vec::new();
+    let mut window_metadata_errors = Vec::new();
+    for id in
+        platform::enumerate_window_ids()?.into_iter().filter(|&id| platform::is_manageable(id))
+    {
+        let window = match platform::window_info(id) {
+            Ok(window) => window,
+            Err(error) => {
+                window_metadata_errors.push(json!({"id": id, "error": error.to_string()}));
+                continue;
+            }
+        };
+        match platform::token_capabilities(window.process_id) {
+            Ok(target) if token.can_manage(&target) => manageable_windows.push(window),
+            Ok(target) => windows_blocked_by_token.push(json!({"window": window, "token": target})),
+            Err(error) => {
+                windows_blocked_by_token.push(json!({"window": window, "error": error.to_string()}))
+            }
+        }
     }
-    bail!("unknown doctor arguments: {}", words.join(" "))
+    let report = json!({
+        "version": env!("MOON_VERSION"),
+        "session": runtime::session_id()?,
+        "token": token,
+        "config_path": config_path(options),
+        "config_valid": config.is_ok(),
+        "config_error": config.err().map(|e| format!("{e:#}")),
+        "competing_managers": competing_managers()?,
+        "monitors": platform::monitors()?,
+        "manageable_windows": manageable_windows,
+        "windows_blocked_by_token": windows_blocked_by_token,
+        "window_metadata_errors": window_metadata_errors,
+        "resources": runtime::resource_stats()?,
+        "journal_exists": journal::default_path().exists(),
+        "uiaccess_build": cfg!(feature = "uiaccess"),
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
 }
 
 #[cfg(test)]

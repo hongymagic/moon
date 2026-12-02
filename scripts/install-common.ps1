@@ -12,6 +12,8 @@ using System.Text;
 public static class MoonInstallNative {
     [StructLayout(LayoutKind.Sequential)] struct Label { public IntPtr Sid; public uint Attributes; }
     [StructLayout(LayoutKind.Sequential)] struct LogonGroups { public uint Count; public Label Group; }
+    [StructLayout(LayoutKind.Sequential)] struct ProcessMachineInformation { public ushort Machine; public ushort Reserved; public uint Attributes; }
+    const int ProcessMachineTypeInfo = 9;
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetTokenInformation(IntPtr token,int kind,IntPtr value,uint length,out uint returned);
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool SetTokenInformation(IntPtr token,int kind,ref Label value,uint length);
@@ -21,6 +23,7 @@ public static class MoonInstallNative {
     [DllImport("advapi32.dll")] static extern uint GetLengthSid(IntPtr sid);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool IsWow64Process2(IntPtr process,out ushort machine,out ushort nativeMachine);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessInformation(IntPtr process,int informationClass,out ProcessMachineInformation information,uint size);
     [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,uint processId);
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool QueryFullProcessImageName(IntPtr process,uint flags,StringBuilder path,ref uint length);
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessTimes(IntPtr process,out long created,out long exited,out long kernel,out long user);
@@ -44,9 +47,10 @@ public static class MoonInstallNative {
         return nativeMachine;
     }
     public static ushort ProcessMachine(IntPtr process) {
-        ushort machine,nativeMachine;
-        if(!IsWow64Process2(process,out machine,out nativeMachine))throw Error();
-        return machine==0 ? nativeMachine : machine;
+        // Windows on Arm runs emulated x64 processes without a WOW64 layer.
+        ProcessMachineInformation information;
+        if(!GetProcessInformation(process,ProcessMachineTypeInfo,out information,(uint)Marshal.SizeOf(typeof(ProcessMachineInformation))))throw Error();
+        return information.Machine;
     }
     public static string NativeProgramFiles() {
         if(!Environment.Is64BitProcess) {
@@ -164,7 +168,7 @@ public static class MoonInstallNative {
 function Get-MoonInstallDirectory { Join-Path ([MoonInstallNative]::NativeProgramFiles()) 'moon' }
 function Assert-MoonUserEditionAbsent {
     if (Test-Path -LiteralPath 'HKCU:\Software\MoonWM\UserInstall') {
-        throw [InvalidOperationException]::new('Moon is installed for this account. To switch to UIAccess, first remove Moon from Installed apps. Your personal configuration is kept.')
+        throw [InvalidOperationException]::new('To switch from the per-user edition, exit Moon from the tray and close Moon Settings. Uninstall Moon in Settings > Apps > Installed apps, then reopen this installer. Your personal configuration is kept.')
     }
 }
 function Get-MoonNativeWindowsTarget {

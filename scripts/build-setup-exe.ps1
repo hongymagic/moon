@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$ArchivePath,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [Parameter(Mandatory)][ValidatePattern('\A(?:[0-9]+\.[0-9]+\.[0-9]+|[0-9]{4}\.[0-9]{2}\.[0-9]{2}-(?:0|[1-9][0-9]*))\z')][string]$Version,
-    [string]$Target='x86_64-pc-windows-msvc'
+    [string]$Target='x86_64-pc-windows-msvc',
+    [switch]$Sign
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -82,7 +83,12 @@ try {
     $sourceRoot=Split-Path -Parent $PSScriptRoot
     $manifestPath=Join-Path $temporary 'setup.manifest'
     $template=[IO.File]::ReadAllText((Join-Path $sourceRoot 'crates/moon/app.manifest'))
-    [IO.File]::WriteAllText($manifestPath,$template.Replace('@ASSEMBLY_VERSION@',$numericVersion).Replace('@PROCESSOR_ARCHITECTURE@',$platform.setupManifest).Replace('@UIACCESS@','false').Replace('name="moon"','name="Moon.Setup"').Replace('moon window manager','Moon Setup'),$utf8)
+    $manifest=$template.Replace('@ASSEMBLY_VERSION@',$numericVersion).Replace('@PROCESSOR_ARCHITECTURE@',$platform.setupManifest).Replace('@UIACCESS@','false').Replace('name="moon"','name="Moon.Setup"').Replace('moon window manager','Moon Setup')
+    if ($platform.setupPlatform -eq 'anycpu') {
+        $architectures='<supportedArchitectures xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">amd64 arm64</supportedArchitectures>'
+        $manifest=$manifest.Replace('</windowsSettings>',($architectures+'</windowsSettings>'))
+    }
+    [IO.File]::WriteAllText($manifestPath,$manifest,$utf8)
     $metadataPath=Join-Path $temporary 'Package.cs'
     $metadata=@"
 using System.Reflection;
@@ -111,6 +117,11 @@ namespace Moon.Setup { internal static class Package { internal const string Sha
         $process.WaitForExit()
         if($process.ExitCode -ne 0){throw "Windows setup compiler failed with code $($process.ExitCode)."}
     } finally {$process.Dispose()}
+    if ($Sign) {
+        $pwsh = (Get-Command pwsh.exe -CommandType Application).Source
+        & $pwsh -NoProfile -File (Join-Path $PSScriptRoot 'sign-release-file.ps1') -Path $executable | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "Signing the Moon setup launcher failed ($LASTEXITCODE)." }
+    }
     $sha256=(Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant()
     $checksumPath=Join-Path $temporary 'checksum.txt'
     [IO.File]::WriteAllText($checksumPath,($sha256+'  '+$name+"`n"),$utf8)

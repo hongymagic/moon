@@ -1,4 +1,4 @@
-# Inno Setup invokes this on build-host copies before it packages or hashes them.
+# Sign build-host copies before their release checksums are calculated.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Path)
 $ErrorActionPreference = 'Stop'

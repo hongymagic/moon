@@ -135,22 +135,25 @@ export default function Home() {
                 </li>
                 <li>
                   <p>
-                    Choose <strong>Install</strong>. Moon installs for your account
-                    without PowerShell or administrator approval.
+                    Exit any other window manager, choose <strong>Install Moon</strong>,
+                    and approve the Windows prompt. This lets Moon manage apps
+                    running as administrator.
                   </p>
                 </li>
                 <li>
                   <p>
-                    Exit any other window manager and choose <strong>Open Moon</strong>.
+                    Choose <strong>Open Settings</strong> when setup finishes.
                     Open two windows on the same workspace to try tiling.
                   </p>
                 </li>
               </ol>
               <p>
-                To manage apps running as administrator or update the Program
-                Files edition, use the{" "}
-                <a href={`${docs}/installation.md`}>UIAccess installation guide</a>.
-                This edition is also available as an{" "}
+                <a href={`${docs}/installation.md`}>
+                  Switch from the per-user edition or install without administrator approval
+                </a>.
+              </p>
+              <p>
+                The standard installer is also available as an{" "}
                 <a href="/download?format=zip">x64 ZIP</a> or{" "}
                 <a href="/download?arch=arm64&format=zip">Arm64 ZIP</a>.
               </p>

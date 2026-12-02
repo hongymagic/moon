@@ -8,11 +8,11 @@ Moon is a tiling window manager for Windows 11. It arranges your windows as you 
 
 Choose the installer that matches **System type** under **Settings → System → About**. [Download x64](https://moon.hongy.dev/download) · [Download Arm64](https://moon.hongy.dev/download?arch=arm64)
 
-1. Double-click the setup EXE and choose **Install**. It installs Moon for your Windows account without PowerShell or administrator approval.
-2. Exit any other tiling window manager, then select **Open Moon** on the finish page. If Settings needs WebView2, setup offers Microsoft's download.
-3. Search for **Moon** in Start to open it again. You can turn sign-in startup on or off in Moon Settings.
+1. Exit any other tiling window manager. If you're switching from Moon's per-user edition, exit Moon from the tray, close Moon Settings and uninstall Moon from **Settings → Apps → Installed apps**. Your personal configuration is kept.
+2. Double-click the setup EXE, choose **Install Moon** and approve the Windows prompt. This installs the UIAccess edition in Program Files so Moon can manage apps running as administrator.
+3. Choose **Open Settings** when setup finishes. If Settings needs WebView2, setup offers Microsoft's download. You can find **Moon** in Start and change its sign-in startup preference in Moon Settings.
 
-The per-user edition manages ordinary windows. If you need to tile apps running as administrator or update an existing Program Files installation in place, choose the architecture-matched `-uiaccess.exe` on the release page. That edition uses Windows PowerShell and administrator approval and supports desktop handover. [Releases and checksums](https://github.com/hongymagic/moon/releases/latest) · [Installation and migration guide](docs/installation.md)
+For ordinary app windows on an account without administrator approval, pick the architecture-matched `-user-setup.exe`. [Releases and checksums](https://github.com/hongymagic/moon/releases/latest) · [Installation and migration guide](docs/installation.md)
 
 ## Try it
 
@@ -56,7 +56,7 @@ inner = 12
 
 Run `moon config path` to find the file and `moon config validate` to check it. See the [configuration reference](docs/config-reference.md), [themes and workspace setups](docs/desktop-library.md), and [CLI and IPC example](examples/README.md).
 
-To update, run the newer setup EXE. To remove Moon, open **Settings → Apps → Installed apps → Moon → Uninstall**. Removal restores managed windows and keeps your personal configuration.
+To update, run the newer setup EXE for your edition. To remove Moon, open **Settings → Apps → Installed apps → Moon → Uninstall**. Choosing **Exit** from Moon's tray menu restores managed windows. Removal keeps your personal configuration.
 
 ## Project
 

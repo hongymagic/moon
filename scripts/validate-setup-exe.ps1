@@ -55,6 +55,12 @@ try {
     if (!$identity -or $identity.processorArchitecture -cne $platform.setupManifest) {
         throw 'The setup executable has the wrong manifest architecture.'
     }
+    if ($platform.setupPlatform -eq 'anycpu') {
+        $architectures = $manifest.SelectSingleNode("//*[local-name()='supportedArchitectures' and namespace-uri()='http://schemas.microsoft.com/SMI/2024/WindowsSettings']")
+        if (!$architectures -or $architectures.InnerText -cne 'amd64 arm64') {
+            throw 'The AnyCPU setup executable must opt in to the native Arm64 runtime.'
+        }
+    }
     $assembly = [Reflection.Assembly]::ReflectionOnlyLoad([IO.File]::ReadAllBytes($installer))
     if ($assembly.GetName().ProcessorArchitecture -ne $platform.setupAssembly) { throw "Expected a $($platform.setupPlatform) setup executable." }
     $stream = $assembly.GetManifestResourceStream('Moon.Package.zip')
@@ -136,8 +142,13 @@ exit 42
         }
         if ($process.HasExited -or !(Test-Path -LiteralPath $receiptPath)) { throw 'Setup exited or failed to start the fixture.' }
         $expectedMachine = if ($platform.setupPlatform -eq 'anycpu') { [MoonInstallNative]::NativeMachine() } else { $platform.machine }
-        if ([MoonInstallNative]::ProcessMachine($process.Handle) -ne $expectedMachine) {
-            throw 'The setup launcher ran under the wrong processor architecture.'
+        if ($expectedMachine -eq 0xaa64 -and [Environment]::OSVersion.Version.Build -lt 26100) {
+            # Windows before 24H2 starts the AnyCPU .NET Framework launcher under x64 emulation.
+            $expectedMachine = 0x8664
+        }
+        $actualMachine = [MoonInstallNative]::ProcessMachine($process.Handle)
+        if ($actualMachine -ne $expectedMachine) {
+            throw ('The setup launcher ran as machine 0x{0:X4}, expected 0x{1:X4}.' -f $actualMachine, $expectedMachine)
         }
         $receipt = [IO.File]::ReadAllText($receiptPath) | ConvertFrom-Json
         $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -188,7 +199,10 @@ exit 42
     if ((Get-ProbeExitCode (Start-Probe $installer '/VERIFYONLY' $environment)) -ne 0) { throw 'The release installer failed native verification.' }
     $checks.Add('Native verification accepts the release installer and rejects altered fixture bytes')
 
-    $result = [ordered]@{passed=$true; version=$Version; target=$Target; exe_sha256=$setupHash; checks=$checks.ToArray(); installation_performed=$false}
+    $result = [ordered]@{
+        passed=$true; version=$Version; target=$Target; launcher_machine=('0x{0:X4}' -f $actualMachine)
+        exe_sha256=$setupHash; checks=$checks.ToArray(); installation_performed=$false
+    }
     $json = $result | ConvertTo-Json
     if ($ReportPath) { [IO.File]::WriteAllText([IO.Path]::GetFullPath($ReportPath), $json, $utf8) }
     $json

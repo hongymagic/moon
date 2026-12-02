@@ -1,13 +1,30 @@
 # Installation and recovery
 
-## Install for your account
+## Standard installation with UIAccess
 
 Choose the x64 or Arm64 installer for Windows 11. Check **System type** under
 **Settings → System → About** for your architecture.
 [Download x64](https://moon.hongy.dev/download) · [Download Arm64](https://moon.hongy.dev/download?arch=arm64)
 
-Open the `-setup.exe` and choose **Install**. Moon installs in
-`%LOCALAPPDATA%\Programs\Moon` and adds its directory to your user PATH.
+Open the setup EXE as the Windows account that will use Moon. Choose **Install
+Moon** and approve the Windows prompt. If you download directly from the release
+page, choose the `-uiaccess.exe` for your architecture. Setup uses Windows
+PowerShell and installs the signed window manager in Program Files. On that
+account's desktop, UIAccess lets Moon manage apps running as administrator.
+Moon Settings and the apps launched by Moon use ordinary permissions.
+
+If you're using the per-user edition, exit Moon from the tray and close Moon
+Settings. Uninstall Moon under **Settings → Apps → Installed apps** before running
+the standard installer. This keeps your personal configuration. In Moon Settings,
+review the sign-in startup preference after switching editions. On an existing
+Program Files installation, run the standard installer to update in place.
+
+## Per-user installation
+
+For an account without administrator approval, choose the architecture-matched
+`-user-setup.exe` from the [release page](https://github.com/hongymagic/moon/releases/latest).
+Open it and choose **Install**. This edition manages ordinary app windows. Setup
+installs in `%LOCALAPPDATA%\Programs\Moon` and adds the directory to your user PATH.
 The installer, uninstaller and sign-in launcher run without PowerShell or UAC.
 Close any other window manager before selecting **Open Moon**. The Start menu
 entry opens Moon and its settings. Settings uses Microsoft's WebView2 Runtime.
@@ -17,23 +34,19 @@ To update or remove this edition, exit Moon using its tray menu and close
 Moon Settings. Then run the new installer or choose **Moon → Uninstall** in
 Windows Installed apps. Your configuration stays in `%USERPROFILE%\.config\moon`.
 
-An ordinary Moon process can arrange ordinary windows. To manage windows
-running as administrator, use the **UIAccess** edition below. If Moon is already
-installed in Program Files, use that edition for an in-place upgrade. To switch
-editions, first uninstall the existing copy through Installed apps. Windows
-asks for administrator approval once when removing the Program Files edition.
+To switch from a Program Files installation to the per-user edition, first
+uninstall the existing copy through Installed apps. Windows asks for
+administrator approval to remove the Program Files edition.
 
 Windows may show **Windows protected your PC** for a download with limited
 publisher or file reputation. The SHA-256 file on the release page lets you
 verify that your download matches the published bytes. Publisher signing
 allows reputation to carry across releases. [Microsoft's SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
 
-## Program Files installation with UIAccess
+## Standard setup and recovery
 
-On the release page, choose the `-uiaccess.exe` for your architecture. Open
-it from the Windows account where you’ll use Moon. If you’ve
-been running the x64 build on Windows on Arm, use the Arm64 installer to update
-that installation.
+If you’ve been running the x64 build on Windows on Arm, use the Arm64 installer
+to update that installation.
 
 If you chose the ZIP, use **Extract All** and open **Install Moon.cmd** in the
 extracted folder. Both downloads open the same setup window. It offers one install
@@ -141,9 +154,12 @@ logic evidence, not a completed elevated installation or uninstall.
 
 ## Installation boundaries
 
-The personal installer builds on Windows' documented UIAccess requirements:
-the executable has an `asInvoker`, `uiAccess=true` manifest, an Authenticode
-signature trusted by this machine, and an installation under Program Files.
+Windows checks the standard installation's `asInvoker`, `uiAccess=true` manifest,
+trusted Authenticode signature and protected Program Files location when it grants
+UIAccess. Moon's window management operates on the interactive desktop. Windows
+protects the UAC secure desktop separately.
+[Microsoft's UIAccess security guidance](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-securityoverview)
+
 The installer protects both the directory and individual security metadata,
 rejects reparse points, and limits write access to administrative identities.
 Its RSA signing key is non-exportable and its certificate has only the code
@@ -168,6 +184,13 @@ already-running terminal processes retain their existing environment.
 Direct invocation of the signed UIAccess image from an ordinary terminal still
 requires the native `verify-cli-launch.ps1` result. PATH discovery alone does not
 prove that launch, exit codes, stdout or subscription streaming work.
+
+Run `moon query stats` to see the active manager's `token.ui_access` and
+`token.integrity`. Run `moon doctor` to inspect visible candidate windows before
+Moon applies window rules. `windows_blocked_by_token` includes candidates outside
+the diagnostic process's permissions, with the target token or token query
+error. `window_metadata_errors` reports candidates whose window details could
+not be read.
 
 ## Windows launch context and AppData
 

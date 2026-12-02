@@ -877,19 +877,21 @@ pub struct TokenCapabilities {
     pub app_container: bool,
 }
 
+impl TokenCapabilities {
+    pub fn can_manage(&self, target: &Self) -> bool {
+        const SYSTEM_INTEGRITY_RID: u32 = 0x4000;
+        self.session_id == target.session_id
+            && target.integrity_rid < SYSTEM_INTEGRITY_RID
+            && (self.ui_access || target.integrity_rid <= self.integrity_rid)
+    }
+}
+
 /// Check before adopting a window, so ordinary builds never record effects they
 /// cannot safely reverse across an integrity boundary. Unknown tokens stay out.
 pub fn can_manage_process(pid: u32) -> bool {
     let Ok(caller) = token_capabilities(std::process::id()) else { return false };
     let Ok(target) = token_capabilities(pid) else { return false };
-    token_allows_management(&caller, &target)
-}
-
-fn token_allows_management(caller: &TokenCapabilities, target: &TokenCapabilities) -> bool {
-    const SYSTEM_INTEGRITY_RID: u32 = 0x4000;
-    caller.session_id == target.session_id
-        && target.integrity_rid < SYSTEM_INTEGRITY_RID
-        && (caller.ui_access || target.integrity_rid <= caller.integrity_rid)
+    caller.can_manage(&target)
 }
 
 #[cfg(test)]
@@ -921,21 +923,21 @@ mod process_management_tests {
         let low = token(LOW);
         let medium_plus = token(MEDIUM_PLUS);
         let high = token(HIGH);
-        assert!(token_allows_management(&ordinary, &ordinary));
-        assert!(token_allows_management(&ordinary, &low));
-        assert!(!token_allows_management(&ordinary, &medium_plus));
-        assert!(!token_allows_management(&ordinary, &high));
+        assert!(ordinary.can_manage(&ordinary));
+        assert!(ordinary.can_manage(&low));
+        assert!(!ordinary.can_manage(&medium_plus));
+        assert!(!ordinary.can_manage(&high));
         // An elevation flag or administrative account is not a substitute for
         // the actual integrity label used by Windows access checks.
         ordinary.elevated = true;
-        assert!(!token_allows_management(&ordinary, &high));
+        assert!(!ordinary.can_manage(&high));
         ordinary.ui_access = true;
-        assert!(token_allows_management(&ordinary, &high));
-        assert!(!token_allows_management(&ordinary, &token(SYSTEM)));
+        assert!(ordinary.can_manage(&high));
+        assert!(!ordinary.can_manage(&token(SYSTEM)));
         let mut other_session = token(LOW);
         other_session.session_id += 1;
-        assert!(!token_allows_management(&ordinary, &other_session));
-        assert!(token_allows_management(&high, &high));
+        assert!(!ordinary.can_manage(&other_session));
+        assert!(high.can_manage(&high));
     }
 
     #[test]

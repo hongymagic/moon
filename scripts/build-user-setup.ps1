@@ -20,7 +20,7 @@ $Development = $false
 $root = Split-Path -Parent $PSScriptRoot
 $compiler = (Get-Item -LiteralPath $Compiler).FullName
 $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$name = "moon-$Version-windows-$($platform.arch)-setup"
+$name = "moon-$Version-windows-$($platform.arch)-user-setup"
 $destination = Join-Path $out ($name + '.exe')
 $checksum = $destination + '.sha256'
 if ([IO.File]::Exists($destination) -or [IO.File]::Exists($checksum)) { throw "Setup output already exists in $out." }

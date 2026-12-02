@@ -11,7 +11,8 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [Parameter(Mandatory)][ValidatePattern('\A(?:[0-9]+\.[0-9]+\.[0-9]+|[0-9]{4}\.[0-9]{2}\.[0-9]{2}-(?:0|[1-9][0-9]*))\z')][string]$Version,
     [string]$Target='x86_64-pc-windows-msvc',
-    [switch]$Development
+    [switch]$Development,
+    [switch]$SignInstaller
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -149,8 +150,8 @@ scripts/ refer to their location in the source checkout.
 
 package-manifest.json lists every payload file's SHA-256 and executable identity.
 The accompanying .zip.sha256 file covers the complete ZIP, including that manifest.
-The installer signs the UIAccess executable locally during installation; package
-creation itself does not install, sign, start, or trust any application.
+During installation, setup signs the UIAccess executable on your PC.
+Release builds can also carry a publisher signature on the setup EXE.
 "@
     if($Development){$readme="DEVELOPMENT PACKAGE - NOT AN INSTALLATION CANDIDATE.`n`n"+$readme}
     [IO.File]::WriteAllText((Join-Path $payload 'README.txt'),($readme.Replace("`r`n","`n")+"`n"),$utf8)
@@ -199,7 +200,7 @@ creation itself does not install, sign, start, or trust any application.
     $outsideManifest=Join-Path $temporary 'manifest.json';[IO.File]::Copy($manifestPath,$outsideManifest)
     $filesToPublish=@(@($zipPath,$finalZip),@($outsideManifest,$finalManifest),@($checksumPath,$finalChecksum))
     if(!$Development) {
-        $setup=& (Join-Path $PSScriptRoot 'build-setup-exe.ps1') -ArchivePath $zipPath -Version $Version -Target $Target -OutputDirectory $temporary
+        $setup=& (Join-Path $PSScriptRoot 'build-setup-exe.ps1') -ArchivePath $zipPath -Version $Version -Target $Target -OutputDirectory $temporary -Sign:$SignInstaller
         $filesToPublish+=@(@($setup.installer,$finalInstaller),@($setup.checksum,($finalInstaller+'.sha256')))
     }
     [IO.Directory]::Move($payload,$finalStage);$published.Add($finalStage)

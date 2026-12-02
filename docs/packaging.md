@@ -18,7 +18,7 @@ reruns. If CI finishes out of merge order, the newest released commit on
 
 ## Per-user installer
 
-`scripts/build-user-setup.ps1` builds the default `-setup.exe` with Inno Setup
+`scripts/build-user-setup.ps1` builds the optional `-user-setup.exe` with Inno Setup
 7.1.1. The build checks the version, architecture, static C runtime, icon and
 `asInvoker`, `uiAccess=false` manifests of both applications. The x64 setup
 engine also runs on Windows 11 on Arm, where it installs native Arm64 applications.
@@ -38,16 +38,20 @@ account, `scripts/validate-user-setup.ps1` installs, updates and removes the
 result and checks sign-in preferences, PATH, application permissions and retained
 user files. Silent setup skips launching the desktop manager.
 
-Release builds can sign the default installer, its uninstaller and both bundled
+Release builds can sign the per-user installer, its uninstaller and both bundled
 applications with Microsoft Artifact Signing before computing checksums. Configure
 a public-trust certificate profile and a GitHub OIDC identity for the release
 branch with the Certificate Profile Signer role on that profile. Set the
 repository variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`,
 `MOON_SIGNING_ENDPOINT`, `MOON_SIGNING_PROFILE` and `MOON_SIGNING_ACCOUNT`.
 Setting the account enables mandatory timestamped signatures for that build.
-Without a signing account the default installer is unsigned. [Microsoft Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart) · [GitHub OIDC configuration](https://github.com/Azure/artifact-signing-action/blob/main/docs/OIDC.md)
+Without a signing account the per-user installer is unsigned. [Microsoft Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart) · [GitHub OIDC configuration](https://github.com/Azure/artifact-signing-action/blob/main/docs/OIDC.md)
 
-## UIAccess distribution
+## Standard UIAccess distribution
+
+The website's `moon-windows-<arch>-setup.exe` and ZIP downloads are stable aliases
+of the versioned UIAccess installer and ZIP. Release verification compares the
+downloaded bytes with their corresponding versioned release digests.
 
 `scripts/package.ps1` packages already-built, explicitly selected executables.
 It never launches them, builds Rust code, requests elevation, changes certificate
@@ -70,8 +74,9 @@ From WSL, `just package <moon> <settings> <inventory> <recovery> <output> [versi
 converts the explicit paths for Windows. It uses the local architecture and
 defaults to version `0.1.0`. Set `MOON_WINDOWS_TARGET=aarch64-pc-windows-msvc`
 when packaging Arm64 binaries from an x64 PC.
-The installer signs its protected copies locally; packaging does not require or
-create a machine-trusted signing certificate.
+The installer signs its protected copies locally. On a configured publisher
+signing runner, `-SignInstaller` also signs the downloadable EXE before its
+release checksum is computed.
 
 The complete folder and ZIP contain **Install Moon.cmd**, the setup/install/
 uninstall/common/handover/verification scripts, both application executables,
@@ -103,9 +108,9 @@ published path owned by the failed invocation; a locked leftover is reported
 without masking the original failure or skipping the remaining paths.
 
 `scripts/build-setup-exe.ps1` uses the C# compiler supplied with Windows’
-.NET Framework. The Arm64 package uses an AnyCPU launcher that runs natively
-on Windows 11 with the built-in .NET Framework 4.8.1. Its payload contains native
-Arm64 executables. [Microsoft .NET Framework release notes](https://devblogs.microsoft.com/dotnet/announcing-dotnet-framework-481/)
+.NET Framework. The Arm64 package contains native Arm64 executables. Its AnyCPU
+launcher opts in to the native .NET Framework runtime on Windows 11 version 24H2
+and later. [Microsoft's application manifest reference](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#supportedarchitectures)
 
 The launcher embeds the verified ZIP and includes Moon’s icon
 and an `asInvoker` manifest. Double-clicking the EXE checks the embedded ZIP,
@@ -118,7 +123,7 @@ folder in the user profile so the worker can finish.
 To check the EXE without installing, run the following in PowerShell. Exit code
 `0` means the embedded ZIP matched its build-time SHA-256 and contained the
 setup entry point. To check the downloaded EXE itself, compare its `Get-FileHash`
-result with the release’s `.exe.sha256` file. The download is unsigned.
+result with the release’s `.exe.sha256` file.
 
 ```powershell
 $check = Start-Process -FilePath $package.installer -ArgumentList /VERIFYONLY -PassThru -Wait
