@@ -108,7 +108,7 @@ mod tests {
                 Event::WindowAdded(WindowInfo {
                     id: WindowId(m.id.0 as u64),
                     process_id: m.id.0,
-                    process: "fixture".into(),
+                    process: format!("fixture-{}", m.id.0),
                     class: "fixture".into(),
                     title: "fixture".into(),
                     rect: m.work_area,

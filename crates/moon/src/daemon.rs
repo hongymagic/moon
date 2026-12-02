@@ -1,13 +1,13 @@
 use crate::{
     Options, config_path,
-    journal::{self, Journal, OriginalWindow},
+    journal::{self, Journal, OriginalWindow, WorkspaceHistory},
     load_config,
     workspace_shortcuts::{self, Shortcut, WorkspaceShortcuts},
 };
 use anyhow::{Context, Result, bail};
 use moon_core::{
     ids::WindowId,
-    world::{self, Control, Event, Placement, Plan, World},
+    world::{self, Control, Event, Placement, Plan, WindowInfo, World},
 };
 use moon_win::{
     carousel::{Carousel, PageWindow, Transition as CarouselTransition, WindowRef},
@@ -279,6 +279,9 @@ pub fn run(options: Options) -> Result<()> {
         world.config.bar.enabled = false;
         world.config.borders.enabled = false;
     }
+    let history =
+        WorkspaceHistory::open(config_path(&options).with_extension("app-workspaces-v1.json"));
+    world.app_workspaces = history.saved.clone();
     let mut gaming = crate::gaming::Tracker::default();
     gaming.resume(&world.games, record.game_overrides.clone());
     let foreground = platform::foreground();
@@ -286,6 +289,7 @@ pub fn run(options: Options) -> Result<()> {
     world.games =
         gaming.observe(&world, foreground, world.native_fullscreen, options.only.as_deref());
     record.world = serde_json::to_value(&world)?;
+    record.app_workspaces = world.app_workspaces.clone();
     // A successor may publish ownership only once its replacement watcher exists.
     let mut watchdog_command = runtime::internal_command()?;
     watchdog_command
@@ -297,7 +301,7 @@ pub fn run(options: Options) -> Result<()> {
     let mut watchdog = runtime::spawn_internal(&mut watchdog_command, runtime::InternalStdio::Null)
         .context("start recovery watchdog")?;
     record.save(&path)?;
-    let journal_writer = journal::JournalWriter::start(path.clone())?;
+    let journal_writer = journal::JournalWriter::start(path.clone(), Some(history))?;
     let main = runtime::message_thread();
     runtime::install_shutdown_handler(main)?;
     let (tx, rx) = mpsc::channel();
@@ -372,7 +376,7 @@ pub fn run(options: Options) -> Result<()> {
     };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
         daemon.sync_native_fullscreen()?;
-        daemon.adopt_existing()?;
+        daemon.adopt_existing(true)?;
         daemon.refresh_surfaces()?;
         daemon.commands(daemon.world.config.hooks.startup.clone())?;
         daemon.ready_us = started.elapsed().as_micros();
@@ -542,7 +546,11 @@ pub fn run(options: Options) -> Result<()> {
     // Remove AppBars and native border modifications before restoring positions.
     daemon.surfaces.take();
     // No queued checkpoint may recreate the journal after restoration removes it.
-    daemon.journal_writer.take();
+    if let Some(writer) = daemon.journal_writer.take()
+        && let Err(error) = writer.flush()
+    {
+        daemon.report(error.context("flush final Moon state"));
+    }
     let recovery = journal::restore(&daemon.path, true);
     if recovery.is_ok() {
         let _ = watchdog.kill();
@@ -604,25 +612,43 @@ impl Daemon {
             self.dispatch_shortcut(shortcut);
         }
     }
-    fn adopt_existing(&mut self) -> Result<()> {
+    fn window_admission(
+        &self,
+        world: &World,
+        info: WindowInfo,
+        foreground: Option<WindowId>,
+    ) -> Result<Option<world::Transition>> {
+        let id = info.id;
+        if !self.in_scope(&info.process)
+            || self.gaming.excluded(world, &info)
+            || (foreground != Some(id) && platform::fullscreen_monitor(id).ok().flatten().is_some())
+            || platform::cloaked(id).unwrap_or(0) != 0
+            || !platform::can_manage_process(info.process_id)
+            // Original placements also mark deliberately released windows until they close.
+            || self.journal.windows.get(&id).is_some_and(|original| original.process_id == info.process_id)
+        {
+            return Ok(None);
+        }
+        let transition =
+            world::reduce(world, Event::WindowAdded(info)).map_err(anyhow::Error::msg)?;
+        Ok(transition.world.windows.contains_key(&id).then_some(transition))
+    }
+
+    fn adopt_existing(&mut self, startup: bool) -> Result<()> {
         let started = Instant::now();
         let foreground = platform::foreground();
         let mut next = self.world.clone();
         let mut effects = Plan::default();
         let mut changed = false;
-        for info in platform::enumerate_windows()? {
-            if !self.in_scope(&info.process)
-                || self.gaming.excluded(&next, &info)
-                || (foreground != Some(info.id)
-                    && platform::fullscreen_monitor(info.id).ok().flatten().is_some())
-                || next.windows.contains_key(&info.id)
-                || platform::cloaked(info.id).unwrap_or(0) != 0
-                || !platform::can_manage_process(info.process_id)
-            {
+        let kind = if startup { "adopt" } else { "discover" };
+        for id in platform::enumerate_window_ids()? {
+            if next.windows.contains_key(&id) || !platform::is_manageable(id) {
                 continue;
             }
-            let transition =
-                world::reduce(&next, Event::WindowAdded(info)).map_err(anyhow::Error::msg)?;
+            let Ok(info) = platform::window_info(id) else { continue };
+            let Some(transition) = self.window_admission(&next, info, foreground)? else {
+                continue;
+            };
             next = transition.world;
             effects.close.extend(transition.plan.close);
             effects.launch.extend(transition.plan.launch);
@@ -632,7 +658,10 @@ impl Daemon {
                 plan.close = std::mem::take(&mut effects.close);
                 plan.launch = std::mem::take(&mut effects.launch);
                 plan.control = Some(control);
-                self.commit_transition(world::Transition { world: next, plan }, "adopt", started)?;
+                if !startup {
+                    plan.focus = None;
+                }
+                self.commit_transition(world::Transition { world: next, plan }, kind, started)?;
                 next = self.world.clone();
                 changed = false;
                 if self.quit {
@@ -641,22 +670,27 @@ impl Daemon {
             }
         }
         if changed {
-            if !self.options.resume
-                && let Some(id) = foreground
-                && next.windows.get(&id).is_some_and(|window| !window.suspended)
+            let focus = if startup && self.options.resume { None } else { foreground };
+            if let Some(id) = focus
+                && next.windows.get(&id).is_some_and(|window| {
+                    !window.suspended && (startup || next.workspace_visible(window.workspace))
+                })
+                && next.focused != Some(id)
             {
                 next = world::reduce(&next, Event::WindowFocused(id))
                     .map_err(anyhow::Error::msg)?
                     .world;
             }
             let mut plan = next.plan();
-            if !self.options.resume {
+            if !startup {
+                plan.focus = None;
+            } else if !self.options.resume {
                 plan.focus = foreground.filter(|id| next.windows.contains_key(id));
             }
             plan.close = effects.close;
             plan.launch = effects.launch;
-            self.commit_transition(world::Transition { world: next, plan }, "adopt", started)?;
-        } else if !self.quit {
+            self.commit_transition(world::Transition { world: next, plan }, kind, started)?;
+        } else if startup && !self.quit {
             let mut plan = self.world.plan();
             if !self.options.resume {
                 plan.focus = foreground.filter(|id| self.world.windows.contains_key(id));
@@ -751,19 +785,28 @@ impl Daemon {
             successor: self.journal.successor,
             windows: self.journal.windows.clone(),
             world: serde_json::to_value(&transition.world)?,
+            app_workspaces: transition.world.app_workspaces.clone(),
             game_overrides: self.gaming.manual.clone(),
         };
         let mut originals_changed = false;
         for (&id, window) in &transition.world.windows {
-            if let std::collections::btree_map::Entry::Vacant(entry) = record.windows.entry(id) {
+            if record
+                .windows
+                .get(&id)
+                .is_none_or(|entry| entry.process_id != window.info.process_id)
+            {
                 originals_changed = true;
-                entry.insert(OriginalWindow {
+                let original = OriginalWindow {
                     id,
                     process_id: window.info.process_id,
                     process_birth: runtime::process_birth(window.info.process_id)?,
                     rect: window.original_rect,
                     native: Some(platform::capture_placement(id)?),
-                });
+                };
+                if platform::process_id(id) != original.process_id {
+                    bail!("window {id} changed owner during admission");
+                }
+                record.windows.insert(id, original);
             }
         }
         let previous_originals = record.windows.len();
@@ -844,7 +887,7 @@ impl Daemon {
         let apply_us = apply_started.elapsed().as_micros();
         if !self.session_suspended
             && self.world.games.foreground.is_none()
-            && kind != "gaming"
+            && !matches!(kind, "gaming" | "discover")
             && self.world.config.cursor_jump
             && self.world.active_monitor != previous_monitor
             && let Some(monitor) = self.world.monitor(self.world.active_monitor)
@@ -1206,7 +1249,7 @@ impl Daemon {
         ))?;
         self.commit_transition(transition, "config", started)?;
         if reconcile_apps {
-            self.adopt_existing()?;
+            self.adopt_existing(false)?;
         }
         self.hooks.set_pointer_tracking(
             self.world.config.focus_follows_cursor && self.options.only.is_none(),
@@ -1235,8 +1278,8 @@ impl Daemon {
             self.gaming.forget(id);
             if self.world.windows.contains_key(&id) {
                 self.commit(Event::WindowRemoved(id), "destroy")?;
-                self.journal.windows.remove(&id);
             }
+            self.journal.windows.remove(&id);
             if self.world.games.sessions.contains_key(&id) {
                 let mut games = self.world.games.clone();
                 games.sessions.remove(&id);
@@ -1290,10 +1333,10 @@ impl Daemon {
         } else if (self.world.windows.contains_key(&id) || platform::is_manageable(id))
             && let Ok(info) = platform::window_info(id)
         {
-            if !self.in_scope(&info.process) || self.gaming.excluded(&self.world, &info) {
-                return Ok(());
-            }
             if let Some(current) = self.world.windows.get(&id) {
+                if !self.in_scope(&info.process) || self.gaming.excluded(&self.world, &info) {
+                    return Ok(());
+                }
                 let echo = self.applied.get(&id).is_some_and(|p| !p.visible || p.rect == info.rect);
                 // Location echoes are verified by maintenance. Interactive drag end
                 // invalidates the diff so tiling can reclaim the window immediately.
@@ -1308,12 +1351,8 @@ impl Daemon {
                 {
                     self.commit(Event::WindowChanged(info), "window")?;
                 }
-            } else if (foreground == Some(id)
-                || platform::fullscreen_monitor(id).ok().flatten().is_none())
-                && platform::cloaked(id).unwrap_or(0) == 0
-                && platform::can_manage_process(info.process_id)
-            {
-                self.commit(Event::WindowAdded(info), "create")?;
+            } else if let Some(transition) = self.window_admission(&self.world, info, foreground)? {
+                self.commit_transition(transition, "create", Instant::now())?;
             }
         }
         Ok(())
@@ -1389,6 +1428,13 @@ impl Daemon {
             self.sync_suspension(id)?;
         }
         if !self.world.paused {
+            // Some windows become eligible after the last WinEvent arrives.
+            if let Err(error) = self.adopt_existing(false) {
+                self.report(error.context("discover unmanaged windows"));
+            }
+            if self.quit {
+                return Ok(());
+            }
             for placement in self.world.plan().placements {
                 if !placement.visible
                     || placement.floating

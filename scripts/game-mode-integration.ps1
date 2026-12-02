@@ -105,6 +105,7 @@ function Wait-GameFocus([long]$Expected,[bool]$Playing) {
 $folder=Join-Path ([IO.Path]::GetTempPath()) ('moon-game-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($folder)
 $config=Join-Path $folder 'config.toml'
+$workspaceHistory=[IO.Path]::ChangeExtension($config,'app-workspaces-v1.json')
 [IO.File]::WriteAllText($config,@'
 config-version=1
 cursor-jump=false
@@ -264,7 +265,9 @@ try {
         }
     } finally {
         if ($helper) {if (!$helper.HasExited) {$helper.Kill();$helper.WaitForExit()};$helper.Dispose()}
-        if ([IO.File]::Exists($config)) {[IO.File]::Delete($config)}
+        foreach ($path in @($config,$workspaceHistory,[IO.Path]::ChangeExtension($workspaceHistory,'lock'))) {
+            [IO.File]::Delete($path)
+        }
         [IO.Directory]::Delete($folder)
         [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ReportPath))) | Out-Null
         [IO.File]::WriteAllText($ReportPath,([ordered]@{passed=@($checks.ToArray());skipped=$skip;error=$errorMessage;observed=$observed} | ConvertTo-Json -Depth 7))

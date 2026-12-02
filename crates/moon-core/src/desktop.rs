@@ -429,6 +429,7 @@ impl LayoutUndo {
         next.active_monitor = checkpoint.layout.active_monitor;
         for (&id, saved) in &checkpoint.layout.windows {
             let window = next.windows.get_mut(&id).expect("matched window set");
+            let workspace_changed = window.workspace != saved.workspace;
             window.workspace = saved.workspace;
             window.floating = saved.floating;
             window.fullscreen = saved.fullscreen;
@@ -436,6 +437,9 @@ impl LayoutUndo {
             window.info.monitor = next.workspaces[saved.workspace.index()].monitor;
             if Some(id) == next.focused {
                 window.last_focus = next.revision;
+            }
+            if workspace_changed {
+                next.remember_window_workspace(id)?;
             }
         }
         next.check()?;
@@ -673,6 +677,7 @@ mod tests {
         let before = fixture();
         let command = Command::MoveToWorkspace { workspace: "2".into(), follow: true };
         let changed = reduce(&before, Event::Command(command.clone())).unwrap().world;
+        assert_eq!(changed.app_workspaces["fixture"], "2");
         let mut history = LayoutUndo::default();
         history.record(&before, &changed, command.layout_label().unwrap());
         let mut current = changed.clone();
@@ -680,6 +685,7 @@ mod tests {
         current = reduce(&current, Event::Command(Command::Workspace("3".into()))).unwrap().world;
         let restored = history.transition(&current).unwrap();
         assert_eq!(Layout::capture(&restored.world), Layout::capture(&before));
+        assert_eq!(restored.world.app_workspaces["fixture"], "1");
         assert_eq!(restored.world.windows[&WindowId(3)].info.title, "New document contents");
         assert_eq!(restored.world.revision, current.revision + 1);
         assert_eq!(restored.plan.focus, before.focused);

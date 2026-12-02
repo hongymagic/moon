@@ -339,14 +339,9 @@ pub fn is_manageable(id: WindowId) -> bool {
     }
 }
 
-pub fn enumerate_windows() -> Result<Vec<WindowInfo>> {
+pub fn enumerate_window_ids() -> Result<Vec<WindowId>> {
     unsafe extern "system" fn callback(handle: HWND, data: LPARAM) -> windows::core::BOOL {
-        let id = window_id(handle);
-        if is_manageable(id)
-            && let Ok(info) = window_info(id)
-        {
-            unsafe { &mut *(data.0 as *mut Vec<WindowInfo>) }.push(info);
-        }
+        unsafe { &mut *(data.0 as *mut Vec<WindowId>) }.push(window_id(handle));
         true.into()
     }
     let mut result = Vec::new();
@@ -354,6 +349,14 @@ pub fn enumerate_windows() -> Result<Vec<WindowInfo>> {
         EnumWindows(Some(callback), LPARAM(&mut result as *mut _ as isize))?;
     }
     Ok(result)
+}
+
+pub fn enumerate_windows() -> Result<Vec<WindowInfo>> {
+    Ok(enumerate_window_ids()?
+        .into_iter()
+        .filter(|&id| is_manageable(id))
+        .filter_map(|id| window_info(id).ok())
+        .collect())
 }
 
 pub fn window_rect(id: WindowId) -> Result<Rect> {

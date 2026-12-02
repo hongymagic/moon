@@ -29,6 +29,8 @@ Open two ordinary app windows on the same workspace, then try these default shor
 
 **Alt + Tab** and **Alt + Shift + Tab** switch apps using the Windows task switcher. Click the crescent in the bar for your current Moon shortcuts. To stop Moon and restore your windows, press **Ctrl + Alt + Shift + F12**.
 
+Moon remembers the last workspace for apps without a workspace rule, including after a restart. Move a window to choose where that app opens next time.
+
 When loading an older profile, Moon skips its retired `recent-workspace` and `move-workspace` commands. Other actions you assigned to the same shortcut still run.
 
 ## Play a game
