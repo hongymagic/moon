@@ -8,9 +8,9 @@ Moon is a tiling window manager for Windows 11. It arranges your windows as you 
 
 Choose the installer that matches **System type** under **Settings → System → About**. [Download x64](https://moon.hongy.dev/download) · [Download Arm64](https://moon.hongy.dev/download?arch=arm64)
 
-1. Exit any other tiling window manager. If you're switching from Moon's per-user edition, exit Moon from the tray, close Moon Settings and uninstall Moon from **Settings → Apps → Installed apps**. Your personal configuration is kept.
-2. Double-click the setup EXE, choose **Install Moon** and approve the Windows prompt. This installs the UIAccess edition in Program Files so Moon can manage apps running as administrator.
-3. Choose **Open Settings** when setup finishes. If Settings needs WebView2, setup offers Microsoft's download. You can find **Moon** in Start and change its sign-in startup preference in Moon Settings.
+1. Exit any other tiling window manager. To update Moon, choose **Exit** in its tray menu and close Moon Settings. For the older Program Files edition, run the installer from the Windows account that installed Moon. [Updates and edition changes](docs/installation.md#existing-installations)
+2. Open the setup EXE, approve the Windows prompt and choose **Install**. The native installer places the UIAccess window manager in Program Files. Moon Settings runs with ordinary permissions.
+3. Choose **Open Moon** when setup finishes. You can also open **Moon** from Start. To start the Program Files edition automatically when you sign in, enable that option under **General** in Moon Settings.
 
 For ordinary app windows on an account without administrator approval, pick the architecture-matched `-user-setup.exe`. [Releases and checksums](https://github.com/hongymagic/moon/releases/latest) · [Installation and migration guide](docs/installation.md)
 
@@ -45,7 +45,7 @@ Open Settings to change shortcuts, workspace names and icons, gaps, or border co
 
 Moon starts with ten color-coded workspace icons, a dark Mica bar, and 24-pixel inner gaps at 100% display scaling. The bar includes its own JetBrainsMono Nerd Font and icon font. Open **Workspaces → Saved setups → Moon Default** to restore the shipped appearance and layout.
 
-You can edit the same settings as TOML in `%USERPROFILE%\.config\moon\config.toml`. For example, this sets the space between tiles to 12 pixels at 100% display scaling.
+Run `moon config path` to find your TOML file. The default is `%USERPROFILE%\.config\moon\config.toml`. If your older Program Files installation used a custom path, the upgraded app uses the same file. This example sets the space between tiles to 12 pixels at 100% display scaling.
 
 ```toml
 config-version = 1
@@ -54,7 +54,7 @@ config-version = 1
 inner = 12
 ```
 
-Run `moon config path` to find the file and `moon config validate` to check it. See the [configuration reference](docs/config-reference.md), [themes and workspace setups](docs/desktop-library.md), and [CLI and IPC example](examples/README.md).
+Run `moon config validate` to check the file. See the [configuration reference](docs/config-reference.md), [themes and workspace setups](docs/desktop-library.md), and [CLI and IPC example](examples/README.md).
 
 To update, run the newer setup EXE for your edition. To remove Moon, open **Settings → Apps → Installed apps → Moon → Uninstall**. Choosing **Exit** from Moon's tray menu restores managed windows. Removal keeps your personal configuration.
 

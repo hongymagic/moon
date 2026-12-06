@@ -1,4 +1,4 @@
-# Package the ordinary-permission applications. PowerShell runs only on the build host.
+# Build the native Windows installers. PowerShell runs only on the build host.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Compiler,
@@ -8,7 +8,8 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [Parameter(Mandatory)][ValidatePattern('\A(?:[0-9]+\.[0-9]+\.[0-9]+|[0-9]{4}\.[0-9]{2}\.[0-9]{2}-(?:0|[1-9][0-9]*))\z')][string]$Version,
     [Parameter(Mandatory)][string]$Target,
-    [switch]$Sign
+    [switch]$Sign,
+    [switch]$Protected
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -20,7 +21,8 @@ $Development = $false
 $root = Split-Path -Parent $PSScriptRoot
 $compiler = (Get-Item -LiteralPath $Compiler).FullName
 $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$name = "moon-$Version-windows-$($platform.arch)-user-setup"
+$edition = if ($Protected) { 'uiaccess' } else { 'user-setup' }
+$name = "moon-$Version-windows-$($platform.arch)-$edition"
 $destination = Join-Path $out ($name + '.exe')
 $checksum = $destination + '.sha256'
 if ([IO.File]::Exists($destination) -or [IO.File]::Exists($checksum)) { throw "Setup output already exists in $out." }
@@ -33,7 +35,7 @@ try {
         Copy-PackageFile (Get-Item -LiteralPath $app[0]).FullName $path
         $imports = @(Assert-PackagePe $path)
         if ($imports -match '^(vcruntime|msvcp|msvcr|concrt|vccorlib)[0-9].*\.dll$|^ucrtbased\.dll$') { throw "Build $($app[2]) with the static C runtime." }
-        [void](Read-PackageIdentity $path $app[1] $app[2] $false)
+        [void](Read-PackageIdentity $path $app[1] $app[2] ($Protected -and $app[2] -eq 'moon.exe'))
     }
     Copy-PackageFile (Join-Path $root 'LICENSE') (Join-Path $payload 'LICENSE')
     Copy-PackageFile (Join-Path $root 'crates/moon-win/assets/icons/moon.ico') (Join-Path $payload 'moon.ico')
@@ -48,13 +50,27 @@ try {
     if ($parts.Count -eq 3) { $parts += 0 }
     $architecture = if ($platform.arch -eq 'arm64') { 'arm64' } else { 'x64compatible' }
     $signing = @()
+    $defines = @()
+    if ($Protected) {
+        $helper = Join-Path $payload 'MoonTrust.exe'
+        & (Join-Path $PSScriptRoot 'build-trust-helper.ps1') -Output $helper -Binary (Join-Path $payload 'moon.exe') | Out-Host
+        if ($Sign) { & (Join-Path $PSScriptRoot 'sign-release-file.ps1') -Path $helper | Out-Host }
+        $defines += @('/DProtectedInstall', "/DHelperSHA256=$((Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash)")
+    }
     if ($Sign) {
         $pwsh = (Get-Command pwsh.exe -CommandType Application).Source
         $signer = Join-Path $PSScriptRoot 'sign-release-file.ps1'
         $signing = @('/DPublishSigned', ('/Smoon=$q' + $pwsh + '$q -NoProfile -File $q' + $signer + '$q $f'))
     }
-    & $compiler /Qp @signing "/DVersion=$Version" "/DNumericVersion=$($parts -join '.')" "/DArchitecture=$architecture" "/DOutputName=$name" "/DPayload=$payload" "/O$($work.FullName)" (Join-Path $PSScriptRoot 'user-setup.iss') | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed ($LASTEXITCODE)." }
+    # The compiler resolves relative resources against its script directory.
+    # Stage the script with its payload so a WSL checkout can build to a local drive.
+    $script = Join-Path $work.FullName 'setup.iss'
+    Copy-PackageFile (Join-Path $PSScriptRoot 'user-setup.iss') $script
+    Push-Location -LiteralPath $work.FullName
+    try {
+        & $compiler /Qp @signing @defines "/DVersion=$Version" "/DNumericVersion=$($parts -join '.')" "/DArchitecture=$architecture" "/DOutputName=$name" "/DPayload=$payload" "/O$($work.FullName)" $script | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed ($LASTEXITCODE)." }
+    } finally { Pop-Location }
     $exe = Join-Path $work.FullName ($name + '.exe')
     $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     $sum = Join-Path $work.FullName 'sha256'

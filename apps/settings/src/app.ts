@@ -15,7 +15,12 @@ type Loaded = {
   snapshot: Snapshot;
   path: string;
   version: string;
-  runtime: { running: boolean; message: string; stats?: Obj };
+  runtime: {
+    running: boolean;
+    unavailable?: boolean;
+    message: string;
+    stats?: Obj;
+  };
 };
 type LiveShortcuts = {
   hook_enabled: boolean;
@@ -47,12 +52,21 @@ type Reply = {
   id: number;
   ok: boolean;
   result?: unknown;
-  error?: { message: string; help?: string };
+  error?: { code?: string; message: string; help?: string };
 };
+class HostError extends Error {
+  constructor(
+    readonly code: string | undefined,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 declare global {
   interface Window {
     ipc?: { postMessage(message: string): void };
     moonStartPage?: "General" | "Shortcuts" | "Overview";
+    moonStartError?: string | null;
     moonReceive: (reply: Reply) => void;
     moonCloseRequested: () => void;
     moonActivated: () => void;
@@ -76,7 +90,8 @@ window.moonReceive = (reply) => {
   reply.ok
     ? call.resolve(reply.result)
     : call.reject(
-        new Error(
+        new HostError(
+          reply.error?.code,
           [reply.error?.message || "Something went wrong.", reply.error?.help]
             .filter(Boolean)
             .join(" "),
@@ -103,6 +118,7 @@ async function request<T>(method: string, params: unknown = {}): Promise<T> {
     // until the native host confirms the outcome.
     const timer = [
       "save",
+      "start-moon",
       "library-import-file",
       "library-export-file",
       "location-current",
@@ -253,7 +269,7 @@ let shortcutsError: string | undefined;
 let shortcutsLoading = false;
 let shortcutFilter = "";
 let shortcutPanel: HTMLElement | undefined;
-let overview: Overview | undefined;
+let overview: Overview | null | undefined;
 let overviewError: string | undefined;
 let overviewLoading = false;
 let overviewPanel: HTMLElement | undefined;
@@ -602,11 +618,13 @@ function updateStatus(): void {
   const line = el("div");
   line.append(
     el("span", `status-dot ${loaded.runtime.running ? "running" : ""}`),
-    document.createTextNode(
-      loaded.runtime.running ? "Moon is running" : "Moon is not running",
-    ),
+    document.createTextNode(runtimeLabel()),
   );
   status.append(line, el("div", "", `Version ${loaded.version}`));
+}
+function runtimeLabel(): string {
+  if (loaded.runtime.unavailable) return "Moon is unreachable";
+  return loaded.runtime.running ? "Moon is running" : "Moon is not running";
 }
 function switchPage(name: string): void {
   active = name;
@@ -1072,14 +1090,21 @@ function renderDesktopOnly(error: unknown): void {
   previewObserver = new ResizeObserver(schedulePreviews);
   previewObserver.observe(scroll);
   renderDesktop();
-  content.querySelector<HTMLInputElement>("#window-search")?.focus();
+  focusOverview();
+}
+function focusOverview(): void {
+  content
+    .querySelector<HTMLElement>(
+      desktop === null ? ".start-moon" : "#window-search",
+    )
+    ?.focus();
 }
 function paintOverview(): void {
   if (!overviewPanel?.isConnected) return;
   overviewPanel.replaceChildren();
   const refresh = button("Refresh", refreshOverview, "quiet");
   refresh.setAttribute("aria-label", "Refresh workspace overview");
-  refresh.disabled = overviewLoading;
+  refresh.disabled = overviewLoading || startingMoon;
   if (overview) {
     overviewPanel.append(
       el(
@@ -1129,10 +1154,11 @@ function paintOverview(): void {
         overviewLoading
           ? "Reading your current workspaces…"
           : (overviewError ??
-              "Start Moon to see where your windows are arranged."),
+              "Start Moon to see your workspaces. You can edit your settings while Moon is stopped."),
       ),
     );
   const actions = el("div", "actions");
+  if (overview === null) actions.append(startControls());
   actions.append(
     refresh,
     button("Workspace settings", () => switchPage("Workspaces"), "quiet"),
@@ -1147,21 +1173,28 @@ async function refreshOverview(): Promise<void> {
   try {
     overview = await request<Overview>("overview");
     overviewError = undefined;
-  } catch {
-    overview = undefined;
-    overviewError =
-      "Moon is not reachable. Start it, then refresh to see your current workspaces.";
+    launchError = undefined;
+  } catch (error) {
+    if (error instanceof HostError && error.code === "stopped") {
+      overview = null;
+      overviewError = undefined;
+    } else {
+      overview = undefined;
+      overviewError = error instanceof Error ? error.message : String(error);
+    }
   } finally {
     overviewLoading = false;
     paintOverview();
   }
+  if (!overviewError) await syncRuntime(!!overview);
 }
 function renderOverview(): void {
   const card = section("On your desktop");
   overviewPanel = el("div", "overview");
   card.append(overviewPanel);
   paintOverview();
-  if (!overview && !overviewError && !overviewLoading) void refreshOverview();
+  if (overview === undefined && !overviewError && !overviewLoading)
+    void refreshOverview();
 }
 function renderApplicationState(): void {
   content.querySelector(".application-state")?.remove();
@@ -1264,7 +1297,9 @@ const windowTarget = (window: DesktopWindow) => ({
   process_id: window.process_id,
   process_birth: window.process_birth,
 });
-let desktop: Desktop | undefined;
+let desktop: Desktop | null | undefined;
+let startingMoon = false;
+let launchError = window.moonStartError;
 let desktopError: string | undefined;
 let desktopLoading = false;
 let desktopBusy = false;
@@ -1524,11 +1559,67 @@ async function refreshDesktop(): Promise<void> {
   try {
     desktop = await request<Desktop>("desktop");
     desktopError = undefined;
+    launchError = undefined;
   } catch (error) {
-    desktopError = error instanceof Error ? error.message : String(error);
+    if (error instanceof HostError && error.code === "stopped") {
+      desktop = null;
+      desktopError = undefined;
+    } else {
+      if (desktop === null) desktop = undefined;
+      desktopError = error instanceof Error ? error.message : String(error);
+    }
   } finally {
     desktopLoading = false;
     paintDesktop();
+  }
+  if (!desktopError) await syncRuntime(!!desktop);
+}
+async function syncRuntime(running: boolean): Promise<void> {
+  if (
+    settingsAvailable &&
+    (loaded.runtime.running !== running || loaded.runtime.unavailable)
+  ) {
+    try {
+      loaded.runtime = await request<Loaded["runtime"]>("status");
+      updateStatus();
+      if (active === "General") paintOverview();
+    } catch (error) {
+      showError(error);
+    }
+  }
+}
+
+function startControls(): HTMLElement {
+  const panel = el("div");
+  if (launchError) panel.append(el("p", "notice error", launchError));
+  const start = button(
+    startingMoon ? "Starting Moon…" : "Start Moon",
+    startMoon,
+    "primary start-moon",
+  );
+  start.disabled = startingMoon;
+  panel.append(start);
+  return panel;
+}
+async function startMoon(): Promise<void> {
+  if (startingMoon) return;
+  startingMoon = true;
+  launchError = undefined;
+  const repaint = () => {
+    if (active === "Overview") paintDesktop();
+    else if (active === "General" && settingsAvailable) paintOverview();
+  };
+  repaint();
+  try {
+    await request("start-moon");
+    if (settingsAvailable) await refreshStatus();
+    if (active === "Overview") await refreshDesktop();
+    else if (active === "General") await refreshOverview();
+  } catch (error) {
+    launchError = error instanceof Error ? error.message : String(error);
+  } finally {
+    startingMoon = false;
+    repaint();
   }
 }
 async function actOnWindow(
@@ -1652,6 +1743,23 @@ function paintDesktop(): void {
   finishWindowDrag();
   clearPreviews();
   desktopPanel.replaceChildren();
+  const searchToolbar = content.querySelector<HTMLElement>(".desktop-search");
+  if (searchToolbar) searchToolbar.hidden = desktop === null;
+  if (desktop === null) {
+    desktopPanel.append(
+      el("h2", "", "Moon is stopped"),
+      el("p", "note", "Start Moon to arrange your windows and see them here."),
+      startControls(),
+    );
+    const refresh = button(
+      desktopLoading ? "Checking…" : "Check status",
+      refreshDesktop,
+      "quiet",
+    );
+    refresh.disabled = desktopLoading || startingMoon;
+    desktopPanel.append(refresh);
+    return;
+  }
   if (desktopError)
     desktopPanel.append(
       el(
@@ -1697,7 +1805,7 @@ function paintDesktop(): void {
         "empty",
         desktopLoading
           ? "Reading your desktop…"
-          : "Start Moon, then refresh to see your windows.",
+          : "Your windows are unavailable.",
       ),
     );
     return;
@@ -1902,7 +2010,8 @@ function renderDesktop(): void {
   desktopPanel = el("div", "desktop-panel");
   content.append(desktopPanel);
   paintDesktop();
-  if (!desktop && !desktopLoading && !desktopError) void refreshDesktop();
+  if (desktop === undefined && !desktopLoading && !desktopError)
+    void refreshDesktop();
 }
 function editorDialog(
   title: string,
@@ -2826,26 +2935,6 @@ function renderGeneral(): void {
     ),
   );
   content.append(note);
-  if (!loaded.runtime.running) {
-    const card = section("Getting started");
-    const row = el("div", "row");
-    row.append(
-      el(
-        "div",
-        "copy",
-        "Moon is not managing your desktop right now. Settings can still be saved.",
-      ),
-    );
-    row.append(button("Check status", refreshStatus));
-    card.append(row);
-    content.append(
-      el(
-        "p",
-        "note",
-        "Start Moon from your installed setup. If another window manager is running, use Moon Setup to switch safely.",
-      ),
-    );
-  }
 }
 const lightScheme = matchMedia("(prefers-color-scheme: light)");
 lightScheme.addEventListener("change", () => {
@@ -4434,11 +4523,7 @@ function renderAbout(): void {
   const row = el("div", "row");
   const info = el("div", "copy");
   info.append(
-    el(
-      "h3",
-      "",
-      loaded.runtime.running ? "Moon is running" : "Moon is not running",
-    ),
+    el("h3", "", runtimeLabel()),
     el("div", "description", loaded.runtime.message),
   );
   row.append(info, button("Refresh", refreshStatus));
@@ -4611,8 +4696,7 @@ async function boot(): Promise<void> {
     edits = [];
     undoDraft = undefined;
     renderShell();
-    if (standaloneOverview && active === "Overview")
-      document.querySelector<HTMLInputElement>("#window-search")?.focus();
+    if (standaloneOverview && active === "Overview") focusOverview();
   } catch (e) {
     settingsAvailable = false;
     await help;

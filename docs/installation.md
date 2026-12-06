@@ -1,47 +1,70 @@
 # Installation and recovery
 
-## Standard installation with UIAccess
+## Windows 11 setup
 
-Choose the x64 or Arm64 installer for Windows 11. Check **System type** under
-**Settings → System → About** for your architecture.
-[Download x64](https://moon.hongy.dev/download) · [Download Arm64](https://moon.hongy.dev/download?arch=arm64)
+Choose x64 or Arm64 to match **System type** under **Settings → System → About**.
+The EXE and the ZIP contain the same native installer. Extract the ZIP before
+opening the EXE. [Download x64](https://moon.hongy.dev/download) · [Download Arm64](https://moon.hongy.dev/download?arch=arm64)
 
-Open the setup EXE as the Windows account that will use Moon. Choose **Install
-Moon** and approve the Windows prompt. If you download directly from the release
-page, choose the `-uiaccess.exe` for your architecture. Setup uses Windows
-PowerShell and installs the signed window manager in Program Files. On that
-account's desktop, UIAccess lets Moon manage apps running as administrator.
-Moon Settings and the apps launched by Moon use ordinary permissions.
+1. Exit any other tiling window manager. If Moon is already installed, follow the instructions below.
+2. Open the installer, approve the Windows prompt and choose **Install**.
+3. Choose **Open Moon**. You can also find **Moon** in Start. Settings uses the WebView2 Runtime. If it is missing, setup offers Microsoft's download and a **Start Moon** option.
 
-If you're using the per-user edition, exit Moon from the tray and close Moon
-Settings. Uninstall Moon under **Settings → Apps → Installed apps** before running
-the standard installer. This keeps your personal configuration. In Moon Settings,
-review the sign-in startup preference after switching editions. On an existing
-Program Files installation, run the standard installer to update in place.
+Setup installs the window manager in Program Files. Its UIAccess signature lets
+Windows grant access to higher-integrity windows on your interactive desktop.
+Windows protects the UAC secure desktop separately. Settings runs with ordinary
+permissions. Under **General**, you can enable automatic startup for your Windows
+account. [Windows UIAccess requirements](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-securityoverview)
+
+Installation, sign-in and removal use native executables. If you choose an
+`exec` bar widget, Moon uses PowerShell for the command you configured.
+
+## Existing installations
+
+Choose **Exit** from Moon's tray menu to restore your windows, then close Moon
+Settings. Run the new installer for the same edition to update a native
+installation. To remove Moon, choose **Moon → Uninstall** under **Settings →
+Apps → Installed apps**. Your configuration file stays in its original location.
+
+To update the older Program Files edition in place, open the standard installer
+from the Windows account that installed Moon. On the release page, its versioned
+filename ends in `-uiaccess.exe`. Approve UAC with that account.
+Setup reads the old installation record and carries forward the selected
+configuration file and sign-in preference. After the new executable passes
+Windows signature verification and setup commits the installation, it removes
+the old scheduled task, shortcut, installation scripts and signing trust.
+After the upgrade, `moon config path` shows which file Moon uses.
+
+If setup reports that it cannot verify ownership of the old installation,
+use the owning account to resolve the item identified in the message. To
+switch between per-user and Program Files editions, remove the previous
+edition through Installed apps first.
+
+If Settings says **Moon is not running**, choose **Start Moon** in **Overview**.
+If you started Moon elsewhere, choose **Check status** on that page to reconnect.
 
 ## Per-user installation
 
 For an account without administrator approval, choose the architecture-matched
-`-user-setup.exe` from the [release page](https://github.com/hongymagic/moon/releases/latest).
-Open it and choose **Install**. This edition manages ordinary app windows. Setup
-installs in `%LOCALAPPDATA%\Programs\Moon` and adds the directory to your user PATH.
-The installer, uninstaller and sign-in launcher run without PowerShell or UAC.
-Close any other window manager before selecting **Open Moon**. The Start menu
-entry opens Moon and its settings. Settings uses Microsoft's WebView2 Runtime.
-Optional `exec` bar widgets use Windows PowerShell to run their configured commands.
+`-user-setup.exe` from the release page. This edition manages ordinary windows
+and installs in `%LOCALAPPDATA%\Programs\Moon`. Setup adds Moon to your user
+PATH and enables startup on first install. The **General** page controls that
+preference. [Release downloads and checksums](https://github.com/hongymagic/moon/releases/latest)
 
-To update or remove this edition, exit Moon using its tray menu and close
-Moon Settings. Then run the new installer or choose **Moon → Uninstall** in
-Windows Installed apps. Your configuration stays in `%USERPROFILE%\.config\moon`.
+## Signing
 
-To switch from a Program Files installation to the per-user edition, first
-uninstall the existing copy through Installed apps. Windows asks for
-administrator approval to remove the Program Files edition.
+When a build uses publisher signing, setup installs the publisher-signed daemon.
+For a build without publisher signing, setup creates a code-signing certificate
+on your PC and signs the bundled daemon before copying it into Program Files.
+Only its public certificate enters the machine trust store. The temporary key is
+discarded. Updates retire previous local certificates and removal cleans up the
+recorded trust. A file's SHA-256 checksum lets you check the download against
+the release. [Microsoft SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
 
-Windows may show **Windows protected your PC** for a download with limited
-publisher or file reputation. The SHA-256 file on the release page lets you
-verify that your download matches the published bytes. Publisher signing
-allows reputation to carry across releases. [Microsoft's SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
+## Legacy installer records
+
+<details>
+<summary>PowerShell installer procedures and historical validation</summary>
 
 ## Standard setup and recovery
 
@@ -617,3 +640,5 @@ adds an observed papercut to the same record. Each call is one sample, not a
 background service or a claim of continuous monitoring. Seven days passing on
 the calendar cannot substitute for the required observations and acceptance
 review; restarting or returning to the old manager must remain visible.
+
+</details>

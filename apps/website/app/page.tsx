@@ -135,21 +135,21 @@ export default function Home() {
                 </li>
                 <li>
                   <p>
-                    Exit any other window manager, choose <strong>Install Moon</strong>,
-                    and approve the Windows prompt. This lets Moon manage apps
-                    running as administrator.
+                    Exit any other window manager, approve the Windows prompt
+                    and choose <strong>Install</strong>. Windows installs Moon
+                    in Program Files.
                   </p>
                 </li>
                 <li>
                   <p>
-                    Choose <strong>Open Settings</strong> when setup finishes.
+                    Choose <strong>Open Moon</strong> when setup finishes.
                     Open two windows on the same workspace to try tiling.
                   </p>
                 </li>
               </ol>
               <p>
                 <a href={`${docs}/installation.md`}>
-                  Switch from the per-user edition or install without administrator approval
+                  Update an existing installation or install without administrator approval
                 </a>.
               </p>
               <p>

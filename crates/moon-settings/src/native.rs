@@ -125,15 +125,43 @@ unsafe extern "system" fn material_subclass(
 fn failure(message: impl ToString) -> Value {
     json!({"message":message.to_string()})
 }
-fn ipc_request(method: &str, extra: Value) -> Result<Value, String> {
+enum IpcError {
+    Stopped,
+    Failed(String),
+}
+impl From<windows::core::Error> for IpcError {
+    fn from(error: windows::core::Error) -> Self {
+        if error.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() {
+            Self::Stopped
+        } else {
+            Self::Failed(error.to_string())
+        }
+    }
+}
+impl std::fmt::Display for IpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped => f.write_str("Moon is not running."),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+impl IpcError {
+    fn reply(self) -> Value {
+        match self {
+            Self::Stopped => json!({"code":"stopped","message":self.to_string()}),
+            Self::Failed(message) => failure(message),
+        }
+    }
+}
+fn ipc_request(method: &str, extra: Value) -> Result<Value, IpcError> {
     let mut message = json!({"version":1,"id":"settings","method":method});
     message.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-    let reply = moon_win::ipc::request(&message).map_err(|e| e.to_string())?;
+    let reply = moon_win::ipc::request(&message)?;
     if reply["ok"] != true {
-        return Err(reply["error"]
-            .as_str()
-            .unwrap_or("Moon could not complete the request.")
-            .into());
+        return Err(IpcError::Failed(
+            reply["error"].as_str().unwrap_or("Moon could not complete the request.").into(),
+        ));
     }
     Ok(reply["result"].clone())
 }
@@ -142,8 +170,11 @@ fn runtime() -> Value {
         Ok(stats) => {
             json!({"running":true,"message":"Your windows are being managed on this desktop.","stats":stats})
         }
-        Err(_) => {
+        Err(IpcError::Stopped) => {
             json!({"running":false,"message":"You can change settings while Moon is stopped. They apply the next time it starts."})
+        }
+        Err(IpcError::Failed(message)) => {
+            json!({"running":false,"unavailable":true,"message":message})
         }
     }
 }
@@ -157,7 +188,7 @@ fn same_path(a: &str, b: &std::path::Path) -> bool {
         .replace('/', "\\")
         .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
 }
-fn handle(call: &Call, path: &std::path::Path) -> Result<Value, Value> {
+fn handle(call: &Call, path: &std::path::Path, custom_config: bool) -> Result<Value, Value> {
     let store = Store::new(path.to_owned());
     match call.method.as_str() {
         "load" => Ok(data(store.load().map_err(|e| json!(e))?, path, runtime())),
@@ -166,6 +197,14 @@ fn handle(call: &Call, path: &std::path::Path) -> Result<Value, Value> {
             crate::library_bridge::handle(&call.method, &call.params, path)
         }
         "status" => Ok(runtime()),
+        "start-moon" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Empty {}
+            let _: Empty = serde_json::from_value(call.params.clone()).map_err(failure)?;
+            start_window_manager(custom_config.then_some(path)).map_err(failure)?;
+            Ok(Value::Null)
+        }
         "startup-status" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -213,10 +252,11 @@ fn handle(call: &Call, path: &std::path::Path) -> Result<Value, Value> {
             Ok(Value::Null)
         }
         "shortcuts" | "overview" => {
-            ipc_request("query", json!({"query":call.method})).map_err(failure)
+            ipc_request("query", json!({"query":call.method})).map_err(IpcError::reply)
         }
         "desktop" => {
-            let mut desktop = ipc_request("query", json!({"query":"desktop"})).map_err(failure)?;
+            let mut desktop =
+                ipc_request("query", json!({"query":"desktop"})).map_err(IpcError::reply)?;
             crate::previews::add_icons(&mut desktop);
             Ok(desktop)
         }
@@ -257,7 +297,7 @@ fn handle(call: &Call, path: &std::path::Path) -> Result<Value, Value> {
             let expected = serde_json::to_value(&snapshot.config).map_err(failure)?;
             serde_json::to_value(crate::application::describe(
                 &expected,
-                ipc_request("query", json!({"query":"config"})),
+                ipc_request("query", json!({"query":"config"})).map_err(|e| e.to_string()),
                 &state["stats"],
             ))
             .map_err(failure)
@@ -397,16 +437,25 @@ fn apply_material(window: &tao::window::Window) -> bool {
 
 fn start_window_manager(config: Option<&std::path::Path>) -> Result<(), String> {
     use std::{os::windows::process::CommandExt, process::Command};
+    use windows::Win32::Foundation::ERROR_ELEVATION_REQUIRED;
     let moon = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("moon.exe");
-    let running = || {
-        moon_win::ipc::request_to(
+    let running = || -> Result<bool, String> {
+        match moon_win::ipc::request_to(
             &json!({"version":1,"id":1,"method":"query","query":"stats"}),
             None,
             Some(&moon),
-        )
-        .is_ok_and(|reply| reply["ok"] == true)
+        ) {
+            Ok(reply) if reply["ok"] == true => Ok(true),
+            Ok(reply) => {
+                Err(reply["error"].as_str().unwrap_or("Moon could not report its status.").into())
+            }
+            Err(error) => match IpcError::from(error) {
+                IpcError::Stopped => Ok(false),
+                IpcError::Failed(error) => Err(format!("Could not connect to Moon: {error}")),
+            },
+        }
     };
-    if running() {
+    if running()? {
         return Ok(());
     }
     let mut command = Command::new(&moon);
@@ -414,35 +463,61 @@ fn start_window_manager(config: Option<&std::path::Path>) -> Result<(), String> 
     if let Some(path) = config {
         command.arg("--config").arg(path);
     }
-    let output = command.creation_flags(0x0800_0000).output().map_err(|e| e.to_string())?;
-    if output.status.success() || running() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Moon could not start. Close any other window manager and try again.\n\n{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+    let detail = match command.creation_flags(0x0800_0000).output() {
+        Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        Err(error) if error.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED.0 as i32) => {
+            let status = moon_win::runtime::start_companion_brokered(config)
+                .and_then(|mut child| child.wait())
+                .map_err(|e| format!("Windows could not start Moon: {e}"))?;
+            if status.success() {
+                String::new()
+            } else {
+                format!("The launcher returned {status}.")
+            }
+        }
+        Err(error) => return Err(format!("Windows could not open {}: {error}", moon.display())),
+    };
+    if running()? {
+        return Ok(());
     }
+    Err(format!("Moon could not start. Close any other window manager and check %LOCALAPPDATA%\\moon\\moon.log. {detail}").trim_end().into())
 }
 
 pub fn run() -> Result<(), String> {
-    // Web content never inherits the window manager's UIAccess or an elevated token.
+    use crate::startup::{Launch, explorer_handoff};
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let startup = Startup::parse(args.iter().cloned())?;
+    if startup.launch == Launch::IfEnabled && !crate::launch_on_startup::machine_enabled()? {
+        return Ok(());
+    }
+    // The desktop shell launches the two fixed post-install actions when Setup
+    // itself started elevated. The receiver must still pass this token check.
     let token =
         moon_win::platform::token_capabilities(std::process::id()).map_err(|e| e.to_string())?;
-    if token.ui_access || token.integrity_rid >= 0x3000 {
-        return Err("Open Moon Settings normally from the Start menu. Settings does not run as administrator.".into());
-    }
-    // Appearance reads use UISettings before WebView2 initializes its thread.
     let _apartment = moon_win::platform::Apartment::new().map_err(|e| e.to_string())?;
-    let startup = Startup::parse(std::env::args_os().skip(1))?;
-    if startup.launch != crate::startup::Launch::Settings {
-        start_window_manager(startup.config.as_deref())?;
-        if startup.launch == crate::startup::Launch::MoonOnly {
-            return Ok(());
-        }
+    if token.elevated || token.ui_access || token.integrity_rid >= 0x3000 {
+        let arguments = explorer_handoff(&args).ok_or(
+            "Open Moon from the Start menu on a Windows desktop running with ordinary permissions.",
+        )?;
+        let file = std::env::current_exe().map_err(|e| e.to_string())?;
+        let file = file.to_str().ok_or("Explorer could not read the Moon Settings path.")?;
+        return moon_win::runtime::shell_execute(file, arguments).map_err(|e| {
+            format!("Explorer could not open Moon. Open it from the Start menu. {e}")
+        });
     }
+    let config = moon_win::installation::selected_config(startup.config, "moon-settings.exe")?;
+    let custom_config = config.is_some();
+    let path = config_path(config)?;
+    let launch_config = custom_config.then_some(path.as_path());
+    let launch_error = match startup.launch {
+        Launch::Settings => None,
+        Launch::MoonAndSettings => start_window_manager(launch_config).err(),
+        Launch::MoonOnly | Launch::IfEnabled => {
+            return start_window_manager(launch_config);
+        }
+    };
+    let launch_error = serde_json::to_string(&launch_error).map_err(|e| e.to_string())?;
     let page = serde_json::to_string(startup.page.name()).map_err(|e| e.to_string())?;
-    let path = config_path(startup.config)?;
     let loop_ = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("Moon Settings")
@@ -469,7 +544,7 @@ pub fn run() -> Result<(), String> {
             let apartment = moon_win::platform::Apartment::new();
             for call in receiver {
                 let result = match &apartment {
-                    Ok(_) => handle(&call, &path),
+                    Ok(_) => handle(&call, &path, custom_config),
                     Err(error) => Err(failure(error)),
                 };
                 let reply = match result {
@@ -492,7 +567,7 @@ pub fn run() -> Result<(), String> {
         .with_background_color((0,0,0,0))
         .with_devtools(false)
         .with_browser_accelerator_keys(false)
-        .with_initialization_script(format!("window.moonStartPage={page};document.addEventListener('DOMContentLoaded',()=>document.documentElement.classList.toggle('mica',{mica}));"))
+        .with_initialization_script(format!("window.moonStartPage={page};window.moonStartError={launch_error};document.addEventListener('DOMContentLoaded',()=>document.documentElement.classList.toggle('mica',{mica}));"))
         .with_navigation_handler(|url| trusted_url(&url))
         .with_new_window_req_handler(|_,_| wry::NewWindowResponse::Deny)
         .with_download_started_handler(|_,_| false)
@@ -667,5 +742,23 @@ pub fn show_error(error: &str) {
     let text = moon_win::platform::wide(error);
     unsafe {
         MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
+
+    #[test]
+    fn only_a_missing_pipe_offers_to_start_the_daemon() {
+        let reply = |error: windows::Win32::Foundation::WIN32_ERROR| {
+            IpcError::from(windows::core::Error::from_hresult(error.to_hresult())).reply()
+        };
+        assert_eq!(reply(ERROR_FILE_NOT_FOUND)["code"], "stopped");
+        for error in [ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY] {
+            assert!(reply(error).get("code").is_none());
+            assert!(reply(error)["message"].as_str().is_some_and(|text| !text.is_empty()));
+        }
     }
 }

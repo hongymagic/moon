@@ -406,6 +406,17 @@ fn spawn_brokered(file: &Path, arguments: &[std::ffi::OsString]) -> std::io::Res
     Ok(InternalChild(ChildHandle::Broker { process, id }))
 }
 
+/// Settings runs at ordinary integrity. Windows must broker the launch of its
+/// signed UIAccess companion even though the daemon uses an asInvoker manifest.
+pub fn start_companion_brokered(config: Option<&Path>) -> std::io::Result<InternalChild> {
+    let file = std::env::current_exe()?.with_file_name("moon.exe");
+    let mut arguments = vec!["start".into(), "--background".into()];
+    if let Some(path) = config {
+        arguments.extend(["--config".into(), path.as_os_str().to_owned()]);
+    }
+    spawn_brokered(&file, &arguments)
+}
+
 /// Same-image children only. Ordinary launches retain Command's exact stdio,
 /// flags and inheritance behavior. UIAccess must go through the Windows broker.
 pub fn spawn_internal(
@@ -678,6 +689,19 @@ pub fn shell_launch(command: &str) -> Result<()> {
 }
 
 pub fn shell_execute(file: &str, arguments: &str) -> Result<()> {
+    shell_execute_desktop(BSTR::from(file), VARIANT::from(arguments))
+}
+
+pub fn shell_execute_args(file: &Path, arguments: &[std::ffi::OsString]) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let file = BSTR::from_wide(&file.as_os_str().encode_wide().collect::<Vec<_>>());
+    let mut parameters = shell_parameters(arguments)?;
+    parameters.pop(); // BSTR stores its length separately.
+    shell_execute_desktop(file, VARIANT::from(BSTR::from_wide(&parameters)))
+        .map_err(std::io::Error::other)
+}
+
+fn shell_execute_desktop(file: BSTR, arguments: VARIANT) -> Result<()> {
     unsafe {
         let shells: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
         let mut hwnd = 0;
@@ -696,8 +720,8 @@ pub fn shell_execute(file: &str, arguments: &str) -> Result<()> {
         let folder: IShellFolderViewDual = background.cast()?;
         let shell: IShellDispatch2 = folder.Application()?.cast()?;
         shell.ShellExecute(
-            &BSTR::from(file),
-            &VARIANT::from(arguments),
+            &file,
+            &arguments,
             &VARIANT::default(),
             &VARIANT::from("open"),
             &VARIANT::from(1i32),

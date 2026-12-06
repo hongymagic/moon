@@ -117,6 +117,9 @@ if ($Rollback) {
 
 if (!$Binary) {throw 'Provide the UIAccess release executable with -Binary.'}
 Assert-MoonUserEditionAbsent
+if (Test-Path -LiteralPath (Join-Path (Get-MoonInstallDirectory) 'installation.json')) {
+    throw 'Moon is already installed. Reopen setup to update or repair it.'
+}
 foreach ($required in @('install.ps1','uninstall.ps1','setup.ps1','verify-uiaccess.ps1')) {
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $required) -PathType Leaf)) {throw "Handover bundle is missing $required; no desktop state was changed."}
 }
@@ -131,7 +134,6 @@ $portable=Get-MoonPortableSource $PortableBinary
 $portableIdentity=if($portable){Get-MoonDesktopIdentity $portable.daemon}else{$null}
 if (!$portable) {Assert-MoonStopped}
 else {$KeepPreviousDesktopStopped=[switch]$true}
-if (Test-Path -LiteralPath (Join-Path (Get-MoonInstallDirectory) 'installation.json')) {throw 'moon is already installed. Use install.ps1 for an upgrade or -Rollback to restore the previous desktop.'}
 if (Test-Path -LiteralPath $StatePath) {
     $existing=Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json
     if ($existing.status -notin @('rolled_back','rolled_back_stopped','rolled_back_portable')) {throw 'An earlier handover record exists. Use -Rollback to restore it, or use install.ps1 for an upgrade.'}

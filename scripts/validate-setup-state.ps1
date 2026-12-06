@@ -265,6 +265,7 @@ function Start-Process {
         $Mode='Install';$installed=$false;$Binary='owned-moon.exe';$SettingsBinary='owned-settings.exe';$PortableBinary='C:\Owned portable\moon.exe';$KeepPreviousDesktopStopped=$true
         $ui.Secondary.IsEnabled=$false
         function Test-MoonAdministrator {$false}
+        function Get-MoonInstallDirectory {Join-Path $temporary 'owned-installed-fixture'}
         function Test-MoonSetupPayload {param($PackageDirectory,$Daemon,$Settings,$Installed)}
         function Get-MoonSetupHandoverArguments {param([switch]$KeepStopped) if(!$KeepStopped){throw 'No-fallback option not forwarded'};'-KeepPreviousDesktopStopped'}
         function Show-MoonSetupProblem {param($Message,$Failure) $script:setupReportedProblem=$Message;$ui.Status.Text=$Message}
@@ -288,10 +289,17 @@ function Start-Process {
         if ($context.exitCode -ne 1) {throw 'Standalone setup lost its failed worker exit code.'}
         if($context.busy -or !$ui.Primary.IsEnabled -or $ui.Details.Visibility -ne 'Visible' -or $ui.Status.Text -ne $script:setupFixtureStatus.message){throw 'Diagnostic append failure left setup apparently busy or prevented retry.'}
         $checks.Add('Actual failed completion remains actionable when diagnostics cannot be appended')
+        [void][IO.Directory]::CreateDirectory((Get-MoonInstallDirectory))
+        [IO.File]::WriteAllText((Join-Path (Get-MoonInstallDirectory) 'installation.json'),'{}')
+        . $primaryHandler
+        if(!$context.busy -or $script:setupWorkerArguments -notlike '*\install.ps1*' -or $script:setupWorkerArguments -like '*handover.ps1*'){
+            throw 'Setup used first-install handover after another installer completed.'
+        }
+        $checks.Add('A setup window opened before installation rechecks the installed receipt and routes retry to repair')
+        $context.busy=$false
         $context.done=$true;$Mode='Install'
         $window=[pscustomobject]@{closed=$false};$window|Add-Member ScriptMethod Close {$this.closed=$true}
         function Get-MoonWebViewRuntime {'fixture-runtime'}
-        function Get-MoonInstallDirectory {Join-Path $temporary 'owned-installed-fixture'}
         function Read-MoonInstallState {param($Directory) $script:setupInstalledFixture}
         foreach($configuration in @($null,(Join-Path $temporary 'custom settings.yaml'))) {
             $script:setupInstalledFixture=[pscustomobject]@{config_path=$configuration}

@@ -41,41 +41,53 @@ pub fn set(enabled: bool) -> Result<Value, String> {
 }
 
 #[cfg(windows)]
-fn optional<T>(result: windows_registry::Result<T>) -> Result<Option<T>, String> {
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error)
-            if [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]
-                .iter()
-                .any(|code| code.to_hresult().0 == error.code().0) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error.to_string()),
+use moon_win::installation::{
+    MACHINE_INSTALL, PREFERENCES, is_current_image, optional, registered_image,
+};
+
+#[cfg(windows)]
+fn machine_preference(key: &str, requested: Option<bool>) -> Result<bool, String> {
+    use windows_registry::CURRENT_USER;
+    const NAME: &str = "LaunchOnStartup";
+    if let Some(enabled) = requested {
+        CURRENT_USER
+            .create(key)
+            .and_then(|k| k.set_u32(NAME, u32::from(enabled)))
+            .map_err(|e| e.to_string())?;
+        return Ok(enabled);
+    }
+    match optional(CURRENT_USER.open(key).and_then(|k| k.get_u32(NAME)))? {
+        Some(1) => Ok(true),
+        None | Some(0) => Ok(false),
+        Some(_) => Err("The Windows sign-in preference must be on or off.".into()),
     }
 }
 
 #[cfg(windows)]
-fn user_startup(enabled: Option<bool>) -> Result<Option<Value>, String> {
-    use windows_registry::CURRENT_USER;
-    const INSTALL: &str = r"Software\MoonWM\UserInstall";
-    let Some(directory) =
-        optional(CURRENT_USER.open(INSTALL).and_then(|k| k.get_string("Directory")))?
-    else {
+pub fn machine_enabled() -> Result<bool, String> {
+    if registered_image(windows_registry::LOCAL_MACHINE, MACHINE_INSTALL, "moon-settings.exe")?
+        .is_some()
+    {
+        machine_preference(PREFERENCES, None)
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(windows)]
+fn registered_startup(enabled: Option<bool>) -> Result<Option<Value>, String> {
+    use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+    let active = if registered_image(LOCAL_MACHINE, MACHINE_INSTALL, "moon-settings.exe")?.is_some()
+    {
+        machine_preference(PREFERENCES, enabled)?
+    } else if let Some(installed) =
+        registered_image(CURRENT_USER, r"Software\MoonWM\UserInstall", "moon-settings.exe")?
+    {
+        let expected = format!(r#""{}" --start-moon"#, installed.display());
+        sign_in_preference(r"Software\Microsoft\Windows\CurrentVersion\Run", &expected, enabled)?
+    } else {
         return Ok(None);
     };
-    let installed = std::path::Path::new(&directory).join("moon-settings.exe");
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
-    if !installed.is_file()
-        || std::fs::canonicalize(&installed).map_err(|e| e.to_string())?
-            != std::fs::canonicalize(current).map_err(|e| e.to_string())?
-    {
-        return Ok(None);
-    }
-    let expected = format!(r#""{}" --start-moon"#, installed.display());
-    let active =
-        sign_in_preference(r"Software\Microsoft\Windows\CurrentVersion\Run", &expected, enabled)?;
     Ok(Some(json!({"available":true,"enabled":active,"message": if active {
         "Moon will launch when you sign in."
     } else { "Moon will stay closed at sign-in." }})))
@@ -143,11 +155,11 @@ fn run(enabled: Option<bool>) -> Result<Value, String> {
         unsafe { CoTaskMemFree(Some(raw.0.cast())) };
         path.map(PathBuf::from).map_err(|e| e.to_string())
     }
-    if let Some(status) = user_startup(enabled)? {
+    if let Some(status) = registered_startup(enabled)? {
         return Ok(status);
     }
     let helper = folder(&FOLDERID_ProgramFiles)?.join("moon/install-common.ps1");
-    if !helper.is_file() {
+    if !helper.is_file() || !is_current_image(&helper.with_file_name("moon-settings.exe"))? {
         return Ok(
             json!({"available":false,"enabled":false,"message":"Install Moon to choose whether it launches when you sign in."}),
         );
@@ -222,6 +234,19 @@ try {{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn machine_sign_in_is_opt_in_per_account() {
+        use windows_registry::CURRENT_USER;
+        let key =
+            format!(r"Software\MoonWM-Test-{}", windows::core::GUID::new().unwrap().to_u128());
+        assert!(!machine_preference(&key, None).unwrap());
+        assert!(machine_preference(&key, Some(true)).unwrap());
+        assert!(machine_preference(&key, None).unwrap());
+        assert!(!machine_preference(&key, Some(false)).unwrap());
+        assert!(!machine_preference(&key, None).unwrap());
+        CURRENT_USER.remove_tree(key).unwrap();
+    }
     #[cfg(windows)]
     #[test]
     fn user_sign_in_only_changes_its_own_command() {

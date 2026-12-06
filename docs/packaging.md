@@ -53,6 +53,41 @@ The website's `moon-windows-<arch>-setup.exe` and ZIP downloads are stable alias
 of the versioned UIAccess installer and ZIP. Release verification compares the
 downloaded bytes with their corresponding versioned release digests.
 
+Build the daemon with the `uiaccess` feature and build Settings with its ordinary
+manifest. Use the same target and version for both. The release workflow packages
+them with the pinned Inno compiler. PowerShell and the C# compiler run on the
+build machine. Customers run the resulting EXE.
+
+```powershell
+$package = .\scripts\package-native-setup.ps1 -Binary C:\build\moon.exe `
+  -SettingsBinary C:\build\moon-settings.exe -OutputDirectory C:\releases `
+  -RustLibraryNotices (Join-Path (rustc --print sysroot) 'share/doc/rust/COPYRIGHT-library.html') `
+  -Version 0.1.0 -Target x86_64-pc-windows-msvc
+```
+
+From WSL, use `just package <daemon> <settings> <output> [version]`. The ZIP
+contains one EXE. Packaging reopens it, verifies the installer bytes against
+the standalone EXE and writes the SHA-256 files and manifest.
+
+On the Windows runners, `validate-protected-setup.ps1` checks installation,
+upgrade and removal. `validate-legacy-migration.ps1` creates a signed v1
+installation with a real scheduled task and a custom profile. It checks
+rollback before commit and completion after an interrupted cleanup.
+
+With `-Sign`, Inno signs the installer, uninstaller and application files on the
+build host. Without a publisher account, the installer provisions a local
+UIAccess signature. The helper uses the .NET Framework included in Windows 11
+and calls Windows signing and certificate-store APIs directly. It checks the bundled daemon's build-time SHA-256,
+signs the staged copy with an ephemeral RSA key, and verifies Windows
+Authenticode trust before installation. The trust receipt is stored under
+`HKLM\Software\MoonWM\LocalSigning`. The local certificate is scoped to code
+signing and its private key is never installed. [Windows signing API](https://learn.microsoft.com/en-us/windows/win32/api/cryptuiapi/nf-cryptuiapi-cryptuiwizdigitalsign) · [Inno Setup temporary directory protections](https://jrsoftware.org/inno-setup/documentation/topic_securitymeasures.htm)
+
+## Legacy recovery packages
+
+<details>
+<summary>PowerShell distribution format and historical build records</summary>
+
 `scripts/package.ps1` packages already-built, explicitly selected executables.
 It never launches them, builds Rust code, requests elevation, changes certificate
 stores, or installs Moon. Run it using Windows PowerShell 5.1 or newer:
@@ -70,7 +105,7 @@ $package = .\scripts\package.ps1 -Binary C:\build\moon.exe `
 same target and use `--features uiaccess` for the daemon. Build the frontend
 before building Settings if its bundled assets have changed.
 
-From WSL, `just package <moon> <settings> <inventory> <recovery> <output> [version]`
+From WSL, `just legacy-package <moon> <settings> <inventory> <recovery> <output> [version]`
 converts the explicit paths for Windows. It uses the local architecture and
 defaults to version `0.1.0`. Set `MOON_WINDOWS_TARGET=aarch64-pc-windows-msvc`
 when packaging Arm64 binaries from an x64 PC.
@@ -178,3 +213,5 @@ and Settings was
 The published package manifest records the exact payload hashes; the release
 report records archive readback and the external ZIP checksum. Preflight does
 not substitute for those publication checks or the application acceptance gates.
+
+</details>

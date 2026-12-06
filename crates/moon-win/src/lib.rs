@@ -3,6 +3,7 @@
 pub mod carousel;
 pub mod hooks;
 pub mod http;
+pub mod installation;
 pub mod ipc;
 pub mod platform;
 

@@ -57,6 +57,20 @@ fn main() {
 
 fn run(options: Options, words: Vec<String>) -> Result<()> {
     let first = words.first().map(String::as_str).unwrap_or("start");
+    #[cfg(windows)]
+    let options = {
+        let mut options = options;
+        let subcommand = words.get(1).map(String::as_str);
+        if first == "start"
+            || (first == "doctor" && subcommand.is_none())
+            || (first == "config"
+                && matches!(subcommand, None | Some("path" | "show" | "validate" | "migrate")))
+        {
+            options.config = moon_win::installation::selected_config(options.config, "moon.exe")
+                .map_err(anyhow::Error::msg)?;
+        }
+        options
+    };
     match first {
         "help" | "--help" | "-h" => print_help(),
         "version" | "--version" | "-V" => println!("moon {}", env!("MOON_VERSION")),
@@ -218,14 +232,17 @@ pub fn open_settings_page(options: &Options, page: Option<&str>) -> Result<()> {
     if !settings_companion_present(&companion)? {
         bail!("Moon Settings is missing. Run Moon Setup to repair the installation.");
     }
-    let mut arguments = format!("--config \"{}\"", config_path(options).display());
+    let mut arguments = Vec::new();
+    if let Some(config) = &options.config {
+        arguments.extend(["--config".into(), config.as_os_str().to_owned()]);
+    }
     if let Some(page) = page {
         if !matches!(page, "shortcuts" | "overview") {
             bail!("Unknown Moon Settings page {page:?}");
         }
-        arguments.push_str(&format!(" --page {page}"));
+        arguments.extend(["--page".into(), page.into()]);
     }
-    moon_win::runtime::shell_execute(&companion.to_string_lossy(), &arguments)?;
+    moon_win::runtime::shell_execute_args(&companion, &arguments)?;
     Ok(())
 }
 
@@ -335,8 +352,8 @@ moon workspace NAME          Switch workspace\n\
 moon move-to-workspace NAME [--follow]\n\
 moon toggle-direction|toggle-floating|toggle-fullscreen|close\n\
 moon focus-monitor|move-to-monitor left|right|up|down\n\
-moon game-mode start|end\\n\\
-moon query games\\n\\
+moon game-mode start|end\n\
+moon query games\n\
 moon pause|reload|restart|exit|restore|cheatsheet\n\
 moon exec COMMAND            Launch through the ordinary desktop shell\n\n\
 Use --config PATH to select a config file. No file is required.\n\

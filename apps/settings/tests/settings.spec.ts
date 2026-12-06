@@ -12,6 +12,7 @@ type Message = {
   };
 };
 type Host = {
+  stopped?: boolean;
   startup: { available: boolean; enabled: boolean; message: string };
   startupGate?: Promise<void>;
   locationGate?: Promise<void>;
@@ -179,13 +180,14 @@ async function open(
   overrides: Record<string, unknown> = {},
   initial: Pick<
     Host,
-    "loadGate" | "loadError" | "shortcuts" | "shortcutsError"
+    "loadGate" | "loadError" | "shortcuts" | "shortcutsError" | "stopped"
   > & {
     waitForUi?: boolean;
     startPage?: "General" | "Shortcuts" | "Overview";
   } = {},
 ): Promise<Host> {
   const host: Host = {
+    stopped: initial.stopped,
     startup: {
       available: true,
       enabled: true,
@@ -257,10 +259,14 @@ async function open(
     snapshot,
     path: "C:\\OwnedTest\\config.toml",
     version: "0.1.0",
-    runtime: {
-      running: true,
-      message: "Connected to the test fixture.",
-      stats: { managed_windows: 4 },
+    get runtime() {
+      return {
+        running: !host.stopped,
+        message: host.stopped
+          ? "Moon is stopped."
+          : "Connected to the test fixture.",
+        stats: host.stopped ? undefined : { managed_windows: 4 },
+      };
     },
   };
   await page.exposeFunction("__moonTestRequest", async (raw: string) => {
@@ -295,6 +301,19 @@ async function open(
         id: message.id,
         ok: false,
         error: host.methodErrors[message.method],
+      };
+    if (message.method === "start-moon") {
+      host.stopped = false;
+      return { id: message.id, ok: true, result: null };
+    }
+    if (
+      host.stopped &&
+      ["desktop", "overview", "shortcuts"].includes(message.method)
+    )
+      return {
+        id: message.id,
+        ok: false,
+        error: { code: "stopped", message: "Moon is not running." },
       };
     if (message.method === "startup-status")
       return { id: message.id, ok: true, result: host.startup };
@@ -2814,6 +2833,68 @@ test("Rule match preview uses the daemon's ASCII-only case folding", async ({
   );
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
   expect(host.calls.filter((c) => c.method === "save")).toHaveLength(0);
+});
+
+test("Overview starts a stopped daemon, reconnects and retains the draft", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Overview", stopped: true });
+  const start = page.getByRole("button", { name: "Start Moon", exact: true });
+  await expect(start).toBeVisible();
+  await expect(page.locator(".notice.error:visible")).toHaveCount(0);
+  await navigate(page, "General");
+  await change(page, "Inner gap", "27");
+  await navigate(page, "Overview");
+  host.methodErrors["start-moon"] = {
+    code: "launch",
+    message: "Moon could not start.",
+    help: "Close the other window manager.",
+  };
+  await start.click();
+  await expect(
+    page.getByText("Moon could not start. Close the other window manager."),
+  ).toBeVisible();
+  delete host.methodErrors["start-moon"];
+  await start.click();
+  await expect(
+    page.getByRole("button", { name: "Activate Project notes" }),
+  ).toBeVisible();
+  await expect(page.locator(".sidebar-foot")).toContainText("Moon is running");
+  host.stopped = true;
+  await page.getByRole("button", { name: "Refresh windows" }).click();
+  await expect(start).toBeVisible();
+  await expect(page.locator(".sidebar-foot")).toContainText(
+    "Moon is not running",
+  );
+  await expect(page.locator(".workspace-card")).toHaveCount(0);
+  host.stopped = false;
+  await page.getByRole("button", { name: "Check status" }).click();
+  await expect(
+    page.getByRole("button", { name: "Activate Project notes" }),
+  ).toBeVisible();
+  await navigate(page, "General");
+  await expect(
+    page.getByRole("spinbutton", { name: "Inner gap", exact: true }),
+  ).toHaveValue("27");
+  expect(host.calls.some((call) => call.method === "save")).toBe(false);
+});
+
+test("Overview shows a real desktop failure without offering to launch a duplicate", async ({
+  page,
+}) => {
+  const host = await open(page);
+  host.methodErrors.desktop = {
+    code: "permission",
+    message: "Access denied.",
+    help: "",
+  };
+  await navigate(page, "Overview");
+  await expect(page.locator(".desktop-panel .notice.error")).toContainText(
+    "Access denied.",
+  );
+  await expect(
+    page.getByRole("button", { name: "Start Moon", exact: true }),
+  ).toHaveCount(0);
 });
 
 test("A clean standalone Overview reserves the full client height for its canvas", async ({

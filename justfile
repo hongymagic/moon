@@ -46,11 +46,16 @@ takeover: build
 integration: build
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/scripts/integration.ps1")" -BuildDirectory "$(wslpath -w "$PWD/target/$MOON_WINDOWS_TARGET/debug")"
 
-install:
-    just settings
-    cargo xwin build -p moon --features uiaccess --release --target "$MOON_WINDOWS_TARGET" --locked
-    cargo xwin build -p moon-settings --release --target "$MOON_WINDOWS_TARGET" --locked
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/scripts/launch-from-explorer.ps1")" -Mode Install -Binary "$(wslpath -w "$PWD/target/$MOON_WINDOWS_TARGET/release/moon.exe")"
+install: settings
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo xwin build -p moon -p moon-settings --features moon/uiaccess --release --target "$MOON_WINDOWS_TARGET" --locked
+    build="$PWD/target/$MOON_WINDOWS_TARGET/release"
+    temp="$(pwsh.exe -NoProfile -Command '[IO.Path]::GetTempPath()' | tr -d '\r')"
+    output="$(mktemp -d "$(wslpath -u "$temp")/MoonSetup.XXXXXXXX")"
+    just package "$build/moon.exe" "$build/moon-settings.exe" "$output" "${MOON_RELEASE_VERSION:-0.1.0}"
+    installer=("$output"/moon-*-uiaccess.exe)
+    "${installer[0]}"
 
 handover keep_previous_desktop_stopped="false":
     @[[ {{quote(keep_previous_desktop_stopped)}} == true || {{quote(keep_previous_desktop_stopped)}} == false ]] || { echo 'Use: just handover [true|false]' >&2; exit 2; }
@@ -63,6 +68,10 @@ handover keep_previous_desktop_stopped="false":
 soak:
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/scripts/record-soak.ps1")"
 
-# Package already-verified inputs; this recipe neither builds nor installs.
-package binary settings inventory recovery output version="0.1.0":
+# Package the UIAccess daemon and Settings as the native installer and ZIP.
+package binary settings output version="0.1.0":
+    pwsh.exe -NoProfile -File "$(wslpath -w "$PWD/scripts/package-native-setup.ps1")" -Binary "$(wslpath -w {{quote(binary)}})" -SettingsBinary "$(wslpath -w {{quote(settings)}})" -RustLibraryNotices "$(wslpath -w "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html")" -OutputDirectory "$(wslpath -w {{quote(output)}})" -Version {{quote(version)}} -Target "$MOON_WINDOWS_TARGET"
+
+# Rebuild a historical recovery package for legacy installation tests.
+legacy-package binary settings inventory recovery output version="0.1.0":
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/scripts/package.ps1")" -Binary "$(wslpath -w {{quote(binary)}})" -SettingsBinary "$(wslpath -w {{quote(settings)}})" -InventoryBinary "$(wslpath -w {{quote(inventory)}})" -RecoveryBinary "$(wslpath -w {{quote(recovery)}})" -OutputDirectory "$(wslpath -w {{quote(output)}})" -Version {{quote(version)}} -Target "$MOON_WINDOWS_TARGET"

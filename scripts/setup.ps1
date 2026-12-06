@@ -167,7 +167,11 @@ $ui.Primary.Add_Click({
     }
     try {
         if (Test-MoonAdministrator) {throw 'Open setup from your ordinary Windows account. Moon will ask Windows for approval when needed.'}
-        if ($Mode -eq 'Install') {Test-MoonSetupPayload $PSScriptRoot $Binary $SettingsBinary $installed}
+        if ($Mode -eq 'Install') {
+            # Another setup window may have finished while this one was open.
+            $installed=Test-Path -LiteralPath (Join-Path (Get-MoonInstallDirectory) 'installation.json')
+            Test-MoonSetupPayload $PSScriptRoot $Binary $SettingsBinary $installed
+        }
         $context.outcome=$null;$context.status=$null;$context.done=$false
         $ui.Details.Visibility='Collapsed';$ui.Secondary.IsEnabled=$true
         $context.operation=[guid]::NewGuid().ToString('N');$context.files=Get-MoonSetupFiles $context.operation

@@ -1445,6 +1445,7 @@ dependencies = [
  "windows",
  "windows-future",
  "windows-numerics",
+ "windows-registry",
 ]
 
 [[package]]
