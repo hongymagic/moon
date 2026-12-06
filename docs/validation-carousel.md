@@ -121,8 +121,13 @@ matched exactly in `target/thumbnail-probe-shell/report.json`.
 
 The ordinary and layered popup backgrounds rendered the requested RGB(32,32,32).
 The no-redirection popup's corner instead showed the desktop RGB(3,4,8): the
-thumbnail worked, but its GDI background was absent. Production therefore uses an
-ordinary opaque popup. No foreign window style, parent or region is changed.
+thumbnail worked and the underlying desktop remained visible at the corner.
+Moon now uses this no-redirection style for its own carousel popup. DWM supplies
+the desktop and application thumbnails, so a solid bitmap cannot flash through
+as they attach or retire. Moon also disables Windows' show and hide transitions
+on that popup and hides it before releasing its thumbnail relationships.
+[Windows extended window styles](https://learn.microsoft.com/en-us/windows/win32/winmsg/extended-window-styles)
+and [DWM window attributes](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute).
 
 The earlier `target/thumbnail-probe/report.json` used a no-activate source without
 a shell view and reached the parking fallback. Only the later shell report above

@@ -454,12 +454,17 @@ pub fn root_owner(id: WindowId) -> WindowId {
     window_id(unsafe { GetAncestor(hwnd(id), GA_ROOTOWNER) })
 }
 
+pub fn is_desktop_window(id: WindowId) -> bool {
+    let handle = hwnd(id);
+    unsafe { handle == GetShellWindow() || handle == GetDesktopWindow() }
+}
+
 pub fn fullscreen_monitor(id: WindowId) -> Result<Option<MonitorId>> {
     unsafe {
         let handle = hwnd(id);
         // Explorer can foreground its new desktop during a shell restart. Its
         // borderless monitor-sized surface is not a fullscreen application.
-        if handle == GetShellWindow() || handle == GetDesktopWindow() {
+        if is_desktop_window(id) {
             return Ok(None);
         }
         if GetWindowLongPtrW(handle, GWL_STYLE) as u32 & WS_CAPTION.0 != 0

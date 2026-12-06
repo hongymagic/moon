@@ -14,7 +14,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::{Dwm::*, Gdi::*},
+        Graphics::Dwm::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
@@ -50,7 +50,6 @@ pub struct Transition {
     pub viewport: Rect,
     /// Positive means the new page enters from the right.
     pub direction: i32,
-    pub background_rgb: u32,
 }
 
 #[derive(Default)]
@@ -129,7 +128,6 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
 
 struct WindowData {
     input: Rc<Input>,
-    color: COLORREF,
 }
 unsafe extern "system" fn procedure(
     window: HWND,
@@ -150,19 +148,6 @@ unsafe extern "system" fn procedure(
     if !pointer.is_null() {
         let data = unsafe { &*pointer };
         match message {
-            WM_PAINT => {
-                let mut paint = PAINTSTRUCT::default();
-                unsafe {
-                    let dc = BeginPaint(window, &mut paint);
-                    let mut rect = RECT::default();
-                    let _ = GetClientRect(window, &mut rect);
-                    let brush = CreateSolidBrush(data.color);
-                    FillRect(dc, &rect, brush);
-                    let _ = DeleteObject(brush.into());
-                    let _ = EndPaint(window, &paint);
-                }
-                return LRESULT(0);
-            }
             WM_ERASEBKGND => return LRESULT(1),
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_MOUSEMOVE => {
@@ -194,13 +179,15 @@ impl Drop for OwnedWindow {
         }
     }
 }
-fn create_window(input: &Rc<Input>, rect: Option<Rect>, rgb: u32) -> Result<OwnedWindow> {
+fn create_window(input: &Rc<Input>, rect: Option<Rect>) -> Result<OwnedWindow> {
     let instance = unsafe { GetModuleHandleW(None)? };
     let bounds = rect.unwrap_or(Rect::new(0, 0, 0, 0));
     let handle = unsafe {
         CreateWindowExW(
             if rect.is_some() {
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+                // The desktop and each app are already compositor visuals. A GDI
+                // backing bitmap can flash through as those visuals attach or retire.
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP
             } else {
                 WINDOW_EX_STYLE(0)
             },
@@ -217,12 +204,25 @@ fn create_window(input: &Rc<Input>, rect: Option<Rect>, rgb: u32) -> Result<Owne
             None,
         )?
     };
-    let color = COLORREF(((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff));
-    let data = Box::into_raw(Box::new(WindowData { input: input.clone(), color }));
+    let window = OwnedWindow(handle);
+    if rect.is_some() {
+        // Moon animates the pages. A second Windows show/hide animation on their
+        // destination exposes the native page underneath during the handoff.
+        let disable = BOOL::from(true);
+        unsafe {
+            DwmSetWindowAttribute(
+                handle,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&disable as *const BOOL).cast(),
+                size_of::<BOOL>() as u32,
+            )?;
+        }
+    }
+    let data = Box::into_raw(Box::new(WindowData { input: input.clone() }));
     unsafe {
         SetWindowLongPtrW(handle, GWLP_USERDATA, data as isize);
     }
-    Ok(OwnedWindow(handle))
+    Ok(window)
 }
 
 fn valid(window: WindowRef) -> bool {
@@ -503,7 +503,7 @@ struct Overlay {
 }
 impl Overlay {
     fn new(input: &Rc<Input>, spec: Transition) -> Result<Self> {
-        let window = create_window(input, Some(spec.viewport), spec.background_rgb)?;
+        let window = create_window(input, Some(spec.viewport))?;
         // Do not show a solid-colour substitute if the desktop cannot cover this
         // viewport. prepare() then leaves the native workspace switch immediate.
         let background = DesktopBackground::new(window.0, spec.viewport)?;
@@ -516,7 +516,6 @@ impl Overlay {
     }
     fn can_retarget(&self, spec: &Transition) -> bool {
         self.spec.viewport == spec.viewport
-            && self.spec.background_rgb == spec.background_rgb
             && self.motion.target == spec.from_workspace
             && self
                 .pages
@@ -588,6 +587,26 @@ impl Overlay {
         self.background.valid()
             && self.pages.iter().flat_map(|page| &page.windows).all(|page| valid(page.window))
     }
+    fn withdraw(&self) {
+        unsafe {
+            // Hide the destination before unregistering any live thumbnails. Hiding
+            // this owned popup is synchronous and must leave application focus alone.
+            let _ = SetWindowPos(
+                self.window.0,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+}
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
 }
 
 pub struct Carousel {
@@ -615,7 +634,7 @@ impl Carousel {
             return Err(windows::core::Error::from_thread());
         }
         let input = Rc::new(Input::default());
-        let wake = create_window(&input, None, 0)?;
+        let wake = create_window(&input, None)?;
         input.wake.set(wake.0);
         INPUT.with(|slot| *slot.borrow_mut() = Rc::downgrade(&input));
         Ok(Self { input, _wake: wake, hook: None, overlays: Vec::new(), started: None })
@@ -706,39 +725,49 @@ impl Carousel {
                 self.started = None;
                 return Ok(true);
             }
-            self.cancel();
         }
         let mut origin = POINT::default();
         unsafe {
             GetCursorPos(&mut origin)?;
         }
         self.input.origin.set(origin);
-        self.input.cancelled.set(false);
         let built: Result<Vec<_>> =
             specs.iter().map(|spec| Overlay::new(&self.input, spec.clone())).collect();
         let Ok(overlays) = built else {
+            self.cancel();
             return Ok(false);
         };
-        self.overlays = overlays;
+        // A different monitor set or page layout needs new relationships. Keep the
+        // old visuals intact until the replacement has been shown and composed.
+        let previous = std::mem::replace(&mut self.overlays, overlays);
         let result = (|| {
             for overlay in &self.overlays {
                 overlay.draw(0.0)?;
             }
-            let instance = unsafe { GetModuleHandleW(None)? };
-            self.hook = Some(unsafe {
-                SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(instance.into()), 0)?
-            });
+            if self.hook.is_none() {
+                let instance = unsafe { GetModuleHandleW(None)? };
+                self.hook = Some(unsafe {
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(instance.into()), 0)?
+                });
+            }
             // A down delivered before these overlays belong to its application.
             // Check again after preparation so its release cannot hit our popup.
-            if mouse_button_held() {
+            if mouse_button_held() || self.input.cancelled.get() {
                 return Ok(false);
             }
             *self.input.viewports.borrow_mut() = specs.iter().map(|spec| spec.viewport).collect();
             self.input.showing.set(true);
             for overlay in &self.overlays {
                 unsafe {
-                    let _ = ShowWindow(overlay.window.0, SW_SHOWNOACTIVATE);
-                    let _ = UpdateWindow(overlay.window.0);
+                    SetWindowPos(
+                        overlay.window.0,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    )?;
                 }
             }
             // The old page must be composed before native final rectangles change.
@@ -747,6 +776,7 @@ impl Carousel {
             }
             Ok(true)
         })();
+        drop(previous);
         match result {
             Ok(true) => Ok(true),
             Ok(false) => {
@@ -816,8 +846,8 @@ mod tests {
     use super::*;
 
     fn hidden_overlay(input: &Rc<Input>, spec: Transition) -> Result<Overlay> {
-        let window = create_window(input, Some(spec.viewport), spec.background_rgb)?;
-        let source = create_window(input, Some(spec.viewport), 0)?;
+        let window = create_window(input, Some(spec.viewport))?;
+        let source = create_window(input, Some(spec.viewport))?;
         let id = WindowId(source.0.0 as u64);
         let background = DesktopBackground {
             thumbnail: Thumbnail::register(
@@ -833,6 +863,36 @@ mod tests {
         ];
         let motion = WorkspaceMotion::new(spec.from_workspace, spec.to_workspace, spec.direction);
         Ok(Overlay { pages, background, window, spec, motion })
+    }
+
+    #[test]
+    fn withdraw_hides_the_popup_with_its_desktop_thumbnail_still_attached() -> Result<()> {
+        let carousel = Carousel::new()?;
+        let overlay = hidden_overlay(
+            &carousel.input,
+            Transition {
+                from_workspace: WorkspaceId(0),
+                to_workspace: WorkspaceId(1),
+                from: Vec::new(),
+                to: Vec::new(),
+                viewport: Rect::new(-32000, -32000, 32, 32),
+                direction: 1,
+            },
+        )?;
+        let handle = overlay.window.0;
+        let style = unsafe { GetWindowLongPtrW(handle, GWL_EXSTYLE) } as u32;
+        assert_ne!(style & WS_EX_NOREDIRECTIONBITMAP.0, 0);
+        assert_ne!(style & WS_EX_NOACTIVATE.0, 0);
+        unsafe {
+            let _ = ShowWindow(handle, SW_SHOWNOACTIVATE);
+            assert!(IsWindowVisible(handle).as_bool());
+        }
+        overlay.withdraw();
+        unsafe {
+            assert!(!IsWindowVisible(handle).as_bool());
+            DwmQueryThumbnailSourceSize(overlay.background.thumbnail.handle)?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -853,7 +913,6 @@ mod tests {
                 to: Vec::new(),
                 viewport: Rect::new(0, 0, 40, 40),
                 direction: 1,
-                background_rgb: 0,
             };
             // Hidden owned popups only: no input hooks, display changes or foreign windows.
             let overlay = hidden_overlay(&carousel.input, spec.clone()).unwrap();

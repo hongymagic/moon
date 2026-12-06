@@ -27,9 +27,72 @@ public static class MoonCarouselIntegration {
  [DllImport("user32.dll")]public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
  [DllImport("dwmapi.dll")]static extern int DwmGetWindowAttribute(IntPtr h,uint a,out Rect r,uint n);
  [DllImport("dwmapi.dll",EntryPoint="DwmGetWindowAttribute")]static extern int GetCloak(IntPtr h,uint a,out uint r,uint n);
+ [DllImport("user32.dll",SetLastError=true)]static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int width,int height,uint flags);
  public static long[] Windows(uint pid,string name){var v=new List<long>();EnumWindows((h,p)=>{uint id;GetWindowThreadProcessId(h,out id);var s=new StringBuilder(256);GetClassName(h,s,256);if(id==pid&&s.ToString()==name)v.Add(h.ToInt64());return true;},IntPtr.Zero);return v.ToArray();}
  public static Rect Frame(long h){Rect r;Marshal.ThrowExceptionForHR(DwmGetWindowAttribute(new IntPtr(h),9,out r,16));return r;}
  public static uint Cloak(long h){uint r;Marshal.ThrowExceptionForHR(GetCloak(new IntPtr(h),14,out r,4));return r;}
+
+ public static Rect DisplaceHidden(long h,int targetX,int targetY){
+  if(Cloak(h)==0)throw new InvalidOperationException("Expected a cloaked test window before moving it.");
+  const uint keepSizeOrderActivation=0x0001|0x0004|0x0010|0x0200;
+  if(!SetWindowPos(new IntPtr(h),IntPtr.Zero,targetX+64,targetY+48,0,0,keepSizeOrderActivation))
+   throw new System.ComponentModel.Win32Exception();
+  Rect stale=Frame(h);
+  if(Math.Abs(stale.Left-targetX)<16 && Math.Abs(stale.Top-targetY)<16)
+   throw new InvalidOperationException("The hidden test window did not move away from its target.");
+  return stale;
+ }
+
+ public sealed class SwitchProbe : IDisposable {
+  readonly long[] outgoing,incoming;
+  readonly long displaced;
+  readonly Rect stale;
+  readonly System.Threading.Thread worker;
+  readonly System.Threading.ManualResetEventSlim ready=new System.Threading.ManualResetEventSlim();
+  volatile bool stop;
+  Exception failure;
+  int samples;
+  public SwitchProbe(long[] outgoing,long[] incoming,Rect stale){
+   if(outgoing.Length!=2 || incoming.Length!=2)throw new InvalidOperationException("Expected two occupied workspaces.");
+   this.outgoing=outgoing;this.incoming=incoming;this.displaced=incoming[0];this.stale=stale;
+   foreach(long h in outgoing)if(Cloak(h)!=0)throw new InvalidOperationException("Outgoing window started cloaked.");
+   foreach(long h in incoming)if(Cloak(h)==0)throw new InvalidOperationException("Incoming window started visible.");
+   worker=new System.Threading.Thread(Watch);worker.IsBackground=true;worker.Start();ready.Wait();
+  }
+  void Watch(){
+   try{
+    Sample();ready.Set();
+    while(!stop){Sample();System.Threading.Thread.Yield();}
+   }catch(Exception ex){failure=ex;ready.Set();}
+  }
+  bool Sample(){
+   // Query outgoing first. A scan spanning a good one-way switch cannot
+   // combine an early hidden destination with a later hidden source.
+   int hidden=0,shown=0;
+   foreach(long h in outgoing)if(Cloak(h)!=0)hidden++;
+   foreach(long h in incoming){
+    if(Cloak(h)!=0){
+     if(hidden!=0)throw new InvalidOperationException("An outgoing window was already cloaked while incoming HWND "+h+" was still cloaked.");
+    }else{
+     shown++;
+     if(h==displaced){
+      Rect frame=Frame(h);
+      if(frame.Left==stale.Left && frame.Top==stale.Top)
+       throw new InvalidOperationException("Incoming HWND "+h+" was visible at its displaced position.");
+     }
+    }
+   }
+   samples++;
+   return hidden==outgoing.Length && shown==incoming.Length;
+  }
+  public int Verify(){
+   Dispose();
+   if(failure!=null)throw new InvalidOperationException(failure.Message,failure);
+   if(!Sample())throw new InvalidOperationException("Expected the switch to end on the destination workspace.");
+   return samples;
+  }
+  public void Dispose(){if(stop)return;stop=true;worker.Join();ready.Dispose();}
+ }
 }
 '@
 [void][MoonCarouselIntegration]::SetThreadDpiAwarenessContext([IntPtr](-4))
@@ -59,6 +122,21 @@ function Wait-Workspace([int]$VisibleCount,[bool]$RequireForeground=$foregroundA
  }
 }
 function Record([string]$Message){$checks.Add($Message);Write-Host "PASS $Message"}
+function Test-WorkspaceHandoff([string]$Workspace) {
+ $placements=@(Moon -Words @('query','windows'))
+ $outgoing=[long[]]@($placements|Where-Object visible|ForEach-Object {$_.id})
+ $incoming=@($placements|Where-Object {!$_.visible})
+ if($incoming.Count -ne 2){throw 'Expected two incoming fixture windows.'}
+ $tile=$incoming[0]
+ $stale=[MoonCarouselIntegration]::DisplaceHidden([long]$tile.id,$tile.rect.x,$tile.rect.y)
+ $probe=[MoonCarouselIntegration+SwitchProbe]::new($outgoing,[long[]]@($incoming|ForEach-Object {$_.id}),$stale)
+ try {
+  $null=Invoke-MoonRpc -Method command -DevelopmentPath $moon -Commands @("workspace $Workspace")
+  $samples=$probe.Verify()
+ }finally{$probe.Dispose()}
+ Wait-Workspace 2
+ return $samples
+}
 function Measure-WorkspaceSwitch([string]$Workspace) {
  $process=[Diagnostics.Process]::GetProcessById($owned)
  try {
@@ -123,6 +201,9 @@ try {
   Wait-Workspace 2
  }
  Record 'Whole-workspace switches settle to exact native frames and cloak state'
+ $animatedHandoffSamples=Test-WorkspaceHandoff '2'
+ $workspaceTwoWindows=@($script:lastObserved.placements|Where-Object visible|ForEach-Object {$_.id})
+ Record 'Animated switches reveal positioned destination tiles before cloaking outgoing tiles'
  if($foregroundAvailable){
   $hidden=@(Moon -Words @('query','windows')|Where-Object {!$_.visible})[0]
   Grant-MoonTestForeground $helper.Id $PID
@@ -137,17 +218,19 @@ try {
  if((Moon -Words @('query','stats')).carousel_active -or ((Moon -Words @('query','world')).active|ConvertTo-Json -Compress) -ne $activeBefore){throw 'Focus inside a workspace incorrectly started a workspace transition.'}
  Wait-Workspace 2
  Record 'Focus within one workspace preserves the canvas and has no slide'
- foreach($workspace in @('1','2','1','2','1','2')){$null=Moon -Words @('workspace',$workspace)}
+ $null=Invoke-MoonRpc -Method command -DevelopmentPath $moon -Commands @('workspace 1','workspace 2','workspace 1','workspace 2','workspace 1','workspace 2')
  Wait-Workspace 2
+ $visibleWindows=@($script:lastObserved.placements|Where-Object visible|ForEach-Object {$_.id})
+ if(Compare-Object $workspaceTwoWindows $visibleWindows){throw 'Rapid reversals finished on the wrong workspace.'}
  Record 'Rapid workspace changes settle without stale overlays or lost windows'
  $null=Moon -Words @('workspace','3');Wait-Workspace 0 $false
  $null=Moon -Words @('workspace','1');Wait-Workspace 2
  Record 'Switching to and from an empty workspace restores all native visibility'
  [IO.File]::WriteAllText($config,"config-version=1`nworkspace-animation=false`n",[Text.UTF8Encoding]::new($false))
- $null=Moon -Words @('reload');$null=Moon -Words @('workspace','2')
+ $null=Moon -Words @('reload')
+ $instantHandoffSamples=Test-WorkspaceHandoff '2'
  if((Moon -Words @('query','stats')).carousel_active){throw 'Disabled workspace animation still presented an overlay.'}
- Wait-Workspace 2
- Record 'Disabling animation retains native tiling and workspace visibility'
+ Record 'Instant switches reveal positioned destination tiles before cloaking outgoing tiles'
  $before=Get-MoonLayoutFingerprint -World (Moon -Words @('query','world')) -Placements @(Moon -Words @('query','windows'))
  $null=Moon -Words @('restart')
  Wait-MoonCondition -Description 'workspace daemon restarts' -Condition {$s=Moon -Words @('query','stats');$s.process_id -ne $owned}
@@ -164,7 +247,7 @@ try {
   foreach($edge in @('Left','Top','Right','Bottom')){if([Math]::Abs($frame.$edge-$original[[string]$h].$edge)-gt 1){throw 'Exit did not restore original owned window frames.'}}
  }
  Record 'Exit restores all original frames and visibility'
- $report=[pscustomobject]@{passed=$true;checks=$checks.ToArray();foreground_checked=$foregroundAvailable;animation_active_observed=$activeObserved;moon_sha256=(Get-FileHash $moon -Algorithm SHA256).Hash;config=$config;measurement=[pscustomobject]@{enabled=[bool]$Measure;bar_and_borders=[bool]$Measure;monitors=$measurementMonitors;switches=$measurements.ToArray();clock_scope='Direct IPC request through disappearance of the owned overlay HWND; not hook-to-placement or compositor presentation latency'}}
+ $report=[pscustomobject]@{passed=$true;checks=$checks.ToArray();foreground_checked=$foregroundAvailable;animation_active_observed=$activeObserved;handoff_samples=@{animated=$animatedHandoffSamples;instant=$instantHandoffSamples};moon_sha256=(Get-FileHash $moon -Algorithm SHA256).Hash;config=$config;measurement=[pscustomobject]@{enabled=[bool]$Measure;bar_and_borders=[bool]$Measure;monitors=$measurementMonitors;switches=$measurements.ToArray();clock_scope='Direct IPC request through disappearance of the owned overlay HWND; not hook-to-placement or compositor presentation latency'}}
  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ReportPath)))
  [IO.File]::WriteAllText($ReportPath,($report|ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false));$report|ConvertTo-Json -Depth 12
 }catch{

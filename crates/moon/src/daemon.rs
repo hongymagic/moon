@@ -95,6 +95,13 @@ fn bindings(world: &World) -> Vec<HookBinding> {
         .collect()
 }
 
+fn frames_match(actual: moon_core::geometry::Rect, target: moon_core::geometry::Rect) -> bool {
+    actual.x.abs_diff(target.x) <= 1
+        && actual.y.abs_diff(target.y) <= 1
+        && actual.width.abs_diff(target.width) <= 1
+        && actual.height.abs_diff(target.height) <= 1
+}
+
 fn forward<T: Send + 'static>(
     rx: Receiver<T>,
     tx: Sender<Intake>,
@@ -1008,10 +1015,6 @@ impl Daemon {
                 to,
                 viewport,
                 direction,
-                background_rgb: next
-                    .config
-                    .color_for("base", self.values.get("system.theme").map(String::as_str))
-                    .unwrap_or(0x141417),
             });
         }
         transitions
@@ -1021,13 +1024,26 @@ impl Daemon {
             || (self.world.native_fullscreen.is_some_and(|(native, _)| native == id)
                 && self.world.windows.get(&id).is_some_and(|w| !w.fullscreen))
     }
+    fn record_placement(&mut self, placement: Placement, result: Result<()>) {
+        match result {
+            Ok(()) => {
+                self.placement_started.insert(placement.id, Instant::now());
+                self.refusals.remove(&placement.id);
+                self.applied.insert(placement.id, placement);
+            }
+            Err(error) => {
+                self.error = Some(format!("Window {} could not be placed: {error}", placement.id));
+            }
+        }
+    }
     fn apply(&mut self, plan: Plan, require_foreground_for_close: bool) -> Result<()> {
         if !self.session_suspended {
             let live: BTreeSet<_> = plan.placements.iter().map(|p| p.id).collect();
             self.applied.retain(|id, _| live.contains(id));
             self.placement_started.retain(|id, _| live.contains(id));
             self.refusals.retain(|id, _| live.contains(id));
-            let mut changes = Vec::new();
+            let mut visible = Vec::new();
+            let mut outgoing = Vec::new();
             for placement in plan.placements {
                 if self.app_owns_frame(placement.id) || !self.owns_native_window(placement.id) {
                     continue;
@@ -1038,35 +1054,56 @@ impl Daemon {
                 if !platform::window_on_current_virtual_desktop(placement.id).unwrap_or(false) {
                     continue;
                 }
-                let hidden = placement.visible && platform::cloaked(placement.id).unwrap_or(0) != 0;
-                changes.push((placement, hidden));
+                if placement.visible {
+                    let cloaked = platform::cloaked(placement.id).unwrap_or(0) != 0;
+                    visible.push((placement, cloaked));
+                } else {
+                    outgoing.push(placement);
+                }
             }
             // Query the shell before posting native moves. Interleaving those
             // synchronous queries with async placement serializes Explorer's updates.
-            for (placement, hidden) in changes {
+            let mut incoming = Vec::new();
+            for (placement, cloaked) in visible {
                 if !self.owns_native_window(placement.id) {
                     continue;
                 }
-                let result = if placement.visible {
-                    let uncloak = if hidden {
-                        platform::set_hidden(placement.id, false).map(|_| ())
-                    } else {
-                        Ok(())
-                    };
-                    uncloak.and_then(|_| platform::place(placement.id, placement.rect))
+                let result = platform::place(placement.id, placement.rect);
+                let was_hidden = self.applied.get(&placement.id).is_some_and(|p| !p.visible);
+                if cloaked || was_hidden {
+                    incoming.push((placement, cloaked, result));
                 } else {
-                    platform::set_hidden(placement.id, true).map(|_| ())
+                    self.record_placement(placement, result.map_err(Into::into));
+                }
+            }
+            // Cross-thread SetWindowPos is asynchronous. Let responsive destinations
+            // reach their final rectangles while the old page still covers the
+            // monitor. One shared budget keeps a hung or size-constrained app from
+            // delaying every other window or holding up subsequent shortcuts.
+            let until = Instant::now() + Duration::from_millis(32);
+            while Instant::now() < until
+                && incoming.iter().any(|(p, _, positioned)| {
+                    positioned.is_ok()
+                        && platform::window_rect(p.id).is_ok_and(|r| !frames_match(r, p.rect))
+                })
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            for (placement, cloaked, positioned) in incoming {
+                if !self.owns_native_window(placement.id) {
+                    continue;
+                }
+                let result = if cloaked {
+                    platform::set_hidden(placement.id, false).and(positioned)
+                } else {
+                    positioned
                 };
-                match result {
-                    Ok(()) => {
-                        self.placement_started.insert(placement.id, Instant::now());
-                        self.refusals.remove(&placement.id);
-                        self.applied.insert(placement.id, placement);
-                    }
-                    Err(error) => {
-                        self.error =
-                            Some(format!("Window {} could not be placed: {error}", placement.id));
-                    }
+                self.record_placement(placement, result.map_err(Into::into));
+            }
+            for placement in outgoing {
+                if self.owns_native_window(placement.id) {
+                    let result = platform::set_hidden(placement.id, true).map(|_| ());
+                    self.record_placement(placement, result.map_err(Into::into));
                 }
             }
             if let Some(id) = plan.focus
@@ -1306,7 +1343,13 @@ impl Daemon {
         }
         let foreground = platform::foreground();
         if kind == 3 || self.world.games.sessions.contains_key(&id) || foreground == Some(id) {
-            if kind == 3 && foreground == Some(id) && !self.world.windows.contains_key(&id) {
+            // When the last window leaves, Windows can give the desktop focus.
+            // That is the expected destination of an empty-page animation.
+            if kind == 3
+                && foreground == Some(id)
+                && !self.world.windows.contains_key(&id)
+                && !(self.world.focused.is_none() && platform::is_desktop_window(id))
+            {
                 self.carousel.cancel();
             }
             self.sync_native_fullscreen()?;
@@ -1373,12 +1416,7 @@ impl Daemon {
                 return platform::cloaked(p.id).is_ok_and(|v| v != 0)
                     || platform::window_rect(p.id).is_ok_and(|r| r.x < -30000);
             }
-            platform::window_rect(p.id).is_ok_and(|r| {
-                (r.x - p.rect.x).abs() <= 1
-                    && (r.y - p.rect.y).abs() <= 1
-                    && (r.width - p.rect.width).abs() <= 1
-                    && (r.height - p.rect.height).abs() <= 1
-            })
+            platform::window_rect(p.id).is_ok_and(|r| frames_match(r, p.rect))
         });
         if placed {
             for received in self.pending_input.drain(..) {
@@ -1445,11 +1483,7 @@ impl Daemon {
                 }
                 if let Ok(actual) = platform::window_rect(placement.id) {
                     let target = placement.rect;
-                    let mismatch = (actual.x - target.x).abs() > 1
-                        || (actual.y - target.y).abs() > 1
-                        || (actual.width - target.width).abs() > 1
-                        || (actual.height - target.height).abs() > 1;
-                    if mismatch {
+                    if !frames_match(actual, target) {
                         // SetWindowPos posts to another thread. Maintenance may
                         // run in the same turn; an unsettled move is not a refusal.
                         if self

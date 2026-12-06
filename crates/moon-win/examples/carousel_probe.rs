@@ -169,7 +169,6 @@ mod native {
             to: pages(2, incoming),
             viewport,
             direction: 1,
-            background_rgb: 0x142033,
         };
         let apply = |transition: &Transition| -> windows::core::Result<()> {
             for page in &transition.from {

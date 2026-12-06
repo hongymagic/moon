@@ -288,7 +288,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 to,
                 viewport,
                 direction: 1,
-                background_rgb: 0xff00ff,
             };
             let phase_started = Instant::now();
             let cursor_before_prepare = cursor()?;
