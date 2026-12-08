@@ -7,6 +7,38 @@ standalone fixtures ran with GlazeWM's previously verified explicit `testwin`
 ignore rule; full-daemon integration ran with the previous manager stopped.
 No UAC prompt or installation was requested.
 
+## Composited frame pacing, 8 December 2026
+
+The Windows 11 display path reported 59,997/1,000 Hz. Five 200 ms transitions
+between two opaque patterned fixture pages produced 54 independently observed
+movement intervals. Their median was **16.680 ms**, p95 **19.612 ms** and
+maximum **35.112 ms**. The five runs yielded 11, 12, 12, 12 and 12 distinct
+positions. All 71 samples matched an owned marker. After each transition, the
+observer verified the destination page's marker at its exact final position.
+The same foreground window was active before and after the run.
+
+Run the following command on an interactive Windows desktop with animation
+enabled, passing a fresh output directory. The fixture occupies a 260 × 28
+pixel strip away from the pointer and uses the production carousel and timer.
+
+```powershell
+cargo run --locked -p moon-win --example desktop_backdrop_probe -- .\frame-evidence --frame-pacing
+```
+
+The observer uses a separate thread. It reads one screen pixel inside the
+opaque marker row, verifies the same process-owned overlay covers the point
+immediately before and after the read and writes timings to `frame-pacing.json`.
+The fixture records no pixel values or images. Readback for the 59 distinct
+positions took 13.629–18.340 ms on this machine. The intervals measure changes
+between completed reads and can span multiple displayed frames. Scanout latency
+and missed-vblank counts require other instrumentation.
+
+The scheduler tests cover 60, 120 and 144 Hz viewports independently on a
+shared timeline, fractional refresh, late wakes and rapid retargeting. This
+machine provided one physical output at 59.997 Hz. Windows supplies fractional
+target timings and, on Dynamic Refresh Rate paths, a separate virtual refresh
+rate. [Windows display path flags](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_path_info)
+
 ## Interruption refinement, 15 November 2026
 
 The isolated polish implementation retains visible workspace offsets when a new

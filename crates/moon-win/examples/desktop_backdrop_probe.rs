@@ -3,6 +3,9 @@
 //! It never moves, hides, focuses or changes a foreign window.
 #[cfg(windows)]
 mod common;
+#[cfg(windows)]
+#[path = "desktop_backdrop_probe/pacing.rs"]
+mod pacing;
 
 #[cfg(not(windows))]
 fn main() {
@@ -73,6 +76,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = PathBuf::from(std::env::args().nth(1).ok_or("pass a fresh evidence directory")?);
     let exercise_carousel = std::env::args().nth(2).as_deref() == Some("--carousel");
     std::fs::create_dir(&output)?;
+    if std::env::args().nth(2).as_deref() == Some("--frame-pacing") {
+        return pacing::run(&output);
+    }
     let foreground = unsafe { GetForegroundWindow() };
     let source = unsafe { GetShellWindow() };
     if source.is_invalid() {
