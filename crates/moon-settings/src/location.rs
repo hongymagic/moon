@@ -89,8 +89,8 @@ pub fn current(finish: impl FnOnce(Result<Value, String>) + Send + 'static) -> R
             let locator = Geolocator::new().map_err(|error| error.to_string())?;
             locator.SetDesiredAccuracy(PositionAccuracy::Default).map_err(|error| error.to_string())?;
             let position = locator.GetGeopositionAsyncWithAgeAndTimeout(
-                TimeSpan { Duration: 300 * 10_000_000 },
-                TimeSpan { Duration: 15 * 10_000_000 },
+                TimeSpan::from_minutes(5),
+                TimeSpan::from_seconds(15),
             ).and_then(|operation| operation.join())
                 .map_err(|_| "Windows could not find your location. Choose a city instead.")?;
             let point = position.Coordinate().and_then(|coordinate| coordinate.Point())

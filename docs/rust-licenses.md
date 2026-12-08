@@ -751,7 +751,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-`http 1.5.0`
+`http 1.6.0`
 
 ```text
 Copyright (c) 2017 http-rs authors
@@ -1186,7 +1186,7 @@ SOFTWARE.
 
 ## MIT License
 
-`dpi 0.1.2`, `taffy 0.16.0`, `webview2-com-macros 0.8.1`, `webview2-com-sys 0.39.1`, `webview2-com 0.39.1`, `windows-collections 0.3.2`, `windows-core 0.62.2`, `windows-future 0.3.2`, `windows-implement 0.60.2`, `windows-interface 0.59.3`, `windows-link 0.100.0`, `windows-link 0.2.1`, `windows-numerics 0.3.1`, `windows-registry 0.100.0`, `windows-result 0.100.0`, `windows-result 0.4.1`, `windows-strings 0.100.0`, `windows-strings 0.5.1`, `windows-threading 0.2.1`, `windows-version 0.1.7`, `windows 0.62.2`
+`dpi 0.1.2`, `taffy 0.16.1`, `webview2-com-macros 0.8.1`, `webview2-com-sys 0.39.1`, `webview2-com 0.39.1`, `windows-collections 0.101.0`, `windows-collections 0.3.2`, `windows-core 0.101.0`, `windows-core 0.62.2`, `windows-future 0.101.0`, `windows-future 0.3.2`, `windows-implement 0.101.0`, `windows-implement 0.60.2`, `windows-interface 0.101.0`, `windows-interface 0.59.3`, `windows-link 0.101.0`, `windows-link 0.2.1`, `windows-numerics 0.101.0`, `windows-numerics 0.3.1`, `windows-reference 0.101.0`, `windows-registry 0.101.0`, `windows-result 0.101.0`, `windows-result 0.4.1`, `windows-strings 0.101.0`, `windows-strings 0.5.1`, `windows-threading 0.101.0`, `windows-threading 0.2.1`, `windows-time 0.101.0`, `windows-version 0.1.7`, `windows 0.101.0`, `windows 0.62.2`
 
 ```text
 MIT License
@@ -1212,7 +1212,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-`rustc-hash 2.1.3`
+`rustc-hash 2.1.4`
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -1242,7 +1242,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-`anyhow 1.0.105`, `displaydoc 0.2.7`, `dyn-clone 1.0.20`, `itoa 1.0.19`, `proc-macro2 1.0.107`, `quote 1.0.47`, `ref-cast-impl 1.0.27`, `ref-cast 1.0.27`, `serde 1.0.229`, `serde_core 1.0.229`, `serde_derive 1.0.229`, `serde_derive_internals 0.30.0`, `serde_json 1.0.154`, `syn 2.0.119`, `syn 3.0.10`, `thiserror-impl 2.0.21`, `thiserror 2.0.21`, `unicode-ident 1.0.27`, `zmij 1.0.23`
+`anyhow 1.0.105`, `displaydoc 0.2.7`, `dyn-clone 1.0.20`, `itoa 1.0.19`, `proc-macro2 1.0.107`, `quote 1.0.47`, `ref-cast-impl 1.0.27`, `ref-cast 1.0.27`, `serde 1.0.229`, `serde_core 1.0.229`, `serde_derive 1.0.229`, `serde_derive_internals 0.30.0`, `serde_json 1.0.157`, `syn 2.0.119`, `syn 3.0.10`, `thiserror-impl 2.0.21`, `thiserror 2.0.21`, `unicode-ident 1.0.27`, `zmij 1.0.23`
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -1299,7 +1299,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-`aho-corasick 1.1.5`, `memchr 2.8.3`
+`aho-corasick 1.1.5`, `memchr 2.8.4`
 
 ```text
 The MIT License (MIT)

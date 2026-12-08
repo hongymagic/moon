@@ -412,8 +412,10 @@ impl Providers {
                 if request.Status().is_ok_and(|status| status != AsyncStatus::Started) {
                     match request.GetResults() {
                         Ok(media) => {
-                            let title = media.Title().map(|s| s.to_string()).unwrap_or_default();
-                            let artist = media.Artist().map(|s| s.to_string()).unwrap_or_default();
+                            let title =
+                                media.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
+                            let artist =
+                                media.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
                             self.media_values.clear();
                             self.media_values.insert("media".into(), title.clone());
                             self.media_values.insert("media.title".into(), title);

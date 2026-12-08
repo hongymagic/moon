@@ -180,10 +180,26 @@ pub fn run(output: &Path) -> ProbeResult<()> {
     if area.width < WIDTH + 64 || area.height < HEIGHT + 64 {
         return Err("monitor too small for owned fixture".into());
     }
-    let left =
-        if cursor.x < area.x + area.width / 2 { area.right() - WIDTH - 32 } else { area.x + 32 };
-    let top =
-        if cursor.y < area.y + area.height / 2 { area.bottom() - HEIGHT - 32 } else { area.y + 32 };
+    let mut xs = [area.x + 32, area.right() - WIDTH - 32];
+    let mut ys = [area.y + 32, area.bottom() - HEIGHT - 32];
+    if cursor.x < area.x + area.width / 2 {
+        xs.reverse();
+    }
+    if cursor.y < area.y + area.height / 2 {
+        ys.reverse();
+    }
+    // A shell flyout can hold the topmost position. Pick an unobstructed
+    // corner away from the pointer before showing any fixture windows.
+    let (left, top) = [(xs[0], ys[0]), (xs[0], ys[1]), (xs[1], ys[0])]
+        .into_iter()
+        .find(|&(x, y)| {
+            let point = POINT { x: x + WIDTH / 2, y: y + HEIGHT / 2 };
+            unsafe {
+                let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+                GetWindowLongPtrW(root, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0
+            }
+        })
+        .ok_or("available fixture corners are covered by topmost windows")?;
     let viewport = Rect::new(left, top, WIDTH, HEIGHT);
     let rect = Rect::new(left - 2, top, WIDTH + 4, HEIGHT);
     let point = POINT { x: left + WIDTH / 2, y: top + HEIGHT / 2 };

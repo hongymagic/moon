@@ -4,7 +4,7 @@ These upstream notices accompany the [generated crate license list](rust-license
 
 ## Windows bindings
 
-[Upstream source](https://github.com/microsoft/windows-rs/blob/32c3144490c016fe496a0aed769bce60987a2e9d/license-mit)
+[windows 0.101.0](https://github.com/microsoft/windows-rs/blob/ac9f713f12ba61f08ad93636c7b5d602988b8320/license-mit) · [windows 0.62.2](https://github.com/microsoft/windows-rs/blob/32c3144490c016fe496a0aed769bce60987a2e9d/license-mit)
 
 ```text
 MIT License
@@ -32,7 +32,7 @@ MIT License
 
 ## Taffy
 
-[Upstream source](https://github.com/DioxusLabs/taffy/blob/497de49c200daee81a18ce627bec98d5340ae57a/LICENSE)
+[Upstream source](https://github.com/DioxusLabs/taffy/blob/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE)
 
 ```text
 MIT License

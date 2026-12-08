@@ -769,12 +769,12 @@ impl Feedback {
                 self.clip.SetBottomLeftRadiusY2(ry)?;
                 self.clip.SetBottomRightRadiusY2(ry)?;
                 self.visual.SetTransform2(&Matrix3x2 {
-                    M11: bounds.width as f32,
-                    M12: 0.0,
-                    M21: 0.0,
-                    M22: bounds.height as f32,
-                    M31: bounds.x as f32,
-                    M32: bounds.y as f32,
+                    m11: bounds.width as f32,
+                    m12: 0.0,
+                    m21: 0.0,
+                    m22: bounds.height as f32,
+                    m31: bounds.x as f32,
+                    m32: bounds.y as f32,
                 })?;
             }
             let opacity = if rect.is_none() || preferences.contrast {
@@ -1028,14 +1028,14 @@ fn draw_bar_text(
     brush: &ID2D1SolidColorBrush,
     center_content: bool,
 ) -> Result<()> {
-    let mut origin = Vector2 { X: bounds.x as f32, Y: bounds.y as f32 };
+    let mut origin = Vector2 { x: bounds.x as f32, y: bounds.y as f32 };
     unsafe {
         if center_content {
             // Signed overhangs include the shaped glyphs' side bearings, ascenders
             // and descenders, including those from the bundled symbol font.
             let ink = layout.GetOverhangMetrics()?;
-            origin.X += (ink.left - ink.right) / 2.0;
-            origin.Y += (ink.top - ink.bottom) / 2.0;
+            origin.x += (ink.left - ink.right) / 2.0;
+            origin.y += (ink.top - ink.bottom) / 2.0;
             // Clip to the button's content box, independent of the shifted layout.
             context.PushAxisAlignedClip(&d2_rect(bounds), D2D1_ANTIALIAS_MODE_ALIASED);
             let _clip = Clip(context);
@@ -1615,29 +1615,29 @@ impl Canvas {
                 visual.SetClip2(&d2_rect(piece.source))?;
                 let transform = if piece.transposed {
                     Matrix3x2 {
-                        M11: 0.0,
-                        M12: 1.0,
-                        M21: 1.0,
-                        M22: 0.0,
-                        M31: (piece.target.x - piece.source.y) as f32,
-                        M32: (piece.target.y - piece.source.x) as f32,
+                        m11: 0.0,
+                        m12: 1.0,
+                        m21: 1.0,
+                        m22: 0.0,
+                        m31: (piece.target.x - piece.source.y) as f32,
+                        m32: (piece.target.y - piece.source.x) as f32,
                     }
                 } else {
                     Matrix3x2 {
-                        M11: 1.0,
-                        M12: 0.0,
-                        M21: 0.0,
-                        M22: 1.0,
-                        M31: (piece.target.x - piece.source.x) as f32,
-                        M32: (piece.target.y - piece.source.y) as f32,
+                        m11: 1.0,
+                        m12: 0.0,
+                        m21: 0.0,
+                        m22: 1.0,
+                        m31: (piece.target.x - piece.source.x) as f32,
+                        m32: (piece.target.y - piece.source.y) as f32,
                     }
                 };
                 visual.SetTransform2(&transform)?;
             }
             let brush = border_brush(graphics, &mut self.border_brush, &border.colors)?;
             let span = (rect.width + rect.height) as f32 / 2.0;
-            brush.SetStartPoint(Vector2 { X: rect.x as f32, Y: rect.y as f32 });
-            brush.SetEndPoint(Vector2 { X: rect.x as f32 + span, Y: rect.y as f32 + span });
+            brush.SetStartPoint(Vector2 { x: rect.x as f32, y: rect.y as f32 });
+            brush.SetEndPoint(Vector2 { x: rect.x as f32 + span, y: rect.y as f32 + span });
             let half = border.width / 2.0;
             let outline = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
@@ -1660,21 +1660,21 @@ impl Canvas {
                 let _clip = Clip(&self.context);
                 let transform = if piece.transposed {
                     Matrix3x2 {
-                        M11: 0.0,
-                        M12: 1.0,
-                        M21: 1.0,
-                        M22: 0.0,
-                        M31: base.M31 + (piece.source.x - piece.target.y) as f32,
-                        M32: base.M32 + (piece.source.y - piece.target.x) as f32,
+                        m11: 0.0,
+                        m12: 1.0,
+                        m21: 1.0,
+                        m22: 0.0,
+                        m31: base.m31 + (piece.source.x - piece.target.y) as f32,
+                        m32: base.m32 + (piece.source.y - piece.target.x) as f32,
                     }
                 } else {
                     Matrix3x2 {
-                        M11: 1.0,
-                        M12: 0.0,
-                        M21: 0.0,
-                        M22: 1.0,
-                        M31: base.M31 + (piece.source.x - piece.target.x) as f32,
-                        M32: base.M32 + (piece.source.y - piece.target.y) as f32,
+                        m11: 1.0,
+                        m12: 0.0,
+                        m21: 0.0,
+                        m22: 1.0,
+                        m31: base.m31 + (piece.source.x - piece.target.x) as f32,
+                        m32: base.m32 + (piece.source.y - piece.target.y) as f32,
                     }
                 };
                 self.context.SetTransform(&transform);
@@ -1771,12 +1771,12 @@ impl Drawing {
             };
             context.SetTarget(&bitmap);
             context.SetTransform(&Matrix3x2 {
-                M11: 1.0,
-                M12: 0.0,
-                M21: 0.0,
-                M22: 1.0,
-                M31: (offset.x - region.x) as f32,
-                M32: (offset.y - region.y) as f32,
+                m11: 1.0,
+                m12: 0.0,
+                m21: 0.0,
+                m22: 1.0,
+                m31: (offset.x - region.x) as f32,
+                m32: (offset.y - region.y) as f32,
             });
             context.BeginDraw();
             context.PushAxisAlignedClip(&d2_rect(region), D2D1_ANTIALIAS_MODE_ALIASED);

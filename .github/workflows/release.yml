@@ -50,7 +50,7 @@ jobs:
       - name: Install the publisher signing client
         if: steps.plan.outputs.state != 'published' && vars.MOON_SIGNING_ACCOUNT != ''
         shell: pwsh
-        run: Install-PSResource ArtifactSigning -Version 0.1.22 -Repository PSGallery -Scope CurrentUser -TrustRepository
+        run: Install-PSResource ArtifactSigning -Version 0.1.24 -Repository PSGallery -Scope CurrentUser -TrustRepository
       - name: Build and verify both Windows distributions
         if: steps.plan.outputs.state != 'published'
         shell: pwsh

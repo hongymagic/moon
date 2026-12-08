@@ -7,7 +7,7 @@ default:
 
 bootstrap:
     cargo install --locked cargo-xwin --version 0.24.2
-    cargo install --locked cargo-deny --version 0.22.2
+    cargo install --locked cargo-deny --version 0.22.3
     cargo install --locked cargo-audit --version 0.23.0
     XWIN_ARCH=x86_64,aarch64 cargo xwin cache xwin
 

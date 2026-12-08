@@ -1,10 +1,10 @@
 # Implementation references
 
-Initial implementation references were checked on 2026-11-11. Toolchain versions were checked on 2026-11-30.
+Initial implementation references were checked on 2026-11-11. Toolchain versions were checked on 2026-12-08.
 
 - Moon builds with [Rust 1.100.1](https://blog.rust-lang.org/2026/11/27/Rust-1.100.1/).
 - [`cargo-xwin` 0.24.2](https://docs.rs/crate/cargo-xwin/0.24.2/source/README.md) downloads the Windows CRT and SDK and invokes the MSVC-compatible linker.
-- Moon uses the same `windows-future` 0.3.2 and `windows-numerics` 0.3.1 types as its Win32 bindings. The [`windows` 0.62.2 manifest](https://docs.rs/crate/windows/0.62.2/source/Cargo.toml) requires both 0.3 series.
+- Moon uses `windows`, `windows-future`, `windows-numerics` and `windows-registry` 0.101.0 for its native Windows APIs. Wry, Tao and WebView2 also pull in the 0.62 generation through their own dependency requirements. [Microsoft windows-rs release 101](https://github.com/microsoft/windows-rs/releases/tag/101).
 - `/MANIFESTINPUT` was tested and requires `mt.exe` when the cross-linker lacks its XML merger. The build now writes one documented `.res` manifest record and links it with `/MANIFEST:NO`, with no external resource tool: <https://learn.microsoft.com/en-us/windows/win32/menurc/resourceheader>. `llvm-readobj --coff-resources` verified resource type 24, ID 1 and the embedded XML in the Windows executable.
 - UIAccess requires a trusted signature and a protected installation location: <https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-securityoverview>.
 - Application commands are delegated to the existing Explorer desktop automation object so they use Explorer's token: <https://devblogs.microsoft.com/oldnewthing/20131118-00/?p=2643/>.
@@ -14,7 +14,7 @@ Initial implementation references were checked on 2026-11-11. Toolchain versions
 
 The application-view cloak interface is undocumented. A successful COM call alone is insufficient: each cloak operation must be checked with `DWMWA_CLOAKED`, and failure selects off-screen parking. Windows build-specific behavior is recorded separately in validation evidence.
 
-- CI pins actions/checkout v7.0.1 and actions/upload-artifact v7.0.2 by their release commit hashes, verified using the GitHub releases/ref APIs on 2026-11-11. Fuzzing uses cargo-fuzz 0.13.2 with nightly-2026-11-30, following <https://rust-fuzz.github.io/book/cargo-fuzz/ci.html>.
+- CI pins actions/checkout v7.0.1 and actions/upload-artifact v7.0.2 by their release commit hashes. Fuzzing uses cargo-fuzz 0.13.2 with nightly-2026-12-08. [Rust Fuzz CI guide](https://rust-fuzz.github.io/book/cargo-fuzz/ci.html).
 
 ### Background process handles (12 November 2026)
 

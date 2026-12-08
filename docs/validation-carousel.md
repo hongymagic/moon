@@ -9,11 +9,11 @@ No UAC prompt or installation was requested.
 
 ## Composited frame pacing, 8 December 2026
 
-The Windows 11 display path reported 59,997/1,000 Hz. Five 200 ms transitions
+With windows-rs 0.101.0, the Windows 11 display path reported 59,997/1,000 Hz. Five 200 ms transitions
 between two opaque patterned fixture pages produced 54 independently observed
-movement intervals. Their median was **16.680 ms**, p95 **19.612 ms** and
-maximum **35.112 ms**. The five runs yielded 11, 12, 12, 12 and 12 distinct
-positions. All 71 samples matched an owned marker. After each transition, the
+movement intervals. Their median was **16.687 ms**, p95 **18.222 ms** and
+maximum **33.893 ms**. The five runs yielded 11, 12, 12, 12 and 12 distinct
+positions. All 70 samples matched an owned marker. After each transition, the
 observer verified the destination page's marker at its exact final position.
 The same foreground window was active before and after the run.
 
@@ -29,7 +29,7 @@ The observer uses a separate thread. It reads one screen pixel inside the
 opaque marker row, verifies the same process-owned overlay covers the point
 immediately before and after the read and writes timings to `frame-pacing.json`.
 The fixture records no pixel values or images. Readback for the 59 distinct
-positions took 13.629–18.340 ms on this machine. The intervals measure changes
+positions took 14.299–17.100 ms on this machine. The intervals measure changes
 between completed reads and can span multiple displayed frames. Scanout latency
 and missed-vblank counts require other instrumentation.
 

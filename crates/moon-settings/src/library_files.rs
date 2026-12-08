@@ -15,7 +15,7 @@ use windows::{
             FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
         },
     },
-    core::{HRESULT, HSTRING, w},
+    core::{HSTRING, w},
 };
 
 const LIMIT: usize = 65_536;
@@ -103,7 +103,7 @@ fn configure(dialog: &IFileDialog, save: bool) -> Result<(), String> {
 fn choose(dialog: &IFileDialog, owner: HWND) -> Result<Option<PathBuf>, String> {
     unsafe {
         if let Err(error) = dialog.Show(Some(owner)) {
-            return if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+            return if error.code() == ERROR_CANCELLED.to_hresult() {
                 Ok(None)
             } else {
                 Err(native_error(error))
