@@ -41,6 +41,16 @@ pub struct Game {
     pub monitor: MonitorId,
     pub presenting: bool,
     pub source: GameSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_attribution: Option<WindowsAttribution>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowsAttribution {
+    FullscreenWithGameMode,
+    ConfirmedGameProcess,
+    NewGameModeNotification,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +74,27 @@ mod tests {
         scene,
         world::{self, Event, Monitor, WindowInfo, World},
     };
+
+    #[test]
+    fn previous_game_journals_resume_without_attribution_or_monitor_presenters() {
+        let monitor = Monitor {
+            id: MonitorId(1),
+            name: "fixture".into(),
+            bounds: Rect::new(0, 0, 800, 600),
+            work_area: Rect::new(0, 0, 800, 560),
+            scale: 1.0,
+        };
+        let mut saved =
+            serde_json::to_value(World::new(Config::default(), vec![monitor]).unwrap()).unwrap();
+        saved.as_object_mut().unwrap().remove("fullscreen_presenters");
+        saved["native_fullscreen"] = serde_json::json!([9, 1]);
+        saved["games"] = serde_json::json!({"foreground":9,"sessions":{"9":{
+            "process":"fixture","process_id":12,"process_birth":43,"monitor":1,"presenting":true,"source":"windows"}}});
+        let restored: World = serde_json::from_value(saved).unwrap();
+        restored.check().unwrap();
+        assert_eq!(restored.fullscreen_on(MonitorId(1)), Some(WindowId(9)));
+        assert_eq!(restored.games.sessions[&WindowId(9)].windows_attribution, None);
+    }
 
     #[test]
     fn rules_override_windows_and_application_fullscreen_is_required() {
@@ -137,6 +168,7 @@ mod tests {
                 monitor: MonitorId(1),
                 presenting: true,
                 source: GameSource::Rule,
+                windows_attribution: None,
             },
         );
         w = world::reduce(&w, Event::GamesChanged(games.clone())).unwrap().world;

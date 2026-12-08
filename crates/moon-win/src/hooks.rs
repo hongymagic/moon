@@ -1,7 +1,10 @@
 //! Input callbacks match commands and neutralize consumed Alt chords before release.
 //! Physical key data is never sent to the main thread or retained in logs.
 
-use crate::platform::{wide, window_id};
+mod desktop;
+pub use desktop::InputDesktop;
+
+use crate::platform::{ForegroundKeys, wide, window_id};
 use moon_core::ids::WindowId;
 use std::{
     cell::{Cell, RefCell},
@@ -42,12 +45,26 @@ pub struct HookBinding {
 }
 #[derive(Clone, Debug)]
 pub enum PlatformEvent {
-    Window { kind: u32, id: WindowId },
-    Commands { commands: Arc<[String]>, received: std::time::Instant, foreground: Option<WindowId> },
+    Window {
+        kind: u32,
+        id: WindowId,
+    },
+    Commands {
+        commands: Arc<[String]>,
+        received: std::time::Instant,
+        foreground: Option<WindowId>,
+        desktop_generation: u64,
+    },
     EmergencyRestore,
     HookError(String),
     System(SystemEvent),
-    PointerMoved,
+    DesktopBoundary {
+        event: SystemEvent,
+        generation: u64,
+    },
+    PointerMoved {
+        desktop_generation: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -61,7 +78,8 @@ pub enum SystemEvent {
     DesktopChanged,
     ShellRestarted,
     SessionEnding,
-    GamePower(bool),
+    GamePower { active: bool, foreground: Option<WindowId>, received: std::time::Instant },
+    GamePowerUnavailable(i32),
 }
 
 #[derive(Clone)]
@@ -79,6 +97,7 @@ pub struct GameInput {
     pub playing: bool,
     pub session: bool,
     pub release_emergency: bool,
+    pub foreground_keys: ForegroundKeys,
 }
 impl GameInput {
     pub fn new(
@@ -88,25 +107,46 @@ impl GameInput {
         pass_every_key: bool,
     ) -> Self {
         let playing = games.foreground.is_some();
+        // Classify on the daemon thread. The hook only compares the published
+        // foreground and, on an early return, the cached HWND and native PID.
+        let foreground_keys =
+            foreground.map_or(ForegroundKeys::Unavailable, crate::platform::foreground_keys);
+        let desktop = desktop.filter(|(id, _)| {
+            !games.sessions.contains_key(id)
+                && if foreground == Some(*id) {
+                    foreground_keys == ForegroundKeys::Bindings
+                } else {
+                    crate::platform::foreground_keys(*id) == ForegroundKeys::Bindings
+                }
+        });
         Self {
             foreground,
-            desktop: desktop.filter(|(id, _)| !games.sessions.contains_key(id)),
+            desktop,
+            foreground_keys,
             playing,
             session: !games.sessions.is_empty(),
             release_emergency: playing && pass_every_key,
         }
     }
+    fn keep_prompt_return(&mut self, previous: Option<Self>) {
+        if self.foreground_keys != ForegroundKeys::Bindings && !self.session {
+            self.desktop =
+                previous.and_then(|p| p.desktop).filter(|(id, _)| Some(*id) != self.foreground);
+        }
+    }
     fn forwards(self, foreground: Option<WindowId>, key: u32, modifiers: u8) -> bool {
-        if self.session && (moon_core::config::KeyChord { key, modifiers }).is_task_switch() {
+        if foreground.is_none()
+            || self.session && (moon_core::config::KeyChord { key, modifiers }).is_task_switch()
+        {
             return true;
         }
         if foreground == self.foreground {
-            return self.playing;
+            return self.playing || self.foreground_keys != ForegroundKeys::Bindings;
         }
         // The switcher can hand input back before its WinEvent is delivered.
         // Only the previously classified desktop HWND and owner may use Moon
         // bindings in that interval. All unknown foregrounds own their keys.
-        !self.session
+        (!self.session && self.foreground_keys == ForegroundKeys::Bindings)
             || !self.desktop.is_some_and(|(id, pid)| {
                 foreground == Some(id) && crate::platform::process_id(id) == pid
             })
@@ -115,6 +155,8 @@ impl GameInput {
 type SharedGameInput = Arc<RwLock<Option<GameInput>>>;
 
 struct State {
+    desktop: InputDesktop,
+    key_generation: Option<u64>,
     game: SharedGameInput,
     bindings: Vec<Binding>,
     sender: Sender<PlatformEvent>,
@@ -127,7 +169,7 @@ thread_local! { static STATE:RefCell<Option<State>> = const { RefCell::new(None)
 const UPDATE: u32 = WM_APP + 41;
 const RENEW: u32 = WM_APP + 42;
 const POINTER: u32 = WM_APP + 43;
-const GAME_HOTKEY: u32 = WM_APP + 44;
+const GAME_POLICY: u32 = WM_APP + 44;
 const GAME_POWER: u32 = WM_APP + 45;
 
 unsafe extern "system" fn power_changed(
@@ -140,7 +182,7 @@ unsafe extern "system" fn power_changed(
             context as usize as u32,
             GAME_POWER,
             WPARAM(usize::from(mode == EffectivePowerModeGameMode)),
-            LPARAM(0),
+            LPARAM(GetForegroundWindow().0 as isize),
         )
     };
 }
@@ -161,6 +203,7 @@ const SESSION_DESKTOP_READY: u32 = 0x0f;
 #[derive(Default)]
 struct PointerState {
     position: AtomicU64,
+    installed: AtomicBool,
     pending: AtomicBool,
 }
 const EMERGENCY: i32 = 0x4d01;
@@ -644,6 +687,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     key: u32,
                     alt: bool,
                     was_swallowed: bool,
+                    desktop_generation: u64,
                     commands: Arc<[String]>,
                     sender: Sender<PlatformEvent>,
                     received: std::time::Instant,
@@ -659,6 +703,11 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 if info.vkCode >= 256 {
                     return Match::Forward;
                 }
+                let Some(desktop_generation) = state.keyboard_generation(|| {
+                    keyboard_snapshot(|key| unsafe { GetAsyncKeyState(key.0 as i32) < 0 })
+                }) else {
+                    return Match::Forward;
+                };
                 let up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
                 let (key, was_pressed) = record_key(&mut state.pressed, info, up);
                 if up {
@@ -694,6 +743,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                         key,
                         alt: modifiers & 1 != 0,
                         was_swallowed,
+                        desktop_generation,
                         commands: binding.commands.clone(),
                         sender: state.sender.clone(),
                         received: std::time::Instant::now(),
@@ -712,6 +762,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     key,
                     alt,
                     was_swallowed,
+                    desktop_generation,
                     commands,
                     sender,
                     received,
@@ -727,14 +778,26 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                         true
                     };
                     let _phase = ENQUEUE_LATENCY.measure();
+                    let same_desktop = || {
+                        STATE.with(|cell| {
+                            cell.borrow().as_ref().and_then(|s| s.desktop.current())
+                                == Some(desktop_generation)
+                        })
+                    };
                     if !masked {
                         let _ = sender.send(PlatformEvent::HookError(
                             "Windows refused the internal Alt mask; shortcut was not executed"
                                 .into(),
                         ));
-                    } else if sender
-                        .send(PlatformEvent::Commands { commands, received, foreground })
-                        .is_ok()
+                    } else if same_desktop()
+                        && sender
+                            .send(PlatformEvent::Commands {
+                                commands,
+                                received,
+                                foreground,
+                                desktop_generation,
+                            })
+                            .is_ok()
                     {
                         STATE.with(|cell| {
                             if let Some(state) = cell.borrow_mut().as_mut() {
@@ -745,7 +808,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                     // A repeat of an already consumed down must not leak to an
                     // app whose corresponding up will still be consumed.
-                    if was_swallowed {
+                    if was_swallowed && same_desktop() {
                         return LRESULT(1);
                     }
                 }
@@ -762,11 +825,16 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
         let input = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         if input.flags & LLMHF_LOWER_IL_INJECTED == 0 {
             STATE.with(|state| {
-                if let Some(state) = state.borrow().as_ref() {
+                if let Some(state) = state.borrow().as_ref()
+                    && let Some(desktop_generation) = state.desktop.current()
+                {
                     let packed = ((input.pt.x as u32 as u64) << 32) | (input.pt.y as u32 as u64);
                     state.pointer.position.store(packed, Ordering::Release);
                     if !state.pointer.pending.swap(true, Ordering::AcqRel)
-                        && state.sender.send(PlatformEvent::PointerMoved).is_err()
+                        && state
+                            .sender
+                            .send(PlatformEvent::PointerMoved { desktop_generation })
+                            .is_err()
                     {
                         state.pointer.pending.store(false, Ordering::Release);
                     }
@@ -800,10 +868,39 @@ unsafe extern "system" fn win_event(
     });
 }
 
+impl State {
+    fn keyboard_generation(&mut self, snapshot: impl FnOnce() -> [bool; 256]) -> Option<u64> {
+        let generation = self.desktop.current()?;
+        if self.key_generation != Some(generation) {
+            self.swallowed.clear();
+            self.pressed = snapshot();
+            self.key_generation = Some(generation);
+        }
+        Some(generation)
+    }
+}
+
 fn send_system(event: SystemEvent) {
-    STATE.with(|state| {
-        if let Some(state) = state.borrow().as_ref() {
-            let _ = state.sender.send(PlatformEvent::System(event));
+    STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            let event = match event {
+                SystemEvent::DesktopChanged
+                | SystemEvent::SessionLocked
+                | SystemEvent::SessionUnlocked
+                | SystemEvent::Suspended
+                | SystemEvent::Resumed
+                | SystemEvent::SessionEnding => {
+                    let generation = state.desktop.invalidate();
+                    state.pointer.pending.store(false, Ordering::Release);
+                    // Releases on another desktop are outside this hook's input sequence.
+                    state.swallowed.clear();
+                    state.pressed.fill(false);
+                    state.key_generation = None;
+                    PlatformEvent::DesktopBoundary { event, generation }
+                }
+                other => PlatformEvent::System(other),
+            };
+            let _ = state.sender.send(event);
         }
     });
 }
@@ -926,6 +1023,7 @@ impl Drop for NotificationWindow {
 }
 
 pub struct Hooks {
+    desktop: InputDesktop,
     id: u32,
     game: SharedGameInput,
     pending: Arc<Mutex<Option<Vec<Binding>>>>,
@@ -954,6 +1052,8 @@ impl Hooks {
         let pointer_thread = pointer.clone();
         let game = Arc::new(RwLock::new(initial));
         let hook_game = game.clone();
+        let desktop = InputDesktop::new(crate::platform::session_interactive().unwrap_or(false));
+        let hook_desktop = desktop.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("moon-intake".into())
@@ -964,12 +1064,14 @@ impl Hooks {
                 let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
                 STATE.with(|state| {
                     *state.borrow_mut() = Some(State {
+                        desktop: hook_desktop.clone(),
+                        key_generation: None,
                         bindings,
                         game: hook_game.clone(),
                         sender: sender.clone(),
-                        pressed: keyboard_snapshot(|key| GetAsyncKeyState(key.0 as i32) < 0),
+                        pressed: [false; 256],
                         swallowed: HashSet::with_capacity(16),
-                        pointer: pointer_thread,
+                        pointer: pointer_thread.clone(),
                         taskbar_message: RegisterWindowMessageW(PCWSTR(
                             wide("TaskbarCreated").as_ptr(),
                         )),
@@ -1033,14 +1135,18 @@ impl Hooks {
                 let timer = SetTimer(None, 0, 30_000, None);
                 let mut emergency_registered = true;
                 let mut power_handle = std::ptr::null_mut();
-                let power_registered = PowerRegisterForEffectivePowerModeNotifications(
+                let power_registration = PowerRegisterForEffectivePowerModeNotifications(
                     EFFECTIVE_POWER_MODE_V2,
                     Some(power_changed),
                     Some(id as usize as *const _),
                     &mut power_handle,
-                )
-                .is_ok();
-                let mut mouse_enabled = false;
+                );
+                if let Err(error) = &power_registration {
+                    let _ = sender.send(PlatformEvent::System(SystemEvent::GamePowerUnavailable(
+                        error.code().0,
+                    )));
+                }
+                let mut mouse_requested = false;
                 let mut mouse_hook = None;
                 let _ = ready_tx.send(Ok(id));
                 while GetMessageW(&mut message, None, 0, 0).0 > 0 {
@@ -1056,12 +1162,51 @@ impl Hooks {
                         }
                         continue;
                     } else if message.message == GAME_POWER {
-                        let _ = sender.send(PlatformEvent::System(SystemEvent::GamePower(
-                            message.wParam.0 != 0,
-                        )));
+                        let foreground = (message.lParam.0 != 0)
+                            .then_some(WindowId(message.lParam.0 as usize as u64));
+                        let _ = sender.send(PlatformEvent::System(SystemEvent::GamePower {
+                            active: message.wParam.0 != 0,
+                            foreground,
+                            received: std::time::Instant::now()
+                                .checked_sub(std::time::Duration::from_millis(u64::from(
+                                    (windows::Win32::System::SystemInformation::GetTickCount64()
+                                        as u32)
+                                        .wrapping_sub(message.time),
+                                )))
+                                .unwrap_or_else(std::time::Instant::now),
+                        }));
                         continue;
                     }
-                    if matches!(message.message, GAME_HOTKEY | WM_TIMER) {
+                    if message.message == POINTER {
+                        mouse_requested = message.wParam.0 != 0;
+                    }
+                    let renew = matches!(message.message, WM_TIMER | RENEW);
+                    if renew || matches!(message.message, GAME_POLICY | POINTER) {
+                        let playing = hook_game
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_some_and(|policy| policy.playing);
+                        let enabled = mouse_requested && !playing;
+                        if (!enabled || renew)
+                            && let Some(old) = mouse_hook.take()
+                        {
+                            let _ = UnhookWindowsHookEx(old);
+                        }
+                        if enabled && mouse_hook.is_none() {
+                            match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0) {
+                                Ok(hook) => mouse_hook = Some(hook),
+                                Err(error) => {
+                                    let _ =
+                                        sender.send(PlatformEvent::HookError(error.to_string()));
+                                }
+                            }
+                        }
+                        pointer_thread.installed.store(mouse_hook.is_some(), Ordering::Release);
+                        if message.message == POINTER {
+                            continue;
+                        }
+                    }
+                    if matches!(message.message, GAME_POLICY | WM_TIMER) {
                         let release = hook_game
                             .read()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1080,47 +1225,21 @@ impl Hooks {
                                 }
                             }
                         }
-                        if message.message == GAME_HOTKEY {
+                        if message.message == GAME_POLICY {
                             continue;
                         }
                     }
-                    if message.message == POINTER {
-                        mouse_enabled = message.wParam.0 != 0;
-                        if let Some(old) = mouse_hook.take() {
-                            let _ = UnhookWindowsHookEx(old);
-                        }
-                        if mouse_enabled {
-                            match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0) {
-                                Ok(hook) => mouse_hook = Some(hook),
-                                Err(error) => {
-                                    let _ =
-                                        sender.send(PlatformEvent::HookError(error.to_string()));
-                                }
-                            }
-                        }
-                    } else if message.message == WM_HOTKEY && message.wParam.0 == EMERGENCY as usize
-                    {
-                        if !hook_game
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_some_and(|p| p.release_emergency)
+                    if message.message == WM_HOTKEY && message.wParam.0 == EMERGENCY as usize {
+                        if hook_desktop.current().is_some()
+                            && !hook_game
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_some_and(|p| p.release_emergency)
                         {
                             let _ = sender.send(PlatformEvent::EmergencyRestore);
                         }
                     } else if matches!(message.message, WM_TIMER | RENEW) {
                         notifications.retry_session_registration();
-                        if mouse_enabled {
-                            if let Some(old) = mouse_hook.take() {
-                                let _ = UnhookWindowsHookEx(old);
-                            }
-                            match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0) {
-                                Ok(hook) => mouse_hook = Some(hook),
-                                Err(error) => {
-                                    let _ =
-                                        sender.send(PlatformEvent::HookError(error.to_string()));
-                                }
-                            }
-                        }
                         if !keyboard_enabled {
                             continue;
                         }
@@ -1134,7 +1253,10 @@ impl Hooks {
                             }
                         }
                         STATE.with(|state| {
-                            if let Some(state) = state.borrow_mut().as_mut() {
+                            if let Some(state) = state.borrow_mut().as_mut()
+                                && state.key_generation.is_some()
+                                && state.key_generation == state.desktop.current()
+                            {
                                 state.pressed =
                                     keyboard_snapshot(|key| GetAsyncKeyState(key.0 as i32) < 0);
                             }
@@ -1149,7 +1271,7 @@ impl Hooks {
                 if let Some(hook) = mouse_hook {
                     let _ = UnhookWindowsHookEx(hook);
                 }
-                if power_registered {
+                if power_registration.is_ok() {
                     let _ = PowerUnregisterFromEffectivePowerModeNotifications(power_handle);
                 }
                 if emergency_registered {
@@ -1171,22 +1293,37 @@ impl Hooks {
         let id = ready_rx
             .recv()
             .map_err(|_| Error::new(E_FAIL, "Input thread stopped before initialization"))??;
-        Ok(Self { id, pending, pointer, game, thread: Some(thread) })
+        Ok(Self { id, pending, pointer, game, desktop, thread: Some(thread) })
     }
-    pub fn set_game_input(&self, policy: GameInput) -> Result<()> {
-        if *self.game.read().unwrap_or_else(|e| e.into_inner()) == Some(policy) {
+    pub fn desktop(&self) -> &InputDesktop {
+        &self.desktop
+    }
+    pub fn credential_prompt_foreground(&self) -> Option<WindowId> {
+        self.game.read().unwrap_or_else(|e| e.into_inner()).and_then(|p| {
+            p.foreground.filter(|_| p.foreground_keys == ForegroundKeys::CredentialPrompt)
+        })
+    }
+    pub fn set_game_input(&self, mut policy: GameInput) -> Result<()> {
+        let previous = *self.game.read().unwrap_or_else(|e| e.into_inner());
+        policy.keep_prompt_return(previous);
+        if previous == Some(policy) {
             return Ok(());
         }
         let previous = self.game.write().unwrap_or_else(|e| e.into_inner()).replace(policy);
-        if previous.is_some_and(|p| p.release_emergency) != policy.release_emergency {
+        if previous.is_some_and(|p| p.release_emergency) != policy.release_emergency
+            || previous.is_some_and(|p| p.playing) != policy.playing
+        {
             unsafe {
-                PostThreadMessageW(self.id, GAME_HOTKEY, WPARAM(0), LPARAM(0))?;
+                PostThreadMessageW(self.id, GAME_POLICY, WPARAM(0), LPARAM(0))?;
             }
         }
         Ok(())
     }
     pub fn set_pointer_tracking(&self, enabled: bool) -> Result<()> {
         unsafe { PostThreadMessageW(self.id, POINTER, WPARAM(usize::from(enabled)), LPARAM(0)) }
+    }
+    pub fn pointer_tracking_active(&self) -> bool {
+        self.pointer.installed.load(Ordering::Acquire)
     }
     pub fn take_pointer(&self) -> moon_core::geometry::Point {
         self.pointer.pending.store(false, Ordering::Release);
@@ -1242,11 +1379,11 @@ fn mask_alt_chord() -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn recovered_session_registration_requests_one_authoritative_recheck() {
-        let (sender, receiver) = mpsc::channel();
+    fn install_test_event_state(sender: Sender<PlatformEvent>) {
         STATE.with(|state| {
             *state.borrow_mut() = Some(State {
+                desktop: InputDesktop::new(true),
+                key_generation: Some(0),
                 game: Arc::default(),
                 bindings: Vec::new(),
                 sender,
@@ -1256,16 +1393,63 @@ mod tests {
                 pointer: Arc::default(),
             });
         });
+    }
+
+    #[test]
+    fn recovered_session_registration_requests_one_authoritative_recheck() {
+        let (sender, receiver) = mpsc::channel();
+        install_test_event_state(sender);
         let mut registered = false;
         retry_session_registration(&mut registered, || false);
         assert!(!registered);
         assert!(receiver.try_recv().is_err());
         retry_session_registration(&mut registered, || true);
         assert!(registered);
-        assert!(matches!(receiver.try_recv(), Ok(PlatformEvent::System(SystemEvent::Resumed))));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(PlatformEvent::DesktopBoundary { event: SystemEvent::Resumed, .. })
+        ));
         retry_session_registration(&mut registered, || panic!("already registered"));
         assert!(receiver.try_recv().is_err());
         drop(STATE.with(|state| state.borrow_mut().take()));
+    }
+
+    #[test]
+    fn held_shortcut_released_on_another_desktop_does_not_swallow_the_next_plain_key() {
+        let (send, events) = mpsc::channel();
+        install_test_event_state(send);
+        let letter = u32::from(VK_A.0);
+        STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let s = state.as_mut().unwrap();
+            s.pressed[VK_LMENU.0 as usize] = true;
+            s.pressed[letter as usize] = true;
+            s.swallowed.insert(letter);
+        });
+        send_system(SystemEvent::DesktopChanged);
+        send_system(SystemEvent::DesktopChanged);
+        let boundary = || match events.try_recv().unwrap() {
+            PlatformEvent::DesktopBoundary { generation, .. } => generation,
+            _ => panic!("expected input-desktop boundary"),
+        };
+        let left = boundary();
+        let returned = boundary();
+        STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let s = state.as_mut().unwrap();
+            assert!(!s.desktop.resume(left));
+            assert_eq!(s.keyboard_generation(|| panic!("read keys while unavailable")), None);
+            assert!(s.desktop.resume(returned));
+            assert!(s.keyboard_generation(|| [false; 256]).is_some());
+            assert_eq!(modifier_mask(&s.pressed), 0);
+            let info = KBDLLHOOKSTRUCT { vkCode: letter, ..Default::default() };
+            assert_eq!(record_key(&mut s.pressed, &info, false), (letter, false));
+            assert!(!s.swallowed.contains(&letter));
+            assert_eq!(record_key(&mut s.pressed, &info, true), (letter, true));
+            assert!(!s.swallowed.remove(&letter));
+            s.keyboard_generation(|| panic!("redundant key snapshot"));
+        });
+        drop(STATE.with(|cell| cell.borrow_mut().take()));
     }
 
     static FORWARDED_F24: AtomicU64 = AtomicU64::new(0);
@@ -1323,6 +1507,40 @@ mod tests {
         Defaults,
         KeyPairs,
     }
+    #[test]
+    fn credential_panel_and_broker_own_bindings_until_verified_ordinary_focus_returns() {
+        let browser = window_id(unsafe { GetDesktopWindow() });
+        let browser_pid = crate::platform::process_id(browser);
+        let panel = Some(WindowId(1234000));
+        let broker = Some(WindowId(1234001));
+        let key = u32::from(VK_LEFT.0);
+        let ordinary = GameInput {
+            foreground: Some(browser),
+            desktop: Some((browser, browser_pid)),
+            ..Default::default()
+        };
+        assert!(ordinary.forwards(panel, key, 1)); // Before the foreground WinEvent.
+        let mut previous = ordinary;
+        for (next, foreground_keys) in [
+            (panel, ForegroundKeys::CredentialPrompt),
+            (broker, ForegroundKeys::CredentialPrompt),
+            (broker, ForegroundKeys::Unavailable),
+        ] {
+            let mut prompt = GameInput { foreground: next, foreground_keys, ..Default::default() };
+            prompt.keep_prompt_return(Some(previous));
+            assert!(prompt.forwards(next, key, 1));
+            assert!(prompt.forwards(next, u32::from(VK_TAB.0), 1));
+            assert!(prompt.forwards(None, key, 1));
+            assert!(!prompt.release_emergency);
+            assert!(!prompt.playing && !prompt.session);
+            assert!(!prompt.forwards(Some(browser), key, 1));
+            previous = prompt;
+        }
+        previous.desktop = Some((browser, browser_pid.wrapping_add(1)));
+        assert!(previous.forwards(Some(browser), key, 1));
+        assert!(!ordinary.forwards(Some(browser), key, 1));
+    }
+
     #[test]
     fn gaming_forwards_the_entire_switcher_round_trip_and_keeps_desktop_keys() {
         let game = Some(WindowId(100));
@@ -1934,6 +2152,39 @@ mod tests {
         drop(hook);
         drop(observer);
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an isolated session without another Moon emergency hotkey"]
+    fn pointer_tracking_stops_during_gameplay_and_recovers_on_return()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::time::{Duration, Instant};
+        let (sender, events) = mpsc::channel();
+        let hooks = Hooks::start(Vec::new(), sender, false)?;
+        let wait = |active| -> std::result::Result<(), Box<dyn std::error::Error>> {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while hooks.pointer_tracking_active() != active {
+                if Instant::now() >= deadline {
+                    return Err(format!("pointer hook did not reach active={active}").into());
+                }
+                if let Ok(PlatformEvent::HookError(error)) =
+                    events.recv_timeout(Duration::from_millis(5))
+                {
+                    return Err(error.into());
+                }
+            }
+            Ok(())
+        };
+        hooks.set_pointer_tracking(true)?;
+        wait(true)?;
+        // No emergency hotkey change is needed. A foreground game alone must
+        // stop mouse observation even when the game retains Moon's emergency key.
+        hooks.set_game_input(GameInput { playing: true, ..GameInput::default() })?;
+        wait(false)?;
+        hooks.set_game_input(GameInput::default())?;
+        wait(true)?;
+        hooks.set_pointer_tracking(false)?;
+        wait(false)
     }
 
     #[test]

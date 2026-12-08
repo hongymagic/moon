@@ -242,7 +242,20 @@ and connected while `OpenInputDesktop` still returned `Default`.
 monitor-change cursor jumps with the existing suspension flag and made successful
 WTS registration retries request a fresh session check, without adding a timer.
 An unavailable session also clears animation input ownership on that recheck.
-The `stats` query now exposes `session_suspended` for later acceptance evidence.
+The `stats` query exposes `session_suspended` and `input_desktop_generation`.
+Each input-desktop, lock, or reconnect notification invalidates the previous
+generation on the hook thread. Moon discards queued shortcuts, pointer input,
+surface commands, and deferred workspace focus. The workspace worker checks
+the generation before native placement and visibility changes. IPC queries
+and lifecycle requests stay available. Older queued desktop edits expire.
+The first ordinary key after return samples current keyboard state. The
+existing maintenance timer also checks for a missed desktop change.
+
+The Windows unit tests cover a delayed ordinary-desktop recheck, a shortcut
+released on a different desktop, and a workspace worker stalled across a
+leave-and-return sequence. They use synthetic notifications and owned worker
+state. Physical UAC focus and input recovery require a separate interactive
+Windows 11 acceptance run.
 A focused Windows regression passes for failed registration, recovery
 notification and idempotent subsequent retries. It performs no native calls or
 desktop actions; the remaining native tests were not rerun while locked. The

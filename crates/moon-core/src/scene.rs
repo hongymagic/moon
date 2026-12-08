@@ -102,8 +102,7 @@ pub fn derive_with_bar_bounds<E>(
         )
     };
     for monitor in &world.monitors {
-        let fullscreen = world.games.covers(monitor.id)
-            || world.native_fullscreen.is_some_and(|(_, id)| id == monitor.id)
+        let fullscreen = world.presenting_on(monitor.id)
             || plan.placements.iter().any(|p| {
                 p.visible
                     && p.fullscreen
@@ -116,6 +115,48 @@ pub fn derive_with_bar_bounds<E>(
         let visible = config.bar_enabled_on(&monitor.name) && !fullscreen;
         let requested = Rect::new(monitor.bounds.x, monitor.bounds.y, monitor.bounds.width, height);
         let rect = bar_bounds(monitor.id, requested, visible)?;
+        if config.borders.enabled && !fullscreen && !world.paused {
+            for placement in
+                plan.placements.iter().filter(|p| p.visible && !p.floating && !p.fullscreen)
+            {
+                if world
+                    .windows
+                    .get(&placement.id)
+                    .is_none_or(|w| world.workspaces[w.workspace.index()].monitor != monitor.id)
+                {
+                    continue;
+                }
+                let focused = world.focused == Some(placement.id);
+                let width = config.borders.width as f32 * scale;
+                scene.borders.push(BorderScene {
+                    window: placement.id,
+                    monitor: monitor.id,
+                    rect: placement.rect.outset(width.ceil() as i32),
+                    focused,
+                    width,
+                    radius: config.borders.radius as f32 * scale,
+                    colors: if focused {
+                        [color(&config.borders.focused), color(&config.borders.focused_end)]
+                    } else {
+                        [color(&config.borders.unfocused), color(&config.borders.unfocused)]
+                    },
+                });
+            }
+        }
+        let bar = BarScene {
+            monitor: monitor.id,
+            rect,
+            visible,
+            background: color(&config.bar.background),
+            items: Vec::new(),
+            font: config.bar.font.clone(),
+            opacity: config.bar.opacity,
+            backdrop: config.bar.backdrop.clone(),
+        };
+        if !visible {
+            scene.bars.push(bar);
+            continue;
+        }
         let mut values = providers.clone();
         values.insert(
             "title".into(),
@@ -274,44 +315,7 @@ pub fn derive_with_bar_bounds<E>(
             alignments.push(("center", rect.width as f32 / 3.0, 1.0, 0.0));
         }
         place_items(&mut items, &alignments, rect, scale);
-        scene.bars.push(BarScene {
-            monitor: monitor.id,
-            rect,
-            visible,
-            background: color(&config.bar.background),
-            items,
-            font: config.bar.font.clone(),
-            opacity: config.bar.opacity,
-            backdrop: config.bar.backdrop.clone(),
-        });
-        if config.borders.enabled && !fullscreen && !world.paused {
-            for placement in
-                plan.placements.iter().filter(|p| p.visible && !p.floating && !p.fullscreen)
-            {
-                if world
-                    .windows
-                    .get(&placement.id)
-                    .is_none_or(|w| world.workspaces[w.workspace.index()].monitor != monitor.id)
-                {
-                    continue;
-                }
-                let focused = world.focused == Some(placement.id);
-                let width = config.borders.width as f32 * scale;
-                scene.borders.push(BorderScene {
-                    window: placement.id,
-                    monitor: monitor.id,
-                    rect: placement.rect.outset(width.ceil() as i32),
-                    focused,
-                    width,
-                    radius: config.borders.radius as f32 * scale,
-                    colors: if focused {
-                        [color(&config.borders.focused), color(&config.borders.focused_end)]
-                    } else {
-                        [color(&config.borders.unfocused), color(&config.borders.unfocused)]
-                    },
-                });
-            }
-        }
+        scene.bars.push(BarScene { items, ..bar });
     }
     Ok(scene)
 }
@@ -780,26 +784,106 @@ mod tests {
         .unwrap()
         .world;
         let tiled = world.plan().placements[0].rect;
-        world = reduce(&world, Event::NativeFullscreen(Some((WindowId(1), MonitorId(1)))))
-            .unwrap()
-            .world;
+        world = reduce(
+            &world,
+            Event::NativeFullscreen {
+                foreground: Some((WindowId(1), MonitorId(1))),
+                presenters: BTreeMap::new(),
+                games: world.games.clone(),
+            },
+        )
+        .unwrap()
+        .world;
         assert!(!world.windows[&WindowId(1)].fullscreen);
         assert_eq!(world.plan().placements[0].rect, world.monitors[0].bounds);
         let scene = derive(&world, &BTreeMap::new(), None);
         assert!(!scene.bars[0].visible);
         assert!(scene.bars[1].visible);
         assert!(scene.borders.is_empty());
-        world = reduce(&world, Event::NativeFullscreen(None)).unwrap().world;
+        world = reduce(
+            &world,
+            Event::NativeFullscreen {
+                foreground: None,
+                presenters: BTreeMap::new(),
+                games: world.games.clone(),
+            },
+        )
+        .unwrap()
+        .world;
         assert_eq!(world.plan().placements[0].rect, tiled);
-        world = reduce(&world, Event::NativeFullscreen(Some((WindowId(999), MonitorId(2)))))
-            .unwrap()
-            .world;
+        world = reduce(
+            &world,
+            Event::NativeFullscreen {
+                foreground: None,
+                presenters: BTreeMap::from([(MonitorId(2), WindowId(999))]),
+                games: world.games.clone(),
+            },
+        )
+        .unwrap()
+        .world;
         let scene = derive(&world, &BTreeMap::new(), None);
         assert!(scene.bars[0].visible);
         assert!(!scene.bars[1].visible);
+        assert_eq!(world.games.foreground, None);
+        assert_eq!(world.native_fullscreen, None);
+        assert_eq!(world.fullscreen_on(MonitorId(2)), Some(WindowId(999)));
+        let single =
+            reduce(&world, Event::MonitorsChanged(vec![world.monitors[0].clone()])).unwrap().world;
+        assert!(single.fullscreen_presenters.is_empty());
+        let both = reduce(
+            &world,
+            Event::NativeFullscreen {
+                foreground: Some((WindowId(1), MonitorId(1))),
+                presenters: BTreeMap::from([
+                    (MonitorId(1), WindowId(1)),
+                    (MonitorId(2), WindowId(999)),
+                ]),
+                games: world.games.clone(),
+            },
+        )
+        .unwrap()
+        .world;
+        assert!(derive(&both, &BTreeMap::new(), None).bars.iter().all(|bar| !bar.visible));
         world = reduce(&world, Event::WindowRemoved(WindowId(999))).unwrap().world;
         assert!(world.native_fullscreen.is_none());
+        assert!(world.fullscreen_presenters.is_empty());
     }
+    #[test]
+    fn hidden_bar_skips_widget_layout_and_shows_current_values_when_restored() {
+        let config = Config::load(
+            "[bar]\nenabled=false\nwidgets=[{id='clock',format='{clock}',color='text'}]",
+        )
+        .unwrap();
+        let rect = Rect::new(0, 0, 1920, 1080);
+        let mut world = World::new(
+            config,
+            vec![Monitor {
+                id: MonitorId(1),
+                name: "screen".into(),
+                bounds: rect,
+                work_area: rect,
+                scale: 1.0,
+            }],
+        )
+        .unwrap();
+        let hidden = |clock: &str| {
+            let values = BTreeMap::from([("clock".to_owned(), clock.to_owned())]);
+            derive_with_bar_bounds(&world, &values, None, |_id, requested, visible| {
+                assert!(!visible);
+                Ok::<_, std::convert::Infallible>(requested)
+            })
+            .unwrap()
+        };
+        let scene = hidden("09:01");
+        assert!(scene.bars[0].items.is_empty());
+        assert_eq!(scene, hidden("09:02"));
+        world.config.bar.enabled = true;
+        let values = BTreeMap::from([("clock".to_owned(), "09:03".to_owned())]);
+        let restored = derive(&world, &values, None);
+        assert!(restored.bars[0].visible);
+        assert_eq!(restored.bars[0].items[0].text, "09:03");
+    }
+
     #[test]
     fn system_theme_changes_palette_without_overriding_explicit_colours() {
         let config = Config::load(

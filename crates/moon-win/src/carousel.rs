@@ -125,6 +125,8 @@ struct Input {
     swallowed: Cell<u8>,
     origin: Cell<POINT>,
     viewports: RefCell<Vec<Rect>>,
+    windows: RefCell<Vec<HWND>>,
+    participants: RefCell<Vec<WindowRef>>,
 }
 thread_local! { static INPUT: RefCell<Weak<Input>> = const { RefCell::new(Weak::new()) }; }
 impl Input {
@@ -140,6 +142,44 @@ impl Input {
     }
     fn contains(&self, point: POINT) -> bool {
         self.viewports.borrow().iter().any(|rect| rect.contains(Point::new(point.x, point.y)))
+    }
+    // WinEvent delivery can lag a real foreground change. Retire the hit-test
+    // surfaces *before* Windows delivers this input to a newly opened dialog.
+    // The low-level hook only reads HWND/PID; it never opens another process.
+    fn yield_to_external_foreground(&self) -> bool {
+        if !self.showing.get() {
+            return false;
+        }
+        self.yield_to_foreground(crate::platform::foreground())
+    }
+    fn yield_to_foreground(&self, foreground: Option<WindowId>) -> bool {
+        let permitted = foreground.is_some_and(|id| {
+            crate::platform::is_desktop_window(id)
+                || self
+                    .participants
+                    .borrow()
+                    .iter()
+                    .any(|w| w.id == id && crate::platform::process_id(id) == w.process_id)
+                    && unsafe {
+                        // A participant HWND can be reused by its process before
+                        // a WinEvent arrives. Yield to owned or panel-style UI.
+                        let h = platform::hwnd(id);
+                        GetWindow(h, GW_OWNER).is_err()
+                            && (GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0
+                                || GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0)
+                    }
+        });
+        if permitted {
+            return false;
+        }
+        self.showing.set(false);
+        for &window in self.windows.borrow().iter() {
+            unsafe {
+                let _ = ShowWindow(window, SW_HIDE);
+            }
+        }
+        self.cancel();
+        true
     }
 }
 
@@ -172,6 +212,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     return true;
                 }
                 if down && input.showing.get() && input.contains(event.pt) {
+                    if input.yield_to_external_foreground() {
+                        return false;
+                    }
                     input.swallowed.set(input.swallowed.get() | bit);
                     input.cancel();
                     return true;
@@ -182,6 +225,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     input.cancel();
                 }
                 if matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) && input.contains(event.pt) {
+                    if input.yield_to_external_foreground() {
+                        return false;
+                    }
                     input.cancel();
                     return true;
                 }
@@ -213,6 +259,9 @@ unsafe extern "system" fn procedure(
     if !pointer.is_null() {
         let data = unsafe { &*pointer };
         match message {
+            WM_NCHITTEST if data.input.yield_to_external_foreground() => {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
             WM_ERASEBKGND => return LRESULT(1),
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_MOUSEMOVE => {
@@ -355,6 +404,9 @@ impl Thumbnail {
         Self::register(destination, source)
     }
     fn register(destination: HWND, source: WindowRef) -> Result<Self> {
+        if platform::native_prompt(source.id).is_some() {
+            return Err(windows::core::Error::from_hresult(E_ACCESSDENIED));
+        }
         Ok(Self {
             handle: unsafe { DwmRegisterThumbnail(destination, platform::hwnd(source.id))? },
             source,
@@ -739,6 +791,24 @@ impl Carousel {
     pub fn is_active(&self) -> bool {
         !self.overlays.is_empty()
     }
+    fn update_input_surfaces(&self) {
+        *self.input.viewports.borrow_mut() =
+            self.overlays.iter().map(|o| o.spec.viewport).collect();
+        *self.input.windows.borrow_mut() = self.overlays.iter().map(|o| o.window.0).collect();
+        *self.input.participants.borrow_mut() = self
+            .overlays
+            .iter()
+            .flat_map(|o| o.spec.from.iter().chain(&o.spec.to))
+            .map(|p| p.window)
+            .collect();
+    }
+    pub fn cancel_on(&mut self, bounds: Rect) {
+        self.overlays.retain(|overlay| !overlay.spec.viewport.intersects(&bounds));
+        self.update_input_surfaces();
+        if self.overlays.is_empty() {
+            self.cancel();
+        }
+    }
     pub fn invalidate_display_rates(&mut self) {
         self.display_rates = None;
     }
@@ -754,6 +824,8 @@ impl Carousel {
     }
     pub fn cancel(&mut self) {
         self.input.showing.set(false);
+        self.input.windows.borrow_mut().clear();
+        self.input.participants.borrow_mut().clear();
         self.overlays.clear();
         self.started = None;
         self.next_held_check = None;
@@ -771,6 +843,7 @@ impl Carousel {
         self.retire_hook();
         if self.input.swallowed.get() != 0
             || specs.is_empty()
+            || platform::foreground().is_some_and(|id| platform::native_prompt(id).is_some())
             || !motion_allowed()
             || mouse_button_held()
             || self.input.cancelled.get()
@@ -824,6 +897,7 @@ impl Carousel {
                     self.cancel();
                     return Err(error);
                 }
+                self.update_input_surfaces();
                 self.started = None;
                 return Ok(true);
             }
@@ -858,7 +932,7 @@ impl Carousel {
             if mouse_button_held() || self.input.cancelled.get() {
                 return Ok(false);
             }
-            *self.input.viewports.borrow_mut() = specs.iter().map(|spec| spec.viewport).collect();
+            self.update_input_surfaces();
             self.input.showing.set(true);
             for overlay in &self.overlays {
                 unsafe {
@@ -975,6 +1049,24 @@ impl Drop for Carousel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_foreground_window_releases_the_first_button_before_the_daemon_pump() -> Result<()> {
+        let carousel = Carousel::new()?;
+        let panel = create_window(&carousel.input, Some(Rect::new(-32000, -32000, 20, 20)))?;
+        let id = platform::window_id(panel.0);
+        carousel
+            .input
+            .participants
+            .borrow_mut()
+            .push(WindowRef { id, process_id: std::process::id() });
+        carousel.input.showing.set(true);
+        assert!(carousel.input.yield_to_foreground(Some(id))); // reused topmost, fixed-size HWND
+        assert!(carousel.input.cancelled.get());
+        assert!(!carousel.input.showing.get());
+        assert_eq!(carousel.input.swallowed.get(), 0);
+        Ok(())
+    }
 
     fn hidden_overlay(input: &Rc<Input>, spec: Transition) -> Result<Overlay> {
         let window = create_window(input, Some(spec.viewport))?;

@@ -251,7 +251,7 @@ pub fn catalog(
                 focused: world.focused == Some(id),
                 visible: placement.is_some_and(|p| p.visible) && !session_suspended,
                 floating: window.floating,
-                fullscreen: window.fullscreen || world.native_fullscreen == Some((id, monitor.id)),
+                fullscreen: window.fullscreen || world.fullscreen_on(monitor.id) == Some(id),
                 suspended: window.suspended,
             },
             rules,
@@ -319,6 +319,7 @@ struct Checkpoint {
     monitors: Vec<crate::world::Monitor>,
     identities: BTreeMap<WindowId, (u32, bool)>,
     native_fullscreen: Option<(WindowId, MonitorId)>,
+    fullscreen_presenters: BTreeMap<MonitorId, WindowId>,
 }
 /// One nonpersistent checkpoint. Metadata/focus navigation does not erase a
 /// deliberate edit; liveness, configuration and display changes do.
@@ -342,7 +343,7 @@ impl LayoutUndo {
                 | Event::ConfigChanged(_)
                 | Event::MonitorsChanged(_)
                 | Event::PlacementRejected(_)
-                | Event::NativeFullscreen(_)
+                | Event::NativeFullscreen { .. }
                 | Event::Command(
                     Command::Close
                         | Command::Exec(_)
@@ -367,6 +368,7 @@ impl LayoutUndo {
                     .map(|(&id, w)| (id, (w.info.process_id, w.suspended)))
                     .collect(),
                 native_fullscreen: after.native_fullscreen,
+                fullscreen_presenters: after.fullscreen_presenters.clone(),
             });
             return true;
         }
@@ -377,6 +379,7 @@ impl LayoutUndo {
             saved.config == world.config
                 && saved.monitors == world.monitors
                 && saved.native_fullscreen == world.native_fullscreen
+                && saved.fullscreen_presenters == world.fullscreen_presenters
                 && saved.identities.len() == world.windows.len()
                 && world.windows.iter().all(|(id, w)| {
                     saved.identities.get(id) == Some(&(w.info.process_id, w.suspended))

@@ -1,5 +1,23 @@
 # Full-application performance evidence
 
+## Hidden bar layout, 9 December 2026
+
+A release-mode Linux comparison ran the scene builder from `e966391` and the
+updated builder in the same process with the same monitor, world and providers.
+The fixture used one 3840×2160 display at 125% scale, default widgets, three
+populated provider values, and a fullscreen window that hid the bar. After two
+warm-up batches per builder, 24 alternating batches of 2,000 calls each gave a
+median of **12.844 µs** per call before the change and **0.420 µs** after it.
+Hidden widget items fell from 17 to zero. These figures measure construction of
+the pure scene. The native AppBar, the Windows compositor and the game render
+loop were outside the timing interval.
+
+The scene regression checks that hidden provider changes produce no widget
+items and that the first visible bar uses current provider values. The
+Windows CI pointer-hook test checks the native hook handle after enabling
+focus-follows-cursor, entering gameplay, returning to the desktop and turning
+the preference off.
+
 The performance probe starts a release daemon with eight owned test windows,
 the real keyboard hook, providers, bar and borders. Its temporary configuration
 ignores every other process. It refuses an existing daemon and stops input if

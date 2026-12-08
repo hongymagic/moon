@@ -62,6 +62,9 @@ pub struct World {
     pub paused: bool,
     #[serde(default)]
     pub native_fullscreen: Option<(WindowId, MonitorId)>,
+    /// Visible native fullscreen presenters, including monitors without keyboard focus.
+    #[serde(default)]
+    pub fullscreen_presenters: BTreeMap<MonitorId, WindowId>,
     // The daemon validates saved session identities before applying restart effects.
     #[serde(default)]
     pub games: crate::gaming::Games,
@@ -80,13 +83,23 @@ pub enum Event {
     WindowRemoved(WindowId),
     WindowFocused(WindowId),
     WindowChanged(WindowInfo),
-    WindowSuspended { id: WindowId, suspended: bool },
-    NativeFullscreen(Option<(WindowId, MonitorId)>),
+    WindowSuspended {
+        id: WindowId,
+        suspended: bool,
+    },
+    NativeFullscreen {
+        foreground: Option<(WindowId, MonitorId)>,
+        presenters: BTreeMap<MonitorId, WindowId>,
+        games: crate::gaming::Games,
+    },
     GamesChanged(crate::gaming::Games),
     PlacementRejected(WindowId),
     MonitorsChanged(Vec<Monitor>),
     Command(Command),
-    WindowAction { id: WindowId, action: crate::command::WindowAction },
+    WindowAction {
+        id: WindowId,
+        action: crate::command::WindowAction,
+    },
     ConfigChanged(Box<Config>),
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -167,6 +180,7 @@ impl World {
             active_monitor,
             paused: false,
             native_fullscreen: None,
+            fullscreen_presenters: BTreeMap::new(),
             games: Default::default(),
             mode: "default".into(),
             revision: 0,
@@ -245,6 +259,7 @@ impl World {
         if self.native_fullscreen.is_some_and(|(_, monitor)| self.monitor(monitor).is_none()) {
             self.native_fullscreen = None;
         }
+        self.fullscreen_presenters.retain(|id, _| self.monitors.iter().any(|m| m.id == *id));
         self.active.clear();
         for (workspace, monitor) in self.workspaces.iter_mut().zip(assignments) {
             workspace.monitor = monitor;
@@ -318,8 +333,7 @@ impl World {
                 if self.games.sessions.contains_key(&id) {
                     continue;
                 }
-                let fullscreen =
-                    window.fullscreen || self.native_fullscreen == Some((id, monitor.id));
+                let fullscreen = window.fullscreen || self.fullscreen_on(monitor.id) == Some(id);
                 let rect = if fullscreen {
                     monitor.bounds
                 } else if window.floating {
@@ -339,6 +353,18 @@ impl World {
         let focus =
             self.focused.filter(|id| self.games.foreground.is_none() && !self.game_protected(*id));
         Plan { placements, focus, ..Plan::default() }
+    }
+    pub fn fullscreen_on(&self, monitor: MonitorId) -> Option<WindowId> {
+        self.fullscreen_presenters.get(&monitor).copied().or_else(|| {
+            self.native_fullscreen.filter(|(_, id)| *id == monitor).map(|(window, _)| window)
+        })
+    }
+    pub fn presenting_on(&self, monitor: MonitorId) -> bool {
+        self.games.covers(monitor) || self.fullscreen_on(monitor).is_some()
+    }
+    pub fn is_native_presenter(&self, window: WindowId) -> bool {
+        self.native_fullscreen.is_some_and(|(id, _)| id == window)
+            || self.fullscreen_presenters.values().any(|id| *id == window)
     }
     pub fn game_protected(&self, id: WindowId) -> bool {
         self.games.sessions.contains_key(&id)
@@ -371,7 +397,9 @@ impl World {
     }
     pub fn check(&self) -> Result<(), String> {
         validate_monitors(&self.monitors)?;
-        if self.native_fullscreen.is_some_and(|(_, monitor)| self.monitor(monitor).is_none()) {
+        if self.native_fullscreen.is_some_and(|(_, monitor)| self.monitor(monitor).is_none())
+            || self.fullscreen_presenters.keys().any(|&id| self.monitor(id).is_none())
+        {
             return Err("native fullscreen monitor is absent".into());
         }
         if self.workspaces.is_empty() || self.workspaces.len() != self.config.workspaces.len() {
@@ -464,6 +492,7 @@ impl World {
         if self.native_fullscreen.is_some_and(|(window, _)| window == id) {
             self.native_fullscreen = None;
         }
+        self.fullscreen_presenters.retain(|_, window| *window != id);
         if let Some(window) = self.windows.remove(&id) {
             let workspace = &mut self.workspaces[window.workspace.index()];
             workspace.tree.remove(id);
@@ -859,8 +888,10 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             }
         }
         Event::GamesChanged(games) => next.games = games,
-        Event::NativeFullscreen(fullscreen) => {
-            next.native_fullscreen = fullscreen;
+        Event::NativeFullscreen { foreground, presenters, games } => {
+            next.native_fullscreen = foreground;
+            next.fullscreen_presenters = presenters;
+            next.games = games;
         }
         Event::PlacementRejected(id) => next.set_floating(id, true),
         Event::Command(command) => next.command(command, &mut effects, None)?,
@@ -907,6 +938,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             rebuilt.revision = next.revision;
             rebuilt.paused = next.paused;
             rebuilt.native_fullscreen = next.native_fullscreen;
+            rebuilt.fullscreen_presenters = next.fullscreen_presenters.clone();
             rebuilt.games = next.games.clone();
             for old in &next.workspaces {
                 if let Ok(id) = rebuilt.workspace_named(&old.name) {

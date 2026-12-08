@@ -249,6 +249,7 @@ fn write_value(handle: HANDLE, shutdown: Option<HANDLE>, value: &Value) -> Resul
 }
 
 pub struct PipeRequest {
+    pub received: Instant,
     pub message: Value,
     pub reply: SyncSender<Value>,
 }
@@ -328,7 +329,9 @@ fn serve_client(handle: HANDLE, shutdown: HANDLE, sender: Sender<PipeRequest>) -
         .and_then(Value::as_str)
         == Some("subscribe");
     let (reply, receive) = mpsc::sync_channel(16);
-    sender.send(PipeRequest { message, reply }).map_err(|_| failure("Window manager stopped"))?;
+    sender
+        .send(PipeRequest { message, reply, received: Instant::now() })
+        .map_err(|_| failure("Window manager stopped"))?;
     let started = Instant::now();
     loop {
         match receive.recv_timeout(Duration::from_secs(1)) {

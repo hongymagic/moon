@@ -23,9 +23,50 @@ pub struct OriginalWindow {
     pub process_id: u32,
     pub process_birth: u64,
     pub rect: Rect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog_owner: Option<WindowId>,
     #[cfg(windows)]
     #[serde(default)]
     pub native: Option<moon_win::platform::OriginalPlacement>,
+}
+
+#[cfg(windows)]
+impl OriginalWindow {
+    /// A previous Moon version may have parked or shell-cloaked a native prompt.
+    /// Release only Moon's visibility and border effects, without showing or
+    /// activating a prompt that the application has already dismissed.
+    pub fn release_prompt(&self) -> Result<()> {
+        use moon_win::platform;
+        let id = self.id;
+        let was_parked = |r: Rect| r.x <= -30_000 && r.y <= -30_000;
+        if platform::is_minimized(id) {
+            if let Some(native) = &self.native {
+                platform::restore_minimized_dialog(id, native.normal)?;
+            }
+        } else if self.dialog_owner.is_some() || was_parked(platform::window_rect(id)?) {
+            // The park and restore messages are queued on the same UI thread.
+            // Even a quick switch back must put the restore *after* the park.
+            platform::move_dialog(id, self.rect.x, self.rect.y)?;
+            let deadline = std::time::Instant::now() + Duration::from_millis(120);
+            while was_parked(platform::window_rect(id)?) {
+                if std::time::Instant::now() >= deadline {
+                    bail!("dialog {id} has not yet acknowledged its restored position");
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+        }
+        // A companion record only owns the offscreen move. Its owner and the
+        // OS retain any inherited cloak and border, including after a crash.
+        if self.dialog_owner.is_some() {
+            return Ok(());
+        }
+        if platform::shell_cloaked(id)
+            && platform::window_on_current_virtual_desktop(id).unwrap_or(false)
+        {
+            platform::set_hidden(id, false)?;
+        }
+        Ok(platform::set_border_color(id, self.native.as_ref().and_then(|p| p.border_color))?)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -571,16 +612,20 @@ pub fn restore(path: &Path, force: bool) -> Result<usize> {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
             && platform::fullscreen_monitor(window.id).ok().flatten().is_some();
-        let result = if game_owns_frame {
-            platform::set_border_color(
-                window.id,
-                window.native.as_ref().and_then(|p| p.border_color),
-            )
-        } else if let Some(native) = &window.native {
-            platform::restore_placement(window.id, native)
-        } else {
-            platform::restore(window.id, window.rect)
-        };
+        let result =
+            if window.dialog_owner.is_some() || platform::native_prompt(window.id).is_some() {
+                window.release_prompt()
+            } else if game_owns_frame {
+                platform::set_border_color(
+                    window.id,
+                    window.native.as_ref().and_then(|p| p.border_color),
+                )
+                .map_err(Into::into)
+            } else if let Some(native) = &window.native {
+                platform::restore_placement(window.id, native).map_err(Into::into)
+            } else {
+                platform::restore(window.id, window.rect).map_err(Into::into)
+            };
         match result {
             Ok(()) => {
                 restored += 1;
@@ -945,6 +990,7 @@ mod tests {
                 process_id: 8,
                 process_birth: 12,
                 rect: Rect::new(1, 2, 300, 400),
+                dialog_owner: None,
                 #[cfg(windows)]
                 native: None,
             },

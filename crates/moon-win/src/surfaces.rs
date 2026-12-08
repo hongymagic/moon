@@ -1985,9 +1985,7 @@ impl Surfaces {
                 || world.game_protected(*id)
             {
                 edge.original
-            } else if window.fullscreen
-                || world.native_fullscreen.is_some_and(|(fullscreen, _)| fullscreen == *id)
-            {
+            } else if window.fullscreen || world.is_native_presenter(*id) {
                 0xffff_fffe
             } else if window.floating && self.preferences.contrast {
                 u32::from_str_radix(
@@ -2037,6 +2035,9 @@ impl Surfaces {
         let mut entering = Vec::new();
         let mut scene =
             scene::derive_with_bar_bounds(world, values, error, |id, requested, visible| {
+                if !visible && !self.bars.contains_key(&id) {
+                    return Ok(requested);
+                }
                 let canvas =
                     match self.bars.entry(id) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -2094,7 +2095,7 @@ impl Surfaces {
             unsafe { self.graphics.composition.WaitForCommitCompletion()? };
         }
         for bar in &scene.bars {
-            let canvas = self.bars.get_mut(&bar.monitor).expect("inserted canvas");
+            let Some(canvas) = self.bars.get_mut(&bar.monitor) else { continue };
             canvas.text_layouts.prepare(bar.items.len(), bar.visible);
             let interaction_dirty = canvas.data.borrow().interaction_dirty;
             let same = self

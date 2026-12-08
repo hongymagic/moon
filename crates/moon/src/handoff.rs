@@ -6,7 +6,7 @@ use moon_core::{
     ids::{MonitorId, WindowId},
     world::Placement,
 };
-use moon_win::{platform, runtime};
+use moon_win::{hooks::InputDesktop, platform, runtime};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -67,6 +67,7 @@ pub fn frames_match(actual: Rect, target: Rect) -> bool {
 
 struct Job {
     generation: u64,
+    desktop_generation: u64,
     targets: Vec<Target>,
     suspended: Vec<(WindowId, u32, u64)>,
 }
@@ -75,6 +76,7 @@ enum Work {
     Stop,
 }
 struct Shared {
+    desktop: InputDesktop,
     latest: Mutex<Option<Work>>,
     generation: AtomicU64,
     running: Mutex<Option<(u32, Instant)>>,
@@ -93,8 +95,8 @@ pub struct Handoff {
     last_cancel: Option<Instant>,
 }
 impl Handoff {
-    pub fn start(main: u32) -> Result<Self> {
-        Self::spawn(main, |job, current| {
+    pub fn start(main: u32, desktop: InputDesktop) -> Result<Self> {
+        Self::spawn(main, desktop, |job, current| {
             let _apartment = platform::Apartment::new()?;
             let _cancellable = platform::CancellableCalls::enable()?;
             let mut applied = apply(&job.targets, current)?;
@@ -116,9 +118,11 @@ impl Handoff {
     }
     fn spawn(
         main: u32,
+        desktop: InputDesktop,
         execute: impl Fn(&Job, &dyn Fn() -> bool) -> Result<Applied> + Send + 'static,
     ) -> Result<Self> {
         let shared = Arc::new(Shared {
+            desktop,
             latest: Mutex::new(None),
             generation: AtomicU64::new(0),
             running: Mutex::new(None),
@@ -132,7 +136,10 @@ impl Handoff {
                 match next {
                     Some(Work::Stop) => break,
                     Some(Work::Apply(job)) => {
-                        let current = || state.generation.load(Ordering::Acquire) == job.generation;
+                        let current = || {
+                            state.generation.load(Ordering::Acquire) == job.generation
+                                && state.desktop.current() == Some(job.desktop_generation)
+                        };
                         // Each job owns and releases its apartment and shell proxies.
                         *state.running.lock().expect("handoff caller") =
                             Some((thread_id, Instant::now()));
@@ -161,15 +168,26 @@ impl Handoff {
         })
     }
     pub fn submit(&mut self, targets: Vec<Target>, suspended: Vec<(WindowId, u32, u64)>) {
+        let Some(desktop_generation) = self.shared.desktop.current() else { return };
         if self.pending.as_ref() == Some(&targets) {
             return;
         }
         let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.shared.latest.lock().expect("handoff mailbox") =
-            Some(Work::Apply(Job { generation, targets: targets.clone(), suspended }));
+        *self.shared.latest.lock().expect("handoff mailbox") = Some(Work::Apply(Job {
+            generation,
+            desktop_generation,
+            targets: targets.clone(),
+            suspended,
+        }));
         self.pending = Some(targets);
         self.started = Instant::now();
         self.thread.as_ref().expect("worker running").thread().unpark();
+    }
+    pub fn cancel(&mut self) {
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        self.shared.latest.lock().expect("handoff mailbox").take();
+        self.pending = None;
+        self.cancel_stalled_call(Duration::ZERO);
     }
     pub fn is_running(&self) -> bool {
         self.thread.as_ref().is_some_and(|worker| !worker.is_finished())
@@ -447,15 +465,19 @@ mod tests {
     fn retargeting_a_blocked_worker_keeps_only_the_latest_request_and_completion() -> Result<()> {
         let (enter, entered) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
-        let worker = Handoff::spawn(runtime::message_thread(), move |job, current| {
-            let id = job.targets[0].placement.id;
-            enter.send(id)?;
-            if id == WindowId(1) {
-                blocked.recv_timeout(Duration::from_secs(3))?;
-                assert!(!current());
-            }
-            Ok(Applied { confirmed: vec![id], ..Default::default() })
-        })?;
+        let worker = Handoff::spawn(
+            runtime::message_thread(),
+            InputDesktop::new(true),
+            move |job, current| {
+                let id = job.targets[0].placement.id;
+                enter.send(id)?;
+                if id == WindowId(1) {
+                    blocked.recv_timeout(Duration::from_secs(3))?;
+                    assert!(!current());
+                }
+                Ok(Applied { confirmed: vec![id], ..Default::default() })
+            },
+        )?;
         let mut worker = worker;
         worker.submit(vec![target(1)], Vec::new());
         assert_eq!(entered.recv_timeout(Duration::from_secs(3))?, WindowId(1));
@@ -475,16 +497,53 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn desktop_round_trip_invalidates_worker_even_before_daemon_processes_notifications()
+    -> Result<()> {
+        let desktop = InputDesktop::new(true);
+        let (started, busy) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (observed, effect) = mpsc::channel();
+        let mut worker =
+            Handoff::spawn(runtime::message_thread(), desktop.clone(), move |job, current| {
+                started.send(())?;
+                blocked.recv_timeout(Duration::from_secs(3))?;
+                observed.send((job.targets[0].placement.id, current()))?;
+                Ok(Applied::default())
+            })?;
+        worker.submit(vec![target(1)], Vec::new());
+        busy.recv_timeout(Duration::from_secs(3))?;
+        let away = desktop.invalidate();
+        let back = desktop.invalidate();
+        assert!(!desktop.resume(away));
+        assert!(desktop.resume(back));
+        release.send(())?;
+        assert_eq!(effect.recv_timeout(Duration::from_secs(3))?, (WindowId(1), false));
+        worker.cancel();
+        assert!(worker.pending.is_none());
+        assert!(worker.completion().is_none());
+        worker.submit(vec![target(1)], Vec::new());
+        busy.recv_timeout(Duration::from_secs(3))?;
+        release.send(())?;
+        assert_eq!(effect.recv_timeout(Duration::from_secs(3))?, (WindowId(1), true));
+        worker.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
     fn shutdown_cancels_before_a_delayed_native_effect() -> Result<()> {
         let (enter, entered) = mpsc::channel();
         let (effect, effects) = mpsc::channel();
-        let mut worker = Handoff::spawn(runtime::message_thread(), move |_, current| {
-            enter.send(())?;
-            if wait_until(current, Duration::from_secs(3), || false) || current() {
-                effect.send(())?;
-            }
-            Ok(Applied::default())
-        })?;
+        let mut worker = Handoff::spawn(
+            runtime::message_thread(),
+            InputDesktop::new(true),
+            move |_, current| {
+                enter.send(())?;
+                if wait_until(current, Duration::from_secs(3), || false) || current() {
+                    effect.send(())?;
+                }
+                Ok(Applied::default())
+            },
+        )?;
         worker.submit(vec![target(1)], Vec::new());
         entered.recv_timeout(Duration::from_secs(3))?;
         worker.shutdown()?;
@@ -493,13 +552,14 @@ mod tests {
     }
     #[test]
     fn shell_failure_is_reported_and_a_later_request_can_complete() -> Result<()> {
-        let mut worker = Handoff::spawn(runtime::message_thread(), |job, _| {
-            let id = job.targets[0].placement.id;
-            if id == WindowId(1) {
-                bail!("Explorer unavailable");
-            }
-            Ok(Applied { confirmed: vec![id], ..Default::default() })
-        })?;
+        let mut worker =
+            Handoff::spawn(runtime::message_thread(), InputDesktop::new(true), |job, _| {
+                let id = job.targets[0].placement.id;
+                if id == WindowId(1) {
+                    bail!("Explorer unavailable");
+                }
+                Ok(Applied { confirmed: vec![id], ..Default::default() })
+            })?;
         for id in [1, 2] {
             worker.submit(vec![target(id)], Vec::new());
             let mut result = None;

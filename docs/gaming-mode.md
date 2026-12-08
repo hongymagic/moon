@@ -2,6 +2,10 @@
 
 Moon starts a game session when the foreground app covers a monitor in native fullscreen and Windows reports Game Mode. The signal is device-wide. Moon associates it with the foreground window, checks its monitor bounds and tracks that window across focus changes. Windows may not report a game in windowed mode. [Windows effective power notifications](https://learn.microsoft.com/en-us/windows/win32/api/powersetting/nf-powersetting-powerregisterforeffectivepowermodenotifications), [fullscreen optimizations](https://devblogs.microsoft.com/directx/demystifying-full-screen-optimizations/).
 
+If one game stays open, Moon can recognise another fullscreen window from that same confirmed process. For a different process it requires a fresh transition into Windows Game Mode while that window has focus. An uninterrupted device-wide signal leaves a second process ambiguous. Add an **Always** rule for a game in that case. A **Never** rule can exclude a fullscreen browser or launcher.
+
+Moon checks each monitor separately for a visible, uncloaked fullscreen window. It checks which top-level window owns the monitor centre and recognises an owned dialog. A desktop app taking focus on the same monitor ends the previous presentation. Moving focus to a different monitor leaves the first presentation and the second monitor’s bar, workspace animation and desktop shortcuts independent. A topmost window covering the centre can obscure the background presenter.
+
 ## Choose which games to recognise
 
 Open **Settings → Rules → Add game**, then **Choose an executable** or enter its process name. Choose the game itself if you launch it through Steam or another launcher. Use the title or class matchers when several windows share a process. **Always for this app** also works in windowed mode. **Never for this app** keeps Moon’s usual shortcuts and placement. With overlapping rules, the last matching explicit game preference wins. Save changes to apply the rule to a running game.
@@ -23,6 +27,8 @@ matches = [{ process = { equals = "ExampleLauncher" } }]
 ```
 
 For one session, focus the game, open Moon’s tray menu and choose **Use game mode for the last app**. **End game mode** stops recognition for that window until it closes. The equivalent commands are `moon game-mode start` and `moon game-mode end`. Run `moon query games` to inspect the tracked windows, monitors and recognition source.
+
+The query reports `fullscreen_presenters` keyed by monitor, alongside the game receiving input. A Windows-detected session records its original `windows_attribution`. Under `detection`, `power_signal` reports the Windows notification state or the registration error, and `foreground_decision` explains the current classification. Moon tolerates two seconds of consecutive process or window metadata failures, then retires the session on its next check. A confirmed process replacement or window destruction ends the old session immediately.
 
 ## Switching away and returning
 

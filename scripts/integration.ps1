@@ -551,7 +551,11 @@ try {
             if (!$positioned) { throw "Native fullscreen placement failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
             $probe = [pscustomobject]@{ id=$nativeId; foreground=[MoonIntegrationNative]::GetForegroundWindow().ToInt64(); style=[MoonIntegrationNative]::GetWindowStyle($nativeHandle,-16).ToInt64(); frame=[MoonIntegrationNative]::Frame($nativeId); bounds=$nativeMonitor.bounds }
             [IO.File]::WriteAllText((Join-Path $testDirectory 'native-fullscreen-probe.json'),($probe | ConvertTo-Json -Depth 8),$utf8)
-            Wait-Until -Description 'native borderless fullscreen is observed' -Condition { [bool](Invoke-Moon query world).native_fullscreen }
+            Wait-Until -Description 'native fullscreen presenter is attributed to its monitor' -Condition {
+                $observation = Invoke-Moon query world
+                $presenter = $observation.fullscreen_presenters.PSObject.Properties[[string]$nativeMonitor.id]
+                [bool]$observation.native_fullscreen -and $null -ne $presenter -and $presenter.Value -eq $nativeId
+            }
             $nativeState = Invoke-Moon query world
             if ($nativeState.windows.PSObject.Properties[[string]$nativeId].Value.fullscreen) { throw 'Native fullscreen incorrectly changed the manual fullscreen flag' }
             Assert-Placements
@@ -559,7 +563,11 @@ try {
             [void][MoonIntegrationNative]::SetWindowStyle($nativeHandle, -16, $originalStyle)
             [void][MoonIntegrationNative]::SetWindowPos($nativeHandle, [IntPtr]::Zero, $beforeNative.Left, $beforeNative.Top, ($beforeNative.Right-$beforeNative.Left), ($beforeNative.Bottom-$beforeNative.Top), 0x24)
         }
-        Wait-Until -Description 'native fullscreen exit returns to tiling' -Condition { !(Invoke-Moon query world).native_fullscreen }
+        Wait-Until -Description 'native fullscreen exit returns to tiling' -Condition {
+            $observation = Invoke-Moon query world
+            !$observation.native_fullscreen -and
+                $null -eq $observation.fullscreen_presenters.PSObject.Properties[[string]$nativeMonitor.id]
+        }
         Assert-Placements
         Record-Pass 'native borderless fullscreen preserves manual state'
     }

@@ -11,6 +11,7 @@ const FRAME: Duration = Duration::from_millis(16);
 pub struct Shortcut {
     pub commands: Arc<[String]>,
     pub received: Instant,
+    pub desktop_generation: u64,
     pub foreground: Option<moon_core::ids::WindowId>,
 }
 
@@ -71,7 +72,12 @@ mod tests {
     };
 
     fn shortcut(name: &str, received: Instant) -> Shortcut {
-        Shortcut { commands: vec![format!("workspace {name}")].into(), received, foreground: None }
+        Shortcut {
+            commands: vec![format!("workspace {name}")].into(),
+            received,
+            foreground: None,
+            desktop_generation: 0,
+        }
     }
     fn apply(world: &mut World, shortcut: Shortcut) {
         for text in shortcut.commands.iter() {
@@ -136,6 +142,7 @@ mod tests {
             let received = start + Duration::from_micros(n * 100);
             let mut key = shortcut(if n % 2 == 0 { "1" } else { "2" }, received);
             key.foreground = Some(WindowId(n));
+            key.desktop_generation = 7;
             queue.submit(key);
             assert!(queue.take_due(received).is_none());
         }
@@ -143,6 +150,7 @@ mod tests {
         let latest = queue.take_due(start + FRAME).unwrap();
         assert_eq!(latest.received, start + Duration::from_micros(12800));
         assert_eq!(latest.foreground, Some(WindowId(128)));
+        assert_eq!(latest.desktop_generation, 7);
         apply(&mut world, latest);
         assert_eq!(world.revision, leading_revision + 1);
         assert_eq!(world.current_workspace(), WorkspaceId(0));

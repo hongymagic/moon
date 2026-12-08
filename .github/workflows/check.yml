@@ -109,6 +109,8 @@ jobs:
       # Keep the static CRT setting on target code, away from host proc macros.
       - run: cargo clippy --workspace --all-targets --target $env:WINDOWS_TARGET --locked -- -D warnings
       - run: cargo test --workspace --target $env:WINDOWS_TARGET --locked
+      - name: Verify native pointer hook during gameplay and desktop return
+        run: cargo test --locked --target $env:WINDOWS_TARGET -p moon-win --lib hooks::tests::pointer_tracking_stops_during_gameplay_and_recovers_on_return -- --ignored --exact
       - name: Build release applications
         id: release_apps
         run: cargo build --workspace --release --target $env:WINDOWS_TARGET --locked
@@ -130,6 +132,9 @@ jobs:
         if: ${{ !cancelled() && steps.release_apps.outcome == 'success' }}
         shell: powershell
         run: ./scripts/game-mode-integration.ps1 -BuildDirectory "$PWD/target/$env:WINDOWS_TARGET/release" -ReportPath "$PWD/target/game-mode-results.json" -AllowBackgroundDesktop:($env:WINDOWS_TARGET -eq 'aarch64-pc-windows-msvc')
+      - name: Verify password panels and native broker workspace behavior
+        shell: pwsh
+        run: ./scripts/prompt-integration.ps1 -BuildDirectory "$PWD/target/$env:WINDOWS_TARGET/release" -ReportPath "$PWD/target/prompt-integration-results.json" -AllowBackgroundDesktop:($env:WINDOWS_TARGET -eq 'aarch64-pc-windows-msvc')
       - name: Pre-existing window workspace assignments
         if: ${{ !cancelled() && steps.release_apps.outcome == 'success' }}
         shell: powershell
@@ -195,6 +200,7 @@ jobs:
             target/integration-results.json
             target/startup-assignment-results.json
             target/game-mode-results.json
+            target/prompt-integration-results.json
             target/carousel-integration-results.json
             target/carousel-integration-results.json.failure.json
             target/integration-logs/

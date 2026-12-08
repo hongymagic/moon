@@ -40,6 +40,8 @@ enum Intake {
 struct Daemon {
     options: Options,
     world: World,
+    prompt_origin: Option<moon_core::ids::MonitorId>,
+    owned_dialogs: BTreeSet<WindowId>,
     gaming: crate::gaming::Tracker,
     input_changed: Instant,
     journal: Journal,
@@ -72,6 +74,8 @@ struct Daemon {
     dispatch_latencies: VecDeque<u64>,
     ready_us: u128,
     session_suspended: bool,
+    desktop_generation: u64,
+    desktop_opened: Instant,
     undo: moon_core::desktop::LayoutUndo,
     undo_births: BTreeMap<WindowId, u64>,
 }
@@ -107,9 +111,38 @@ fn handoff_may_focus(
     focus: WindowId,
     is_desktop_or_arriving: impl FnOnce(WindowId) -> bool,
 ) -> bool {
-    foreground == original
-        || foreground == Some(focus)
-        || foreground.is_none_or(is_desktop_or_arriving)
+    foreground.is_some_and(|id| Some(id) == original || id == focus || is_desktop_or_arriving(id))
+}
+
+fn foreground_is_prompt() -> bool {
+    platform::foreground().is_some_and(|id| platform::native_prompt(id).is_some())
+}
+
+fn is_lifecycle_command(command: &moon_core::command::Command) -> bool {
+    use moon_core::command::Command;
+    matches!(command, Command::Exit | Command::Restore | Command::Restart)
+}
+
+fn accepts_desktop_request(
+    config: &moon_core::config::Config,
+    action: &moon_core::protocol::RequestAction,
+    active: bool,
+    received: Instant,
+    opened: Instant,
+) -> bool {
+    use moon_core::protocol::RequestAction;
+    if active && received >= opened {
+        return true;
+    }
+    match action {
+        RequestAction::Query { .. }
+        | RequestAction::Subscribe {}
+        | RequestAction::Lifecycle { .. } => true,
+        RequestAction::Command { commands, .. } => commands.iter().all(|text| {
+            config.commands(text).is_ok_and(|expanded| expanded.iter().all(is_lifecycle_command))
+        }),
+        _ => false,
+    }
 }
 
 fn check_close_foreground(id: WindowId, foreground: Option<WindowId>) -> Result<()> {
@@ -278,6 +311,9 @@ pub fn run(options: Options) -> Result<()> {
                     bail!(
                         "cannot resume window {id} with this process token; use the signed UIAccess installation"
                     );
+                } else if platform::native_prompt(id).is_some() {
+                    original.release_prompt()?;
+                    stale.push(id);
                 }
             }
             for id in stale {
@@ -309,9 +345,12 @@ pub fn run(options: Options) -> Result<()> {
     let mut gaming = crate::gaming::Tracker::default();
     gaming.resume(&world.games, record.game_overrides.clone());
     let foreground = platform::foreground();
-    world.native_fullscreen = platform::fullscreen_at(foreground)?;
-    world.games =
-        gaming.observe(&world, foreground, world.native_fullscreen, options.only.as_deref(), false);
+    let native = platform::fullscreen_at(foreground).unwrap_or(None);
+    world.fullscreen_presenters =
+        platform::fullscreen_presenters(&world.monitors, foreground, native);
+    world.native_fullscreen =
+        native.filter(|(id, m)| world.fullscreen_presenters.get(m) == Some(id));
+    world.games = gaming.observe(&world, foreground, native, options.only.as_deref(), false);
     record.world = serde_json::to_value(&world)?;
     record.app_workspaces = world.app_workspaces.clone();
     // A successor may publish ownership only once its replacement watcher exists.
@@ -365,16 +404,26 @@ pub fn run(options: Options) -> Result<()> {
         });
     }
     let config_modified = modified(&config_path(&options));
+    let desktop_generation = hook.desktop().generation();
     let mut daemon = Daemon {
         options,
         world,
+        prompt_origin: foreground
+            .filter(|&id| platform::native_prompt(id).is_none())
+            .and_then(platform::window_monitor),
+        owned_dialogs: record
+            .windows
+            .values()
+            .filter(|w| w.dialog_owner.is_some())
+            .map(|w| w.id)
+            .collect(),
         gaming,
         input_changed: started,
         journal: record,
         journal_writer: Some(journal_writer),
         path,
         applied: BTreeMap::new(),
-        handoff: Handoff::start(main)?,
+        handoff: Handoff::start(main, hook.desktop().clone())?,
         handoff_focus: None,
         handoff_foreground: None,
         handoff_error: None,
@@ -399,7 +448,9 @@ pub fn run(options: Options) -> Result<()> {
         key_latencies: VecDeque::new(),
         dispatch_latencies: VecDeque::new(),
         ready_us: 0,
-        session_suspended: !platform::session_interactive().unwrap_or(false),
+        session_suspended: !desktop_generation.is_multiple_of(2),
+        desktop_generation,
+        desktop_opened: started,
         undo: moon_core::desktop::LayoutUndo::default(),
         undo_births: BTreeMap::new(),
     };
@@ -407,7 +458,9 @@ pub fn run(options: Options) -> Result<()> {
         daemon.sync_native_fullscreen()?;
         daemon.adopt_existing(true)?;
         daemon.refresh_surfaces()?;
-        daemon.commands(daemon.world.config.hooks.startup.clone())?;
+        if daemon.desktop_active() {
+            daemon.commands(daemon.world.config.hooks.startup.clone())?;
+        }
         daemon.ready_us = started.elapsed().as_micros();
         println!(
             "moon ready: {} windows, {} monitors; emergency Ctrl+Alt+Shift+F12",
@@ -435,19 +488,26 @@ pub fn run(options: Options) -> Result<()> {
             for input in pending.take().into_iter().chain(rx.try_iter()).take(4096) {
                 match input {
                     Intake::Platform(PlatformEvent::Window { kind, id }) => {
-                        changed.push((id, kind));
+                        if daemon.desktop_active() {
+                            changed.push((id, kind));
+                        }
                     }
                     Intake::Platform(PlatformEvent::Commands {
                         commands,
                         received,
                         foreground,
+                        desktop_generation,
                     }) => {
-                        let shortcut = Shortcut { commands, received, foreground };
+                        if daemon.hooks.desktop().current() != Some(desktop_generation) {
+                            continue;
+                        }
+                        let shortcut =
+                            Shortcut { commands, received, foreground, desktop_generation };
                         if workspace_shortcuts::is_absolute_workspace(
                             &daemon.world.config,
                             &shortcut.commands,
                         ) {
-                            if !daemon.session_suspended && !daemon.world.paused {
+                            if daemon.desktop_active() && !daemon.world.paused {
                                 daemon.workspace_shortcuts.submit(shortcut);
                                 if !workspace_received {
                                     // Start promptly; later targets in this drain
@@ -463,6 +523,9 @@ pub fn run(options: Options) -> Result<()> {
                         }
                     }
                     Intake::Platform(PlatformEvent::EmergencyRestore) => {
+                        if !daemon.desktop_active() {
+                            continue;
+                        }
                         daemon.workspace_shortcuts.clear();
                         daemon.quit = true;
                         break;
@@ -470,34 +533,33 @@ pub fn run(options: Options) -> Result<()> {
                     Intake::Platform(PlatformEvent::HookError(error)) => {
                         daemon.error = Some(error);
                     }
-                    Intake::Platform(PlatformEvent::System(event)) => {
-                        if matches!(
-                            event,
-                            SystemEvent::SessionLocked
-                                | SystemEvent::Suspended
-                                | SystemEvent::SessionEnding
-                        ) {
-                            daemon.workspace_shortcuts.clear();
+                    Intake::Platform(PlatformEvent::DesktopBoundary { event, generation }) => {
+                        changed.clear();
+                        if let Err(error) = daemon.desktop_boundary(event, generation) {
+                            daemon.report(error);
                         }
+                    }
+                    Intake::Platform(PlatformEvent::System(event)) => {
                         if let Err(error) = daemon.system_event(event) {
                             daemon.report(error);
                         }
-                        if daemon.session_suspended || daemon.quit {
-                            daemon.workspace_shortcuts.clear();
-                        }
                     }
-                    Intake::Platform(PlatformEvent::PointerMoved) => {
+                    Intake::Platform(PlatformEvent::PointerMoved { desktop_generation }) => {
+                        if daemon.hooks.desktop().current() != Some(desktop_generation) {
+                            continue;
+                        }
                         if daemon.world.config.focus_follows_cursor {
                             daemon.flush_workspace_shortcut(&mut changed, true);
                         }
                         let point = daemon.hooks.take_pointer();
-                        if !daemon.session_suspended
+                        if daemon.desktop_active()
                             && daemon.world.games.foreground.is_none()
                             && daemon.world.config.focus_follows_cursor
                             && let Some(id) = platform::window_at_point(point)
                             && !daemon.world.game_protected(id)
                             && daemon.world.windows.contains_key(&id)
                             && daemon.world.focused != Some(id)
+                            && !foreground_is_prompt()
                             && let Err(error) =
                                 daemon.commit(Event::WindowFocused(id), "pointer-focus")
                         {
@@ -523,13 +585,15 @@ pub fn run(options: Options) -> Result<()> {
             daemon.flush_workspace_shortcut(&mut changed, false);
             daemon.advance_handoff();
             let handoff_pending = daemon.handoff_pending();
-            if let Err(error) = daemon.carousel.tick_handoff(handoff_pending) {
+            if !daemon.desktop_active() {
+                daemon.carousel.suspend();
+            } else if let Err(error) = daemon.carousel.tick_handoff(handoff_pending) {
                 daemon.carousel.cancel();
                 daemon.report(error.into());
             }
             daemon.measure_placement();
             let clicks = daemon.surfaces.as_ref().map(Surfaces::drain_commands).unwrap_or_default();
-            if !clicks.is_empty() {
+            if !clicks.is_empty() && daemon.desktop_active() {
                 daemon.flush_workspace_shortcut(&mut changed, true);
                 if let Err(error) = daemon.commands(clicks) {
                     daemon.report(error);
@@ -602,12 +666,25 @@ pub fn run(options: Options) -> Result<()> {
 }
 
 impl Daemon {
+    fn desktop_active(&self) -> bool {
+        !self.session_suspended && self.hooks.desktop().current().is_some()
+    }
     fn dispatch_shortcut(&mut self, shortcut: Shortcut) {
-        if self.session_suspended {
+        if !self.desktop_active()
+            || self.hooks.desktop().current() != Some(shortcut.desktop_generation)
+        {
+            return;
+        }
+        let foreground = platform::foreground();
+        if foreground.is_some_and(|id| self.hooks.credential_prompt_foreground() == Some(id))
+            || foreground != shortcut.foreground
+                && foreground.is_some_and(|id| {
+                    platform::foreground_keys(id) != platform::ForegroundKeys::Bindings
+                })
+        {
             return;
         }
         if !self.world.games.sessions.is_empty() || shortcut.received < self.input_changed {
-            let foreground = platform::foreground();
             if foreground != shortcut.foreground {
                 return;
             }
@@ -635,7 +712,7 @@ impl Daemon {
         }
     }
     fn flush_workspace_shortcut(&mut self, changed: &mut Vec<(WindowId, u32)>, boundary: bool) {
-        if self.session_suspended || self.world.paused || self.quit {
+        if !self.desktop_active() || self.world.paused || self.quit {
             self.workspace_shortcuts.clear();
             return;
         }
@@ -679,6 +756,9 @@ impl Daemon {
         let mut changed = false;
         let kind = if startup { "adopt" } else { "discover" };
         for id in platform::enumerate_window_ids()? {
+            if platform::modal_owner(id).is_some() {
+                self.owned_dialogs.insert(id);
+            }
             if next.windows.contains_key(&id) || !platform::is_manageable(id) {
                 continue;
             }
@@ -744,7 +824,7 @@ impl Daemon {
         self.error = Some(format!("{error:#}"));
     }
     fn refresh_surfaces(&mut self) -> Result<()> {
-        if !self.session_suspended
+        if self.desktop_active()
             && let Some(surfaces) = &mut self.surfaces
         {
             surfaces.update(&self.world, &self.values, self.error.as_deref())?;
@@ -838,6 +918,7 @@ impl Daemon {
                     process_id: window.info.process_id,
                     process_birth: runtime::process_birth(window.info.process_id)?,
                     rect: window.original_rect,
+                    dialog_owner: None,
                     native: Some(platform::capture_placement(id)?),
                 };
                 if platform::process_id(id) != original.process_id {
@@ -849,7 +930,8 @@ impl Daemon {
         let previous_originals = record.windows.len();
         record.windows.retain(|id, original| {
             transition.world.windows.contains_key(id)
-                || platform::process_id(*id) == original.process_id
+                || (platform::process_id(*id) == original.process_id
+                    && !(kind == "native-prompt" && self.world.windows.contains_key(id)))
         });
         let writer = self.journal_writer.as_ref().expect("writer exists until shutdown");
         writer.submit(record.clone())?;
@@ -861,7 +943,13 @@ impl Daemon {
         let journal_us = journal_started.elapsed().as_micros();
         let animated = if carousel.is_empty() {
             // Unrelated native echo events must not cut short an active transition.
-            if self.carousel.is_active()
+            if self.carousel.is_active() && matches!(kind, "gaming" | "native-fullscreen") {
+                for monitor in &transition.world.monitors {
+                    if transition.world.presenting_on(monitor.id) {
+                        self.carousel.cancel_on(monitor.bounds);
+                    }
+                }
+            } else if self.carousel.is_active()
                 && (matches!(
                     kind,
                     "command"
@@ -869,15 +957,12 @@ impl Daemon {
                         | "pointer-focus"
                         | "config"
                         | "display"
-                        | "native-fullscreen"
                         | "visibility"
                         | "stale-window"
                         | "destroy"
                         | "create"
                 ) || self.world.plan().placements != transition.plan.placements
                     || transition.world.paused
-                    || transition.world.native_fullscreen.is_some()
-                    || kind == "gaming"
                     || transition.plan.control.is_some())
             {
                 self.carousel.cancel();
@@ -912,18 +997,29 @@ impl Daemon {
             self.undo_births.clear();
         }
         let workspace_changed = self.world.active != transition.world.active;
+        let owner_moved = !self.owned_dialogs.is_empty()
+            && self.world.windows.iter().any(|(id, old)| {
+                transition.world.windows.get(id).is_none_or(|new| {
+                    new.workspace != old.workspace || new.info.monitor != old.info.monitor
+                })
+            });
         self.world = transition.world;
         let apply_started = Instant::now();
+        if workspace_changed || owner_moved {
+            self.sync_owned_dialogs(true)?;
+        }
         if let Err(error) = self.apply(transition.plan, kind == "command", workspace_changed) {
             self.carousel.cancel();
             return Err(error);
         }
-        if animated && let Err(error) = self.carousel.animate() {
+        if !self.desktop_active() {
+            self.carousel.suspend();
+        } else if animated && let Err(error) = self.carousel.animate() {
             self.carousel.cancel();
             self.report(error.into());
         }
         let apply_us = apply_started.elapsed().as_micros();
-        if !self.session_suspended
+        if self.desktop_active()
             && self.world.games.foreground.is_none()
             && !matches!(kind, "gaming" | "discover")
             && self.world.config.cursor_jump
@@ -957,16 +1053,15 @@ impl Daemon {
         plan: &Plan,
         kind: &str,
     ) -> Vec<CarouselTransition> {
-        if self.session_suspended
+        if !self.desktop_active()
             || self.handoff.slow()
             || self.handoff_retry
             || self.world.paused
             || next.paused
             || !self.world.config.workspace_animation
             || !next.config.workspace_animation
-            || self.world.native_fullscreen.is_some()
-            || next.native_fullscreen.is_some()
             || !matches!(kind, "command" | "foreground" | "pointer-focus")
+            || foreground_is_prompt()
             || self.world.active == next.active
         {
             return Vec::new();
@@ -974,7 +1069,7 @@ impl Daemon {
         let previous = self.world.plan();
         let mut transitions = Vec::new();
         for monitor in &next.monitors {
-            if next.games.covers(monitor.id) || self.world.games.covers(monitor.id) {
+            if next.presenting_on(monitor.id) || self.world.presenting_on(monitor.id) {
                 continue;
             }
             let Some(old_monitor) = self.world.monitor(monitor.id) else { continue };
@@ -1052,8 +1147,11 @@ impl Daemon {
     }
     fn app_owns_frame(&self, id: WindowId) -> bool {
         self.world.game_protected(id)
-            || (self.world.native_fullscreen.is_some_and(|(native, _)| native == id)
-                && self.world.windows.get(&id).is_some_and(|w| !w.fullscreen))
+            || self
+                .world
+                .windows
+                .get(&id)
+                .is_some_and(|w| !w.fullscreen && self.world.is_native_presenter(id))
     }
     fn record_placement(&mut self, placement: Placement, result: Result<()>) {
         match result {
@@ -1094,7 +1192,9 @@ impl Daemon {
             if !self.owns_native_window(placement.id) {
                 continue;
             }
-            let result = platform::place(placement.id, placement.rect);
+            let result = platform::place_if(placement.id, placement.rect, || {
+                self.desktop_active() && self.owns_native_window(placement.id)
+            });
             let was_hidden = self.applied.get(&placement.id).is_some_and(|p| !p.visible);
             if cloaked || was_hidden {
                 incoming.push((placement, cloaked, result));
@@ -1107,7 +1207,8 @@ impl Daemon {
         // monitor. One shared budget keeps a hung or size-constrained app from
         // delaying every other window or holding up subsequent shortcuts.
         let until = Instant::now() + Duration::from_millis(32);
-        while Instant::now() < until
+        while self.desktop_active()
+            && Instant::now() < until
             && incoming.iter().any(|(p, _, positioned)| {
                 positioned.is_ok()
                     && platform::window_rect(p.id).is_ok_and(|r| !frames_match(r, p.rect))
@@ -1120,7 +1221,10 @@ impl Daemon {
                 continue;
             }
             let result = if cloaked {
-                platform::set_hidden(placement.id, false).and(positioned)
+                platform::set_hidden_if(placement.id, false, || {
+                    self.desktop_active() && self.owns_native_window(placement.id)
+                })
+                .and(positioned)
             } else {
                 positioned
             };
@@ -1128,21 +1232,30 @@ impl Daemon {
         }
         for placement in outgoing {
             if self.owns_native_window(placement.id) {
-                let result = platform::set_hidden(placement.id, true).map(|_| ());
+                let result = platform::set_hidden_if(placement.id, true, || {
+                    self.desktop_active() && self.owns_native_window(placement.id)
+                })
+                .map(|_| ());
                 self.record_placement(placement, result.map_err(Into::into));
             }
         }
     }
     fn focus_native(&mut self, focus: Option<WindowId>) {
+        if !self.desktop_active() {
+            return;
+        }
         if let Some(id) = focus
             && self.world.games.foreground.is_none()
             && !self.world.game_protected(id)
             && self.owns_native_window(id)
             && platform::foreground() != Some(id)
             && !platform::is_minimized(id)
+            && platform::window_enabled(id)
             && platform::window_on_current_virtual_desktop(id).unwrap_or(false)
             && self.world.windows.get(&id).is_some_and(|window| !window.suspended)
-            && platform::focus(id).is_err()
+            && !self.prompt_holds_focus()
+            && platform::focus_if(id, || self.desktop_active() && !self.prompt_holds_focus())
+                .is_err()
         {
             // Windows may keep the foreground even between ordinary applications.
             // This is diagnostic history, not an error a config reload can fix.
@@ -1151,6 +1264,148 @@ impl Daemon {
     }
     fn handoff_pending(&self) -> bool {
         self.handoff.pending.as_ref().is_some_and(|targets| !targets.is_empty())
+    }
+
+    fn prompt_holds_focus(&self) -> bool {
+        let Some(id) = platform::foreground() else { return false };
+        match platform::native_prompt(id) {
+            Some(platform::NativePrompt::OwnedDialog) => platform::modal_owner(id)
+                .and_then(|owner| self.managed_dialog_owner(owner))
+                .and_then(|owner| self.world.windows.get(&owner))
+                .is_none_or(|w| self.world.workspace_visible(w.workspace)),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    fn sync_owned_dialogs(&mut self, align_to_owner: bool) -> Result<()> {
+        if !self.desktop_active() {
+            return Ok(());
+        }
+        for id in self.owned_dialogs.iter().copied().collect::<Vec<_>>() {
+            if let Some(owner) = platform::modal_owner(id) {
+                self.sync_owned_dialog(id, owner, align_to_owner)?;
+            } else {
+                if self.journal.windows.get(&id).is_some_and(|w| w.dialog_owner.is_some()) {
+                    self.restore_owned_dialog(id)?;
+                }
+                self.owned_dialogs.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    fn managed_dialog_owner(&self, mut owner: WindowId) -> Option<WindowId> {
+        // A modal may itself own a modal. Keep the closest managed ancestor.
+        for _ in 0..32 {
+            if self.world.windows.contains_key(&owner) && self.owns_native_window(owner) {
+                return Some(owner);
+            }
+            owner = platform::window_owner(owner)?;
+        }
+        None
+    }
+
+    fn restore_owned_dialog(&mut self, id: WindowId) -> Result<()> {
+        let original = &self.journal.windows[&id];
+        if platform::process_id(id) == original.process_id
+            && runtime::process_matches(original.process_id, original.process_birth)?
+        {
+            original.release_prompt()?;
+        }
+        self.journal.windows.remove(&id);
+        self.journal_writer.as_ref().expect("running journal").submit(self.journal.clone())
+    }
+
+    fn sync_owned_dialog(
+        &mut self,
+        id: WindowId,
+        owner: WindowId,
+        align_to_owner: bool,
+    ) -> Result<()> {
+        let process_id = platform::process_id(id);
+        let parked = if let Some(prior) =
+            self.journal.windows.get(&id).filter(|w| w.dialog_owner.is_some())
+        {
+            if prior.process_id != process_id
+                || !runtime::process_matches(process_id, prior.process_birth)?
+            {
+                self.journal.windows.remove(&id);
+                false
+            } else if prior.dialog_owner != Some(owner) {
+                self.restore_owned_dialog(id)?;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        let managed_owner = self.managed_dialog_owner(owner);
+        let hidden_owner = managed_owner
+            .is_some_and(|id| !self.world.workspace_visible(self.world.windows[&id].workspace));
+        if !hidden_owner {
+            if parked {
+                self.restore_owned_dialog(id)?;
+            }
+            if (parked || align_to_owner)
+                && !platform::is_hidden_by_app(id)
+                && !platform::is_minimized(id)
+                && let Some(parent_id) = managed_owner
+                && let Some(parent) = self.world.windows.get(&parent_id)
+                && let Some(monitor) =
+                    self.world.monitor(self.world.workspaces[parent.workspace.index()].monitor)
+                && platform::window_monitor(id).is_some_and(|current| current != monitor.id)
+                && platform::window_on_current_virtual_desktop(parent_id).unwrap_or(false)
+            {
+                platform::center_dialog(id, monitor, || {
+                    self.desktop_active()
+                        && platform::process_id(id) == process_id
+                        && platform::modal_owner(id) == Some(owner)
+                })?;
+            }
+            return Ok(());
+        }
+        // The shell normally cloaks the entire owner group. The compatibility
+        // fallback parks only the owner, and a separate modal can remain visible.
+        if platform::is_minimized(id)
+            || platform::is_hidden_by_app(id)
+            || platform::cloaked(id).unwrap_or(1) != 0
+            || !managed_owner
+                .is_some_and(|id| platform::window_on_current_virtual_desktop(id).unwrap_or(false))
+        {
+            return Ok(());
+        }
+        let rect = platform::window_rect(id)?;
+        if rect.x <= -30_000 && rect.y <= -30_000 {
+            return Ok(());
+        }
+        if !platform::can_manage_process(process_id) {
+            return Ok(());
+        }
+        if !parked {
+            let original = OriginalWindow {
+                id,
+                process_id,
+                process_birth: runtime::process_birth(process_id)?,
+                rect,
+                dialog_owner: Some(owner),
+                native: Some(platform::capture_placement(id)?),
+            };
+            let mut record = self.journal.clone();
+            record.windows.insert(id, original);
+            let writer = self.journal_writer.as_ref().expect("running journal");
+            writer.submit(record.clone())?;
+            writer.flush()?;
+            self.journal = record;
+        }
+        if self.desktop_active()
+            && platform::process_id(id) == process_id
+            && platform::modal_owner(id) == Some(owner)
+        {
+            platform::move_dialog(id, -32_000, -32_000)?;
+        }
+        Ok(())
     }
     fn submit_handoff(&mut self, placements: Vec<Placement>, focus: Option<WindowId>) {
         let mut targets = Vec::new();
@@ -1200,6 +1455,9 @@ impl Daemon {
         }
     }
     fn advance_handoff(&mut self) {
+        if !self.desktop_active() {
+            return;
+        }
         let Some(result) = self.handoff.completion() else { return };
         let targets = self.handoff.pending.take().unwrap_or_default();
         let applied =
@@ -1276,7 +1534,7 @@ impl Daemon {
         require_foreground_for_close: bool,
         workspace_changed: bool,
     ) -> Result<()> {
-        if !self.session_suspended {
+        if self.desktop_active() {
             let live: BTreeSet<_> = plan.placements.iter().map(|p| p.id).collect();
             self.applied.retain(|id, _| live.contains(id));
             self.placement_started.retain(|id, _| live.contains(id));
@@ -1296,15 +1554,23 @@ impl Daemon {
                 if require_foreground_for_close {
                     check_close_foreground(id, platform::foreground())?;
                 }
-                if self.owns_native_window(id) {
+                if self.desktop_active() && self.owns_native_window(id) {
                     platform::close(id)?;
                 }
             }
             for command in plan.launch {
+                if !self.desktop_active() {
+                    break;
+                }
                 runtime::shell_launch(&command)?;
             }
         }
         if let Some(control) = plan.control {
+            if !self.desktop_active()
+                && !matches!(control, Control::Restore | Control::Restart | Control::Exit)
+            {
+                bail!("Windows session is suspended");
+            }
             match control {
                 Control::Exit | Control::Restore => self.quit = true,
                 Control::Restart => {
@@ -1346,6 +1612,9 @@ impl Daemon {
         let mut pending: Option<(world::Transition, Instant)> = None;
         for text in commands {
             if text == "open-config" {
+                if !self.desktop_active() {
+                    bail!("Windows session is suspended");
+                }
                 self.flush_resizes(&mut pending)?;
                 let path = config_path(&self.options);
                 if !path.exists() {
@@ -1371,6 +1640,9 @@ impl Daemon {
                 }
             };
             for command in commands {
+                if !self.desktop_active() && !is_lifecycle_command(&command) {
+                    bail!("Windows session is suspended");
+                }
                 if command == Command::Undo {
                     self.flush_resizes(&mut pending)?;
                     self.undo_layout()?;
@@ -1434,8 +1706,11 @@ impl Daemon {
         };
         let mut transition = transition;
         let foreground = platform::foreground();
-        let native = platform::fullscreen_at(foreground)?;
-        transition.world.native_fullscreen = native;
+        let native = platform::fullscreen_at(foreground).unwrap_or(None);
+        transition.world.fullscreen_presenters =
+            platform::fullscreen_presenters(&transition.world.monitors, foreground, native);
+        transition.world.native_fullscreen =
+            native.filter(|(id, m)| transition.world.fullscreen_presenters.get(m) == Some(id));
         self.gaming.desktop = None;
         transition.world.games = self.gaming.observe(
             &transition.world,
@@ -1482,9 +1757,22 @@ impl Daemon {
         // A destroy notification can arrive while the HWND is still valid.
         // Retire the tile before querying its visibility or window metadata.
         if kind == 0x8001 || !platform::is_window(id) {
+            self.owned_dialogs.remove(&id);
             self.gaming.forget(id);
             if self.world.windows.contains_key(&id) {
                 self.commit(Event::WindowRemoved(id), "destroy")?;
+            } else if self.world.is_native_presenter(id) {
+                let mut presenters = self.world.fullscreen_presenters.clone();
+                presenters.retain(|_, presenter| *presenter != id);
+                let native = self.world.native_fullscreen.filter(|(window, _)| *window != id);
+                self.commit(
+                    Event::NativeFullscreen {
+                        foreground: native,
+                        presenters,
+                        games: self.world.games.clone(),
+                    },
+                    "native-fullscreen",
+                )?;
             }
             self.journal.windows.remove(&id);
             if self.world.games.sessions.contains_key(&id) {
@@ -1511,6 +1799,18 @@ impl Daemon {
         if self.world.windows.contains_key(&id) && !self.owns_native_window(id) {
             self.commit(Event::WindowRemoved(id), "stale-window")?;
         }
+        if matches!(kind, 3 | 0x8002)
+            && self.world.windows.contains_key(&id)
+            && platform::native_prompt(id).is_some()
+            && let Some(original) = self.journal.windows.get(&id)
+            && runtime::process_matches(original.process_id, original.process_birth)?
+        {
+            // A window can become modal after creation. Retire Moon's placement
+            // before accepting the activation, which could otherwise switch pages.
+            original.release_prompt()?;
+            self.applied.remove(&id);
+            self.commit(Event::WindowRemoved(id), "native-prompt")?;
+        }
         if kind == 0x800b
             && self
                 .handoff
@@ -1528,15 +1828,79 @@ impl Daemon {
             return Ok(());
         }
         let foreground = platform::foreground();
-        if kind == 3 || self.world.games.sessions.contains_key(&id) || foreground == Some(id) {
+        if matches!(kind, 3 | 0x8002 | 0x800b)
+            && self.desktop_active()
+            && let Some(owner) = platform::modal_owner(id)
+        {
+            self.owned_dialogs.insert(id);
+            self.sync_owned_dialog(id, owner, kind != 0x800b)?;
+        }
+        if matches!(kind, 3 | 0x8002) && foreground == Some(id) {
+            match platform::native_prompt(id) {
+                Some(role) => {
+                    if matches!(
+                        role,
+                        platform::NativePrompt::PasswordPanel | platform::NativePrompt::System
+                    ) {
+                        self.workspace_shortcuts.clear();
+                        self.input_changed = Instant::now();
+                    }
+                    // An external panel keeps native focus for its whole interaction,
+                    // including a broker opened by the panel and native dismissal.
+                    self.carousel.cancel();
+                    if role != platform::NativePrompt::OwnedDialog || self.prompt_holds_focus() {
+                        self.handoff_focus = None;
+                    }
+                    if role == platform::NativePrompt::PasswordPanel
+                        && self.in_scope("1Password")
+                        && self.desktop_active()
+                        && let Some(monitor) = platform::window_owner(id)
+                            .and_then(|owner| self.managed_dialog_owner(owner))
+                            .and_then(|owner| self.world.windows.get(&owner))
+                            .filter(|w| self.world.workspace_visible(w.workspace))
+                            .map(|w| self.world.workspaces[w.workspace.index()].monitor)
+                            .or(self.prompt_origin)
+                            .and_then(|monitor| self.world.monitor(monitor))
+                            .or_else(|| self.world.monitor(self.world.active_monitor))
+                    {
+                        platform::align_password_panel(id, monitor)?;
+                    }
+                }
+                None if kind == 3 => {
+                    self.prompt_origin = if platform::is_desktop_window(id) {
+                        Some(self.world.active_monitor)
+                    } else {
+                        platform::window_monitor(id)
+                    };
+                }
+                None => {}
+            }
+        } else if kind == 3
+            && foreground.is_some_and(|current| platform::native_prompt(current).is_some())
+            && let Some(window) = self.world.windows.get(&id)
+            && self.world.workspace_visible(window.workspace)
+            && self.owns_native_window(id)
+        {
+            // An invoker and its panel can both gain focus before the pump drains
+            // their ordered notifications. Use the prior visible window's monitor
+            // as context only; never replay its stale focus or switch workspaces.
+            self.prompt_origin = Some(self.world.workspaces[window.workspace.index()].monitor);
+        }
+        if kind == 3
+            || self.world.games.sessions.contains_key(&id)
+            || foreground == Some(id)
+            || self.world.is_native_presenter(id)
+        {
             // When the last window leaves, Windows can give the desktop focus.
             // That is the expected destination of an empty-page animation.
             if kind == 3
                 && foreground == Some(id)
                 && !self.world.windows.contains_key(&id)
                 && !(self.world.focused.is_none() && platform::is_desktop_window(id))
+                && let Some(monitor) =
+                    platform::window_monitor(id).and_then(|m| self.world.monitor(m))
             {
-                self.carousel.cancel();
+                self.carousel.cancel_on(monitor.bounds);
             }
             self.sync_native_fullscreen()?;
         }
@@ -1607,6 +1971,10 @@ impl Daemon {
         Ok(())
     }
     fn flush_windows(&mut self, changed: &mut Vec<(WindowId, u32)>) {
+        if !self.desktop_active() {
+            changed.clear();
+            return;
+        }
         for (id, kind) in coalesced_window_events(changed) {
             if let Err(error) = self.window_event(id, kind) {
                 self.report(error);
@@ -1636,22 +2004,23 @@ impl Daemon {
     }
     fn maintain(&mut self) -> Result<()> {
         self.journal_writer.as_ref().expect("writer exists until shutdown").check()?;
-        if self.session_suspended {
-            if !platform::session_interactive().unwrap_or(false) {
-                return Ok(());
-            }
-            self.session_suspended = false;
-            self.carousel.cancel();
-            self.applied.clear();
-            self.reconcile_desktop()?;
-            return self.reapply_without_focus();
+        if !self.desktop_active() {
+            return self.resume_desktop();
+        }
+        // WTS registration can be unavailable during startup. Check from the
+        // existing maintenance timer, never inside a keyboard callback.
+        if !platform::session_interactive().unwrap_or(false) {
+            let generation = self.hooks.desktop().invalidate();
+            return self.desktop_boundary(SystemEvent::Suspended, generation);
         }
         self.reconcile_desktop()
     }
     fn reconcile_desktop(&mut self) -> Result<()> {
+        self.sync_owned_dialogs(false)?;
         if self.handoff_retry && !self.world.paused {
             if !self.handoff.is_running() {
-                self.handoff = Handoff::start(runtime::message_thread())?;
+                self.handoff =
+                    Handoff::start(runtime::message_thread(), self.hooks.desktop().clone())?;
             }
             let plan = self.world.plan();
             self.submit_handoff(plan.placements, self.handoff_focus);
@@ -1718,7 +2087,9 @@ impl Daemon {
                             )?;
                             self.refusals.remove(&placement.id);
                         } else {
-                            platform::place(placement.id, target)?;
+                            platform::place_if(placement.id, target, || {
+                                self.desktop_active() && self.owns_native_window(placement.id)
+                            })?;
                             self.placement_started.insert(placement.id, Instant::now());
                         }
                     } else {
@@ -1780,9 +2151,6 @@ impl Daemon {
             &games,
             self.world.config.gaming.pass_every_key,
         ))?;
-        if games != self.world.games {
-            self.commit(Event::GamesChanged(games), "gaming")?;
-        }
         if let Some((_, monitor)) = native
             && self.world.monitor(monitor).is_none()
         {
@@ -1796,75 +2164,100 @@ impl Daemon {
                 return Ok(());
             }
         }
-        if native != self.world.native_fullscreen {
-            self.commit(Event::NativeFullscreen(native), "native-fullscreen")?;
+        let presenters = platform::fullscreen_presenters(&self.world.monitors, foreground, native);
+        let native = native.filter(|(id, m)| presenters.get(m) == Some(id));
+        if native != self.world.native_fullscreen || presenters != self.world.fullscreen_presenters
+        {
+            // Apply updated input and display ownership together. Applying the
+            // old game policy between these changes can retile a new presenter.
+            self.commit(
+                Event::NativeFullscreen { foreground: native, presenters, games },
+                "native-fullscreen",
+            )?;
+        } else if games != self.world.games {
+            self.commit(Event::GamesChanged(games), "gaming")?;
+        }
+        Ok(())
+    }
+    fn desktop_boundary(&mut self, event: SystemEvent, generation: u64) -> Result<()> {
+        if self.hooks.desktop().generation() != generation
+            && !matches!(event, SystemEvent::SessionEnding)
+        {
+            return Ok(());
+        }
+        // Retire the old input sequence even when both WinEvents arrive after
+        // the user has already returned to Default.
+        self.session_suspended = true;
+        self.desktop_generation = generation;
+        self.prompt_origin = None;
+        // Also clear a coalesced pointer move when maintenance discovered a lost notification.
+        self.hooks.take_pointer();
+        self.workspace_shortcuts.clear();
+        self.pending_input.clear();
+        self.handoff.cancel();
+        self.handoff_focus = None;
+        self.handoff_foreground = None;
+        self.handoff_retry = false;
+        self.carousel.suspend();
+        if let Some(surfaces) = &mut self.surfaces {
+            surfaces.hide_bars();
+            surfaces.drain_commands();
+        }
+        if matches!(event, SystemEvent::SessionEnding) {
+            self.quit = true;
+            return Ok(());
+        }
+        self.hooks.set_game_input(hooks::GameInput { playing: true, ..Default::default() })?;
+        if matches!(
+            event,
+            SystemEvent::SessionUnlocked | SystemEvent::Resumed | SystemEvent::DesktopChanged
+        ) {
+            self.carousel.invalidate_display_rates();
+            self.resume_desktop()?;
+        }
+        Ok(())
+    }
+    fn resume_desktop(&mut self) -> Result<()> {
+        let desktop = self.hooks.desktop();
+        if desktop.generation() == self.desktop_generation
+            && platform::session_interactive().unwrap_or(false)
+            && desktop.resume(self.desktop_generation)
+        {
+            self.desktop_opened = Instant::now();
+            self.session_suspended = false;
+            self.applied.clear();
+            self.reconcile_desktop()?;
+            self.reapply_without_focus()?;
         }
         Ok(())
     }
     fn system_event(&mut self, event: SystemEvent) -> Result<()> {
-        if matches!(
-            event,
-            SystemEvent::DisplayChanged | SystemEvent::Resumed | SystemEvent::SessionUnlocked
-        ) {
-            self.carousel.invalidate_display_rates();
+        if let SystemEvent::GamePowerUnavailable(error) = event {
+            self.gaming.power_unavailable(error);
+            return Ok(());
         }
-        if let SystemEvent::GamePower(active) = event {
-            self.gaming.power = active;
-            if !self.session_suspended {
+        if let SystemEvent::GamePower { active, foreground, received } = event {
+            self.gaming.power_changed(active, foreground, received);
+            if self.desktop_active() {
                 self.sync_native_fullscreen()?;
             }
             return Ok(());
         }
-        let rechecked_suspension = matches!(
-            event,
-            SystemEvent::SessionUnlocked | SystemEvent::Resumed | SystemEvent::DesktopChanged
-        )
-        .then(|| !platform::session_interactive().unwrap_or(false));
-        if matches!(
-            event,
-            SystemEvent::SessionLocked | SystemEvent::Suspended | SystemEvent::SessionEnding
-        ) || rechecked_suspension == Some(true)
-        {
-            self.hooks.set_game_input(hooks::GameInput { playing: true, ..Default::default() })?;
-            self.workspace_shortcuts.clear();
-            if self.handoff.pending.is_some() {
-                self.handoff.submit(Vec::new(), Vec::new());
-            }
-            self.handoff_focus = None;
-            self.handoff_retry = false;
-            self.carousel.suspend();
-            if let Some(surfaces) = &mut self.surfaces {
-                surfaces.hide_bars();
-            }
-        } else {
-            self.carousel.cancel();
+        if matches!(event, SystemEvent::DisplayChanged) {
+            self.carousel.invalidate_display_rates();
         }
-        match event {
-            SystemEvent::GamePower(_) => unreachable!(),
-            SystemEvent::SessionLocked | SystemEvent::Suspended => self.session_suspended = true,
-            SystemEvent::SessionEnding => self.quit = true,
-            SystemEvent::SessionUnlocked
-            | SystemEvent::Resumed
-            | SystemEvent::DesktopChanged
-            | SystemEvent::DisplayChanged
-            | SystemEvent::SettingsChanged
-            | SystemEvent::ShellRestarted => {
-                if let Some(suspended) = rechecked_suspension {
-                    self.session_suspended = suspended;
-                }
-                self.applied.clear();
-                if matches!(event, SystemEvent::ShellRestarted) {
-                    platform::invalidate_virtual_desktop_manager();
-                    if self.surfaces.is_some() {
-                        self.surfaces.take();
-                        self.surfaces = Some(Surfaces::new()?);
-                    }
-                }
-                if !self.session_suspended {
-                    self.reconcile_desktop()?;
-                    self.reapply_without_focus()?;
-                }
+        self.carousel.cancel();
+        self.applied.clear();
+        if matches!(event, SystemEvent::ShellRestarted) {
+            platform::invalidate_virtual_desktop_manager();
+            if self.surfaces.is_some() {
+                self.surfaces.take();
+                self.surfaces = Some(Surfaces::new()?);
             }
+        }
+        if self.desktop_active() {
+            self.reconcile_desktop()?;
+            self.reapply_without_focus()?;
         }
         Ok(())
     }
@@ -1876,6 +2269,15 @@ impl Daemon {
                 .map_err(anyhow::Error::msg)?;
             let focus = self.world.focused.filter(|&id| platform::foreground() == Some(id));
             parsed.check_focus(focus).map_err(anyhow::Error::msg)?;
+            if !accepts_desktop_request(
+                &self.world.config,
+                &parsed.action,
+                self.desktop_active(),
+                request.received,
+                self.desktop_opened,
+            ) {
+                bail!("Windows input desktop changed; retry after returning to your desktop");
+            }
             match parsed.action {
                 moon_core::protocol::RequestAction::Command { commands, .. } => {
                     self.commands(commands)?;
@@ -1932,7 +2334,8 @@ impl Daemon {
         Ok(match query {
             "world" => serde_json::to_value(&self.world)?,
             "games" => {
-                json!({"foreground": self.world.games.foreground, "sessions":self.world.games.sessions, "observed_foreground": self.gaming.observed_foreground})
+                json!({"foreground": self.world.games.foreground, "sessions":self.world.games.sessions, "observed_foreground": self.gaming.observed_foreground,
+                    "fullscreen_presenters": self.world.fullscreen_presenters, "detection": self.gaming.diagnostics()})
             }
             "windows" => serde_json::to_value(self.world.plan().placements)?,
             "monitors" => serde_json::to_value(&self.world.monitors)?,
@@ -1958,7 +2361,7 @@ impl Daemon {
             "undo" => serde_json::to_value(self.undo.status(&self.world, self.session_suspended))?,
             "transactions" => serde_json::to_value(&self.transactions)?,
             "stats" => {
-                json!({"process_id":process::id(),"executable":std::env::current_exe()?,"config_path":config_path(&self.options),"config_explicit":self.options.config.is_some(),"carousel_active":self.carousel.is_active(),"workspace_handoff":{"pending":self.handoff_pending(),"retry":self.handoff_retry,"last_duration_us":self.handoff.last_duration.as_micros(),"error":self.handoff_error},"session_suspended":self.session_suspended,"paused":self.world.paused,"token":platform::token_capabilities(process::id())?,"uptime_seconds":self.started.elapsed().as_secs_f64(),"ready_us":self.ready_us,"revision":self.world.revision,"managed_windows":self.world.windows.len(),"resources":runtime::resource_stats()?,"surface_pixel_bytes":self.surfaces.as_ref().map_or(0, Surfaces::surface_pixel_bytes),"renderer":self.surfaces.as_ref().map(Surfaces::diagnostics),"hooks":hooks::stats(),"key_to_placed_us":self.key_latencies,"key_to_dispatch_us":self.dispatch_latencies,"recent_transactions":self.transactions,"last_error":self.error,"last_focus_refusal":self.last_focus_refusal})
+                json!({"process_id":process::id(),"executable":std::env::current_exe()?,"config_path":config_path(&self.options),"config_explicit":self.options.config.is_some(),"carousel_active":self.carousel.is_active(),"workspace_handoff":{"pending":self.handoff_pending(),"retry":self.handoff_retry,"last_duration_us":self.handoff.last_duration.as_micros(),"error":self.handoff_error},"session_suspended":!self.desktop_active(),"input_desktop_generation":self.hooks.desktop().generation(),"credential_prompt_foreground":self.hooks.credential_prompt_foreground(),"paused":self.world.paused,"token":platform::token_capabilities(process::id())?,"uptime_seconds":self.started.elapsed().as_secs_f64(),"ready_us":self.ready_us,"revision":self.world.revision,"managed_windows":self.world.windows.len(),"resources":runtime::resource_stats()?,"surface_pixel_bytes":self.surfaces.as_ref().map_or(0, Surfaces::surface_pixel_bytes),"renderer":self.surfaces.as_ref().map(Surfaces::diagnostics),"hooks":hooks::stats(),"pointer_tracking_active":self.hooks.pointer_tracking_active(),"key_to_placed_us":self.key_latencies,"key_to_dispatch_us":self.dispatch_latencies,"recent_transactions":self.transactions,"last_error":self.error,"last_focus_refusal":self.last_focus_refusal})
             }
             _ => bail!("unknown query {query:?}"),
         })
@@ -1982,7 +2385,7 @@ impl Daemon {
         self.check_session_action()
     }
     fn check_session_action(&self) -> Result<()> {
-        if self.session_suspended || !platform::session_interactive().unwrap_or(false) {
+        if !self.desktop_active() || !platform::session_interactive().unwrap_or(false) {
             bail!("Windows session is suspended; try again after unlocking");
         }
         Ok(())
@@ -2275,6 +2678,27 @@ pub fn doctor(options: &Options, words: &[String]) -> Result<()> {
 
 #[cfg(test)]
 #[test]
+fn queued_desktop_edits_expire_but_queries_and_lifecycle_remain_available() {
+    use moon_core::protocol::{LifecycleAction, RequestAction};
+    let config = moon_core::config::Config::default();
+    let old = Instant::now();
+    let resumed = old + Duration::from_millis(2);
+    let edit =
+        RequestAction::Command { commands: vec!["workspace 2".into()], expected_focus: None };
+    for action in [
+        RequestAction::Query { query: "stats".into() },
+        RequestAction::Subscribe {},
+        RequestAction::Lifecycle { action: LifecycleAction::Exit },
+        RequestAction::Command { commands: vec!["restore".into()], expected_focus: None },
+    ] {
+        assert!(accepts_desktop_request(&config, &action, false, old, resumed));
+    }
+    assert!(!accepts_desktop_request(&config, &edit, false, old, old));
+    assert!(!accepts_desktop_request(&config, &edit, true, old, resumed));
+    assert!(accepts_desktop_request(&config, &edit, true, resumed, resumed));
+}
+
+#[test]
 fn workspace_handoff_respects_external_focus_and_guards_close_until_activation() {
     let old = WindowId(1);
     let new = WindowId(2);
@@ -2283,6 +2707,8 @@ fn workspace_handoff_respects_external_focus_and_guards_close_until_activation()
     assert!(handoff_may_focus(Some(old), Some(old), new, |_| false));
     assert!(handoff_may_focus(Some(sibling), Some(old), new, |id| id == sibling));
     assert!(!handoff_may_focus(Some(external), Some(old), new, |_| false));
+    assert!(!handoff_may_focus(None, Some(old), new, |_| true));
+    assert!(!handoff_may_focus(None, None, new, |_| true));
     assert!(check_close_foreground(new, Some(old)).is_err());
     assert!(check_close_foreground(new, Some(external)).is_err());
     assert!(check_close_foreground(new, Some(new)).is_ok());

@@ -8,6 +8,7 @@ use moon_core::{
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     ffi::c_void,
     marker::PhantomData,
     mem::{size_of, size_of_val},
@@ -268,19 +269,30 @@ pub fn monitors() -> Result<Vec<Monitor>> {
 pub fn process_name(pid: u32) -> Result<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
-        let mut buffer = vec![0u16; 32768];
-        let mut length = buffer.len() as u32;
-        let result = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buffer.as_mut_ptr()),
-            &mut length,
-        );
+        let read_name = |buffer: &mut [u16]| -> Result<String> {
+            let mut length = buffer.len() as u32;
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut length,
+            )?;
+            let leaf = buffer[..length as usize]
+                .rsplit(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
+                .next()
+                .unwrap_or_default();
+            let mut name = String::from_utf16_lossy(leaf);
+            name.truncate(moon_core::config::executable_stem(&name).len());
+            Ok(name)
+        };
+        let result = match read_name(&mut [0; MAX_PATH as usize]) {
+            Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+                read_name(&mut vec![0; 32768])
+            }
+            other => other,
+        };
         let _ = CloseHandle(handle);
-        result?;
-        let path = String::from_utf16_lossy(&buffer[..length as usize]);
-        let name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
-        Ok(moon_core::config::executable_stem(name).to_owned())
+        result
     }
 }
 
@@ -292,15 +304,262 @@ pub fn process_id(id: WindowId) -> u32 {
     pid
 }
 
+/// These top-level windows belong to the application's native modal interaction.
+/// Identify them before obtaining text, running rules, or registering thumbnails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativePrompt {
+    System,
+    PasswordPanel,
+    OwnedDialog,
+}
+
+fn classify_prompt(
+    process: &str,
+    class: &str,
+    style: u32,
+    extended: u32,
+    owned: bool,
+    owner_disabled: bool,
+) -> Option<NativePrompt> {
+    if ["CredentialUIBroker", "consent", "LogonUI"]
+        .iter()
+        .any(|broker| process.eq_ignore_ascii_case(broker))
+    {
+        return Some(NativePrompt::System);
+    }
+    // The 1Password 8 Windows panel (Quick Access, unlock and passkey) is an
+    // always-on-top, non-resizable Electron window. Its title also names the
+    // main vault, which is resizable. Ignore localized titles and dimensions.
+    if process.eq_ignore_ascii_case("1Password")
+        && class.starts_with("Chrome_WidgetWin_")
+        && extended & WS_EX_TOPMOST.0 != 0
+        && style & WS_THICKFRAME.0 == 0
+    {
+        return Some(NativePrompt::PasswordPanel);
+    }
+    (owned && (owner_disabled || matches!(class, "#32770" | "SunAwtDialog")))
+        .then_some(NativePrompt::OwnedDialog)
+}
+
+fn prompt_for_process(id: WindowId, process: &str, class: &str) -> Option<NativePrompt> {
+    unsafe {
+        let handle = hwnd(id);
+        let owner = GetWindow(handle, GW_OWNER).ok().filter(|h| !h.is_invalid());
+        classify_prompt(
+            process,
+            class,
+            GetWindowLongPtrW(handle, GWL_STYLE) as u32,
+            GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32,
+            owner.is_some(),
+            owner.is_some_and(|h| !IsWindowEnabled(h).as_bool()),
+        )
+    }
+}
+
+fn window_class(id: WindowId) -> String {
+    let mut class = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd(id), &mut class) };
+    String::from_utf16_lossy(&class[..len as usize])
+}
+
+fn query_prompt(id: WindowId) -> Result<Option<NativePrompt>> {
+    let process = process_name(process_id(id))?;
+    let class = window_class(id);
+    if class.is_empty() {
+        return Err(windows::core::Error::from_thread());
+    }
+    Ok(prompt_for_process(id, &process, &class))
+}
+
+pub fn native_prompt(id: WindowId) -> Option<NativePrompt> {
+    query_prompt(id).ok().flatten()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ForegroundKeys {
+    #[default]
+    Bindings,
+    CredentialPrompt,
+    Unavailable,
+}
+
+pub fn foreground_keys(id: WindowId) -> ForegroundKeys {
+    match query_prompt(id) {
+        Ok(Some(NativePrompt::System | NativePrompt::PasswordPanel)) => {
+            ForegroundKeys::CredentialPrompt
+        }
+        Ok(_) => ForegroundKeys::Bindings,
+        Err(_) => ForegroundKeys::Unavailable,
+    }
+}
+
+/// Owned-window discovery does not open a process or read a caption unless
+/// there is an actual native owner (the common top-level window has none).
+pub fn modal_owner(id: WindowId) -> Option<WindowId> {
+    let owner = window_owner(id)?;
+    (native_prompt(id) == Some(NativePrompt::OwnedDialog)).then_some(owner)
+}
+
+pub fn window_owner(id: WindowId) -> Option<WindowId> {
+    unsafe { GetWindow(hwnd(id), GW_OWNER).ok() }.filter(|h| !h.is_invalid()).map(window_id)
+}
+
+pub fn window_enabled(id: WindowId) -> bool {
+    unsafe { IsWindowEnabled(hwnd(id)).as_bool() }
+}
+
+/// Move only the origin of a native dialog. Its application owns size, stacking,
+/// activation, and visibility. Convert between visible and outer frame origins.
+pub fn move_dialog(id: WindowId, x: i32, y: i32) -> Result<()> {
+    let handle = hwnd(id);
+    let frame = window_rect(id)?;
+    let mut outer = RECT::default();
+    unsafe {
+        GetWindowRect(handle, &mut outer)?;
+        SetWindowPos(
+            handle,
+            None,
+            x + outer.left - frame.x,
+            y + outer.top - frame.y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+        )
+    }
+}
+
+pub fn shell_cloaked(id: WindowId) -> bool {
+    cloaked(id).is_ok_and(|flags| flags & DWM_CLOAKED_SHELL != 0)
+}
+
+#[cfg(test)]
+mod native_prompt_tests {
+    use super::*;
+    use windows::core::w;
+
+    #[test]
+    fn native_prompt_roles_preserve_vault_and_unowned_dialogs() {
+        let panel = |process, style, ex| {
+            classify_prompt(process, "Chrome_WidgetWin_1", style, ex, false, false)
+        };
+        assert_eq!(panel("1password", 0, WS_EX_TOPMOST.0), Some(NativePrompt::PasswordPanel));
+        assert_eq!(panel("1Password", WS_THICKFRAME.0, WS_EX_TOPMOST.0), None);
+        assert_eq!(panel("1Password", 0, 0), None);
+        assert_eq!(panel("other", 0, WS_EX_TOPMOST.0), None);
+        assert_eq!(panel("CredentialUIBroker", 0, 0), Some(NativePrompt::System));
+        assert_eq!(classify_prompt("editor", "#32770", 0, 0, false, false), None);
+        assert_eq!(
+            classify_prompt("editor", "#32770", 0, 0, true, false),
+            Some(NativePrompt::OwnedDialog)
+        );
+    }
+
+    #[test]
+    fn a_native_modal_keeps_its_owner_and_size_across_parking() -> Result<()> {
+        // The daemon runs per-monitor DPI aware. The test harness otherwise
+        // virtualizes SetWindowPos coordinates while DWM reports physical pixels.
+        struct TestDpi(DPI_AWARENESS_CONTEXT);
+        impl Drop for TestDpi {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = SetThreadDpiAwarenessContext(self.0);
+                }
+            }
+        }
+        let _dpi = TestDpi(unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        });
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let make_window = |owner| unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                40,
+                60,
+                180,
+                90,
+                owner,
+                None,
+                None,
+                None,
+            )
+            .map(TestWindow)
+        };
+        // These two hidden HWNDs never become visible or receive input.
+        let parent = make_window(None)?;
+        let dialog = make_window(Some(parent.0))?;
+        unsafe {
+            let _ = EnableWindow(parent.0, false);
+        }
+        let (parent_id, id) = (window_id(parent.0), window_id(dialog.0));
+        assert_eq!(modal_owner(id), Some(parent_id));
+        assert!(window_info(id).is_err());
+        let natural = window_rect(id)?;
+        fallback_visibility(parent_id, true)?;
+        for (x, y) in [(-32_000, -32_000), (natural.x, natural.y)] {
+            move_dialog(id, x, y)?;
+            assert_eq!(window_rect(id)?, Rect::new(x, y, natural.width, natural.height));
+            assert_eq!(modal_owner(id), Some(parent_id));
+            assert!(is_hidden_by_app(id));
+        }
+        Ok(())
+    }
+}
+
+/// Only translate the foreground password panel when the keyboard user's
+/// display differs from the panel's native choice (usually the pointer's).
+pub fn align_password_panel(id: WindowId, monitor: &Monitor) -> Result<()> {
+    // A foreground, visible panel is on the input desktop. Taskbar-excluded
+    // native panels need not have a Shell virtual-desktop application view.
+    if window_monitor(id) == Some(monitor.id) || foreground() != Some(id) || is_hidden_by_app(id) {
+        return Ok(());
+    }
+    center_dialog(id, monitor, || {
+        foreground() == Some(id)
+            && native_prompt(id) == Some(NativePrompt::PasswordPanel)
+            && input_desktop_available().unwrap_or(false)
+    })
+}
+
+pub fn center_dialog(
+    id: WindowId,
+    monitor: &Monitor,
+    still_allowed: impl FnOnce() -> bool,
+) -> Result<()> {
+    let frame = window_rect(id)?;
+    let area = monitor.work_area;
+    if area.is_empty() || frame.is_empty() {
+        return Ok(());
+    }
+    let x = area.x + (area.width - frame.width).max(0) / 2;
+    let y = area.y + (area.height - frame.height).max(0) / 2;
+    if still_allowed() {
+        move_dialog(id, x, y)?;
+    }
+    Ok(())
+}
+
 pub fn window_info(id: WindowId) -> Result<WindowInfo> {
     unsafe {
         let handle = hwnd(id);
         let mut pid = 0;
         GetWindowThreadProcessId(handle, Some(&mut pid));
+        let process = process_name(pid)?;
+        let class = window_class(id);
+        if prompt_for_process(id, &process, &class).is_some() {
+            return Err(windows::core::Error::new(E_ACCESSDENIED, "Windows owns this dialog"));
+        }
         let mut title = vec![0u16; 4096];
         let len = GetWindowTextW(handle, &mut title);
-        let mut class = vec![0u16; 512];
-        let class_len = GetClassNameW(handle, &mut class);
         let monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -308,8 +567,8 @@ pub fn window_info(id: WindowId) -> Result<WindowInfo> {
         Ok(WindowInfo {
             id,
             process_id: pid,
-            process: process_name(pid)?,
-            class: String::from_utf16_lossy(&class[..class_len.max(0) as usize]),
+            process,
+            class,
             title: String::from_utf16_lossy(&title[..len.max(0) as usize]),
             rect: window_rect(id)?,
             monitor: monitor_id(&info.szDevice),
@@ -337,11 +596,10 @@ pub fn is_manageable(id: WindowId) -> bool {
         let mut class = [0u16; 256];
         let count = GetClassNameW(handle, &mut class);
         let class = String::from_utf16_lossy(&class[..count.max(0) as usize]);
-        // Standard owned dialogs have explicit built-in float rules. Other
-        // owned/tool windows stay with their application's normal behavior.
+        // Owned windows keep their native presentation. An explicitly separate
+        // taskbar window is still eligible, subject to the modal check in window_info.
         if GetWindow(handle, GW_OWNER).is_ok_and(|owner| !owner.is_invalid())
             && ex & WS_EX_APPWINDOW.0 == 0
-            && !matches!(class.as_str(), "#32770" | "SunAwtDialog")
         {
             return false;
         }
@@ -468,6 +726,76 @@ pub fn fullscreen_at(foreground: Option<WindowId>) -> Result<Option<(WindowId, M
     Ok(fullscreen_monitor(id)?.map(|monitor| (id, monitor)))
 }
 
+/// Sample the current interactive desktop. This never enumerates application
+/// processes or probes a background HWND remembered from another desktop.
+pub fn fullscreen_presenters(
+    monitors: &[Monitor],
+    foreground: Option<WindowId>,
+    native: Option<(WindowId, MonitorId)>,
+) -> BTreeMap<MonitorId, WindowId> {
+    let front_monitor = foreground.and_then(window_monitor);
+    let front_owner = foreground.map(root_owner);
+    monitors
+        .iter()
+        .filter_map(|monitor| {
+            // The foreground geometry has already been checked. An ordinary,
+            // unowned foreground rules out a presenter on its own monitor.
+            if front_monitor == Some(monitor.id) && foreground == front_owner && native.is_none() {
+                return None;
+            }
+            let hit = window_at_point(monitor.bounds.center())?;
+            let hit_owner = root_owner(hit);
+            let candidate = presenter_at(
+                foreground.filter(|_| front_monitor == Some(monitor.id)),
+                front_owner,
+                hit,
+                hit_owner,
+                |id| {
+                    if Some(id) == foreground {
+                        return native == Some((id, monitor.id));
+                    }
+                    fullscreen_monitor(id).ok().flatten() == Some(monitor.id)
+                },
+            )?;
+            Some((monitor.id, candidate))
+        })
+        .collect()
+}
+
+fn presenter_at(
+    foreground_here: Option<WindowId>,
+    front_owner: Option<WindowId>,
+    hit: WindowId,
+    hit_owner: WindowId,
+    fullscreen: impl Fn(WindowId) -> bool,
+) -> Option<WindowId> {
+    // A small unrelated foreground on this monitor occludes presentation even
+    // when the window is far from its centre. Owned dialogs keep their parent.
+    [hit, hit_owner].into_iter().enumerate().find_map(|(index, candidate)| {
+        if index == 1 && candidate == hit {
+            return None;
+        }
+        let owns_focus = foreground_here.is_none()
+            || foreground_here == Some(candidate)
+            || front_owner == Some(candidate);
+        (owns_focus && fullscreen(candidate)).then_some(candidate)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn background_presentation_requires_a_visible_fullscreen_owner_and_no_occluding_foreground() {
+    let app = WindowId(1);
+    let dialog = WindowId(2);
+    let other = WindowId(3);
+    let full = |id| id == app;
+    assert_eq!(presenter_at(None, Some(other), app, app, full), Some(app));
+    assert_eq!(presenter_at(Some(dialog), Some(app), dialog, app, full), Some(app));
+    assert_eq!(presenter_at(Some(other), Some(other), app, app, full), None);
+    assert_eq!(presenter_at(None, None, other, other, full), None);
+    assert_eq!(presenter_at(None, None, app, app, |_| false), None);
+}
+
 pub fn window_monitor(id: WindowId) -> Option<MonitorId> {
     unsafe {
         let monitor = MonitorFromWindow(hwnd(id), MONITOR_DEFAULTTONULL);
@@ -497,6 +825,8 @@ pub fn fullscreen_monitor(id: WindowId) -> Result<Option<MonitorId>> {
         }
         if GetWindowLongPtrW(handle, GWL_STYLE) as u32 & WS_CAPTION.0 != 0
             || IsIconic(handle).as_bool()
+            || !IsWindowVisible(handle).as_bool()
+            || process_id(id) == GetCurrentProcessId()
         {
             return Ok(None);
         }
@@ -510,7 +840,16 @@ pub fn fullscreen_monitor(id: WindowId) -> Result<Option<MonitorId>> {
             && (frame.y - bounds.y).abs() <= 1
             && (frame.right() - bounds.right()).abs() <= 1
             && (frame.bottom() - bounds.bottom()).abs() <= 1;
-        Ok(matches.then_some(monitor_id(&info.szDevice)))
+        if !matches || !cloaked(id).is_ok_and(|flags| flags == 0) {
+            return Ok(None);
+        }
+        // Wallpaper can be hosted by a monitor-sized Explorer WorkerW separate
+        // from GetShellWindow, especially after a display or Explorer restart.
+        let shell_surface = matches!(
+            window_class(id).as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        );
+        Ok((!shell_surface).then_some(monitor_id(&info.szDevice)))
     }
 }
 
@@ -609,7 +948,22 @@ fn await_foreground(handle: HWND) -> bool {
 }
 
 pub fn focus(id: WindowId) -> Result<()> {
+    focus_if(id, || true)?;
+    if foreground() == Some(id) {
+        Ok(())
+    } else {
+        Err(windows::core::Error::new(E_ACCESSDENIED, "Windows foreground changed during focus"))
+    }
+}
+
+pub fn focus_if(id: WindowId, still_allowed: impl Fn() -> bool) -> Result<()> {
     unsafe {
+        if !still_allowed() {
+            return Ok(());
+        }
+        let original = GetForegroundWindow();
+        let can_retry =
+            || !original.is_invalid() && GetForegroundWindow() == original && still_allowed();
         let handle = hwnd(id);
         if IsIconic(handle).as_bool() {
             let _ = ShowWindowAsync(handle, SW_RESTORE);
@@ -617,6 +971,9 @@ pub fn focus(id: WindowId) -> Result<()> {
         if (SetForegroundWindow(handle).as_bool() && await_foreground(handle))
             || GetForegroundWindow() == handle
         {
+            return Ok(());
+        }
+        if !can_retry() {
             return Ok(());
         }
         // A zero-motion input establishes a foreground interaction without typing.
@@ -627,19 +984,25 @@ pub fn focus(id: WindowId) -> Result<()> {
             },
         };
         SendInput(&[input], size_of::<INPUT>() as i32);
+        if !can_retry() {
+            return Ok(());
+        }
         if (SetForegroundWindow(handle).as_bool() && await_foreground(handle))
             || GetForegroundWindow() == handle
         {
             return Ok(());
         }
         let current = GetCurrentThreadId();
-        let target = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        if !can_retry() {
+            return Ok(());
+        }
+        let target = GetWindowThreadProcessId(original, None);
         if target != 0
             && target != current
             && !IsHungAppWindow(GetForegroundWindow()).as_bool()
             && AttachThreadInput(current, target, true).as_bool()
         {
-            let applied = SetForegroundWindow(handle).as_bool();
+            let applied = can_retry() && SetForegroundWindow(handle).as_bool();
             let _ = AttachThreadInput(current, target, false);
             if (applied && await_foreground(handle)) || GetForegroundWindow() == handle {
                 return Ok(());
@@ -665,6 +1028,10 @@ pub fn is_minimized(id: WindowId) -> bool {
 pub fn is_hidden_by_app(id: WindowId) -> bool {
     let visible = unsafe { IsWindowVisible(hwnd(id)).as_bool() };
     !visible || cloaked(id).is_ok_and(|flags| flags & DWM_CLOAKED_APP != 0)
+}
+
+pub fn visible_uncloaked(id: WindowId) -> bool {
+    (unsafe { IsWindowVisible(hwnd(id)).as_bool() }) && cloaked(id).is_ok_and(|flags| flags == 0)
 }
 
 pub fn cloaked(id: WindowId) -> Result<u32> {
@@ -795,15 +1162,21 @@ impl WorkspaceCloak {
 }
 
 pub fn set_hidden(id: WindowId, hidden: bool) -> Result<HideMethod> {
-    if WorkspaceCloak::default().request(id, hidden).is_ok() {
+    set_hidden_if(id, hidden, || true)
+}
+pub fn set_hidden_if(id: WindowId, hidden: bool, current: impl Fn() -> bool) -> Result<HideMethod> {
+    if WorkspaceCloak::default().request_if(id, hidden, &current).is_ok() {
         for _ in 0..10 {
+            if !current() {
+                break;
+            }
             if cloaked(id).is_ok_and(|state| (state != 0) == hidden) {
                 return Ok(HideMethod::ShellCloak);
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
-    fallback_visibility(id, hidden)
+    fallback_visibility_if(id, hidden, current)
 }
 
 pub fn fallback_visibility(id: WindowId, hidden: bool) -> Result<HideMethod> {
@@ -894,6 +1267,24 @@ pub fn restore_placement(id: WindowId, original: &OriginalPlacement) -> Result<(
     // BORDER_COLOR is documented for setting, not querying. When Windows does
     // not expose the original, clear moon's tint back to the documented default.
     set_border_color(id, original.border_color)?;
+    Ok(())
+}
+
+pub fn restore_minimized_dialog(id: WindowId, normal: Rect) -> Result<()> {
+    unsafe {
+        let mut placement =
+            WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(hwnd(id), &mut placement)?;
+        let rect = &mut placement.rcNormalPosition;
+        if rect.left <= -30_000 && rect.top <= -30_000 && IsIconic(hwnd(id)).as_bool() {
+            rect.right = normal.x + (rect.right - rect.left);
+            rect.bottom = normal.y + (rect.bottom - rect.top);
+            rect.left = normal.x;
+            rect.top = normal.y;
+            placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+            SetWindowPlacement(hwnd(id), &placement)?;
+        }
+    }
     Ok(())
 }
 
@@ -1153,6 +1544,7 @@ pub fn run_test_windows(count: usize) -> Result<()> {
     const ACTIVATE_MESSAGE: u32 = WM_APP + 96;
     const GRANT_FOREGROUND_MESSAGE: u32 = WM_APP + 97;
     const STALL_HANDOFF_FIXTURE: u32 = WM_APP + 98;
+    const PROMPT_FIXTURE: u32 = WM_APP + 99;
     fn activate_test_window(handle: HWND) -> bool {
         unsafe {
             if GetForegroundWindow() == handle || SetForegroundWindow(handle).as_bool() {
@@ -1281,7 +1673,12 @@ pub fn run_test_windows(count: usize) -> Result<()> {
                 unsafe { DefWindowProcW(handle, message, wparam, lparam) }
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
-                if wparam.0 == usize::from(VK_OEM_MINUS.0) =>
+                if wparam.0 == usize::from(VK_OEM_MINUS.0)
+                    || (wparam.0 == usize::from(VK_F24.0)
+                        && !unsafe {
+                            GetPropW(handle, windows::core::w!("MoonTest.PromptRun"))
+                        }
+                        .is_invalid()) =>
             {
                 if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
                     KEY_DOWNS.fetch_add(1, Ordering::Relaxed);
@@ -1290,6 +1687,44 @@ pub fn run_test_windows(count: usize) -> Result<()> {
                 }
                 unsafe { DefWindowProcW(handle, message, wparam, lparam) }
             }
+            PROMPT_FIXTURE => unsafe {
+                let run = windows::core::w!("MoonTest.PromptRun");
+                let caller = windows::core::w!("MoonTest.PromptCaller");
+                let token = GetPropW(handle, run);
+                if token.is_invalid() {
+                    return LRESULT(0);
+                }
+                let parent = GetWindow(handle, GW_OWNER).unwrap_or_default();
+                if wparam.0 == 1 {
+                    let foreground = GetForegroundWindow();
+                    if !foreground.is_invalid()
+                        && foreground != handle
+                        && GetPropW(foreground, run) == token
+                    {
+                        let _ = SetPropW(handle, caller, Some(HANDLE(foreground.0)));
+                    }
+                    if !parent.is_invalid() {
+                        let _ = EnableWindow(parent, false);
+                    }
+                    let _ = ShowWindow(handle, SW_SHOWNOACTIVATE);
+                    let _ = SetForegroundWindow(handle);
+                } else if matches!(wparam.0, 2 | 3) {
+                    // Both outcomes dismiss this synthetic interaction; the caller
+                    // restores its UI and returns native focus to its invoker.
+                    let active = GetForegroundWindow() == handle;
+                    let previous = HWND(RemovePropW(handle, caller).unwrap_or_default().0);
+                    if !parent.is_invalid() {
+                        let _ = EnableWindow(parent, true);
+                    }
+                    if active && !previous.is_invalid() && GetPropW(previous, run) == token {
+                        let _ = SetForegroundWindow(previous);
+                    }
+                    let _ = ShowWindow(handle, SW_HIDE);
+                } else {
+                    return LRESULT(0);
+                }
+                LRESULT(1)
+            },
             STALL_HANDOFF_FIXTURE if std::env::var_os("MOON_TESTWIN_HANDOFF_STALL").is_some() => {
                 // Only the integration runner opts this process in. Hold its actual GUI
                 // thread until the observer releases it, with a failsafe if the test exits.
@@ -1381,7 +1816,12 @@ pub fn run_test_windows(count: usize) -> Result<()> {
     let _ = enable_dpi_awareness();
     unsafe {
         let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
-        let name = wide("MoonTestWindow");
+        let role = std::env::var("MOON_TESTWIN_PROMPT_ROLE").unwrap_or_default();
+        let token = std::env::var("MOON_TESTWIN_PROMPT_RUN")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(0);
+        let name = wide(if role == "vault" { "Chrome_WidgetWin_1" } else { "MoonTestWindow" });
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance.into(),
@@ -1398,24 +1838,40 @@ pub fn run_test_windows(count: usize) -> Result<()> {
         } else {
             "moon test window"
         };
+        let mut main_window = None;
         for index in 0..count {
             let title = wide(&format!("{title_prefix} {}", index + 1));
+            let panel = role == "vault" && index == 1;
+            let modal = role == "browser" && index == 1;
+            let prompt = panel || modal || role == "broker";
             let handle = CreateWindowExW(
-                WS_EX_APPWINDOW,
+                if panel || role == "broker" { WS_EX_TOPMOST } else { WS_EX_APPWINDOW },
                 PCWSTR(name.as_ptr()),
                 PCWSTR(title.as_ptr()),
-                WS_OVERLAPPEDWINDOW,
+                if prompt { WS_POPUP | WS_CAPTION | WS_SYSMENU } else { WS_OVERLAPPEDWINDOW },
                 100 + (index as i32 % 8) * 60,
                 100 + (index as i32 % 8) * 40,
                 640,
                 480,
-                None,
+                if modal { main_window } else { None },
                 None,
                 Some(instance.into()),
                 None,
             )?;
             WINDOWS.fetch_add(1, Ordering::SeqCst);
-            let _ = ShowWindow(handle, SW_SHOW);
+            if token != 0 {
+                SetPropW(
+                    handle,
+                    windows::core::w!("MoonTest.PromptRun"),
+                    Some(HANDLE(token as usize as _)),
+                )?;
+            }
+            if !prompt {
+                let _ = ShowWindow(handle, SW_SHOW);
+            }
+            if index == 0 {
+                main_window = Some(handle);
+            }
         }
         let mut message = MSG::default();
         loop {
