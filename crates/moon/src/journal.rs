@@ -60,11 +60,7 @@ impl OriginalWindow {
         if self.dialog_owner.is_some() {
             return Ok(());
         }
-        if platform::shell_cloaked(id)
-            && platform::window_on_current_virtual_desktop(id).unwrap_or(false)
-        {
-            platform::set_hidden(id, false)?;
-        }
+        platform::release_recovery_cloak(id)?;
         Ok(platform::set_border_color(id, self.native.as_ref().and_then(|p| p.border_color))?)
     }
 }

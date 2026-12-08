@@ -68,6 +68,7 @@ public static class MoonIntegrationNative {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder text, int size);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint process);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -220,6 +221,58 @@ function Focus-EffectWindow([long]$Id) {
 function Test-EffectFrame($Actual,$Expected) {
     foreach ($edge in @('Left','Top','Right','Bottom')) { if ([Math]::Abs($Actual.$edge-$Expected.$edge) -gt 1) { return $false } }
     return $true
+}
+function Test-ShutdownVisibility([hashtable]$HandlesByTitle) {
+    $hidden = $HandlesByTitle['moon test window 1']
+    $minimized = $HandlesByTitle['moon test window 2']
+    $null = Invoke-Moon workspace 10
+    Assert-Placements
+    $visible = @((Invoke-Moon query windows) | Where-Object visible | ForEach-Object { [long]$_.id })
+    if ($visible.Count -ne 2 -or $hidden -notin $visible -or $minimized -notin $visible) {
+        throw 'Expected the two shutdown fixture windows to occupy workspace 10.'
+    }
+    foreach ($handle in @($hidden, $minimized)) {
+        Assert-HelperIdentity $handle
+        if (![MoonIntegrationNative]::IsWindowVisible([IntPtr]$handle) -or [MoonIntegrationNative]::IsIconic([IntPtr]$handle)) {
+            throw "Window $handle was already hidden or minimized before the fixture acted."
+        }
+    }
+    # The owner handles WM_APP + 100 on its own GUI thread. Only this test opts it in.
+    if (![MoonTestForeground]::Request($hidden, $helper.Id, 0x8064, 0) -or
+        ![MoonTestForeground]::Request($minimized, $helper.Id, 0x8064, 7)) {
+        throw 'The fixture could not hide and minimize its own windows.'
+    }
+    Wait-Until -Description 'both living windows suspend after their owner changes their show state' -Condition {
+        $state = Invoke-Moon query world
+        $state.windows."$hidden".suspended -and $state.windows."$minimized".suspended -and
+            ![MoonIntegrationNative]::IsWindowVisible([IntPtr]$hidden) -and [MoonIntegrationNative]::IsIconic([IntPtr]$minimized)
+    }
+    $null = Invoke-Moon exit
+    if (!$daemon.WaitForExit(10000) -or $daemon.ExitCode -ne 0) { throw 'Moon did not exit gracefully within ten seconds.' }
+    Wait-Until -Description 'graceful shutdown retires its watchdog and recovery journal' -Condition {
+        !(Test-Path $journalFile) -and @(Get-Process -Name moon -ErrorAction SilentlyContinue).Count -eq 0
+    }
+    $observations = foreach ($title in ($HandlesByTitle.Keys | Sort-Object)) {
+        $handle = $HandlesByTitle[$title]
+        Assert-HelperIdentity $handle
+        $visible = [MoonIntegrationNative]::IsWindowVisible([IntPtr]$handle)
+        $iconic = [MoonIntegrationNative]::IsIconic([IntPtr]$handle)
+        $cloak = [MoonIntegrationNative]::Cloaked($handle)
+        $passed = if ($handle -eq $hidden) {
+            !$visible -and !$iconic
+        } elseif ($handle -eq $minimized) {
+            $visible -and $iconic
+        } else {
+            $visible -and !$iconic -and $cloak -eq 0 -and
+                (Test-EffectFrame ([MoonIntegrationNative]::Frame($handle)) $originals[[string]$handle])
+        }
+        [pscustomobject]@{ title=$title; id=$handle; visible=$visible; minimized=$iconic; cloak=$cloak; passed=$passed }
+    }
+    [IO.File]::WriteAllText((Join-Path $testDirectory 'shutdown-visibility.json'), ($observations | ConvertTo-Json), $utf8)
+    if (@($observations | Where-Object { !$_.passed }).Count) {
+        throw "Graceful shutdown changed application visibility or failed to restore an original frame: $($observations | ConvertTo-Json -Compress)"
+    }
+    Record-Pass 'graceful exit preserves the app-hidden and minimized siblings and restores both inactive windows'
 }
 function Assert-EffectWorkspace([string]$Name,[hashtable]$Members,[long]$ExpectedFocus=0) {
     Wait-Until -Seconds 5 -Description "workspace $Name exact memberships, visibility and focus" -Condition {
@@ -395,6 +448,7 @@ try {
     $helperStart.Arguments = '4'
     $helperStart.UseShellExecute = $false
     $helperStart.CreateNoWindow = $true
+    if ($StartupAssignmentOnly) { $helperStart.EnvironmentVariables['MOON_TESTWIN_SHUTDOWN_VISIBILITY'] = '1' }
     $helper = [Diagnostics.Process]::Start($helperStart)
     Wait-Until -Description 'four helper windows open' -Condition { @([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -eq 4 }
     foreach ($handle in [MoonIntegrationNative]::Windows([uint32]$helper.Id)) { $originals[[string]$handle] = [MoonIntegrationNative]::Frame($handle) }
@@ -443,6 +497,21 @@ try {
         $null = Invoke-Moon exit
         Wait-Until -Description 'startup assignment fixture restores all original windows' -Condition { Test-OriginalsRestored }
         Record-Pass 'startup assignment fixture restores original frames on exit'
+        Wait-Until -Description 'first startup assignment daemon and watchdog have exited' -Condition {
+            @(Get-Process -Name moon -ErrorAction SilentlyContinue).Count -eq 0
+        }
+        $ownedDaemon = $null
+        $daemon.Dispose()
+        $background = Invoke-Moon -TimeoutSeconds 20 start --background --only testwin --no-hook --config $configFile
+        $ownedDaemon = [int]$background.process_id
+        $daemon = [Diagnostics.Process]::GetProcessById($ownedDaemon)
+        $null = $daemon.Handle
+        if (!$background.ready -or $daemon.HasExited) { throw 'The shutdown visibility fixture daemon did not start.' }
+        Wait-Until -Description 'shutdown fixture daemon manages the same four windows' -Condition {
+            (Invoke-Moon query stats).managed_windows -eq 4
+        }
+        Test-ShutdownVisibility $seen
+        $ownedDaemon = $null
         return
     }
     Assert-Placements
@@ -699,14 +768,25 @@ try {
     $results.Add([pscustomobject]@{ name='integration failure'; passed=$false; error=$failure.Exception.Message; at=[DateTime]::UtcNow.ToString('o') })
     throw $failure
 } finally {
-    if ($ownedDaemon -and (Get-Process -Id $ownedDaemon -ErrorAction SilentlyContinue)) {
-        try { $null = Invoke-Moon exit } catch { Stop-Process -Id $ownedDaemon -Force -ErrorAction SilentlyContinue }
-        Start-Sleep -Milliseconds 500
+    $cleanupDaemon = if ($ownedDaemon) { Get-Process -Id $ownedDaemon -ErrorAction SilentlyContinue }
+    if ($cleanupDaemon -and [string]::Equals($cleanupDaemon.Path, $MoonPath, [StringComparison]::OrdinalIgnoreCase)) {
+        try {
+            try { $null = Invoke-Moon exit } catch { Write-Warning $_.Exception.Message }
+            if (!$cleanupDaemon.WaitForExit(5000)) {
+                $cleanupDaemon.Kill()
+                if (!$cleanupDaemon.WaitForExit(5000)) { Write-Warning 'Owned daemon remained alive after forced cleanup.' }
+            }
+        } catch { Write-Warning $_.Exception.Message }
     }
     if ($helper -and (!$ownedDaemon -or !(Get-Process -Id $ownedDaemon -ErrorAction SilentlyContinue))) {
-        try { $null = & $MoonPath restore 2>&1 } catch { }
+        try { $null = Invoke-Moon -TimeoutSeconds 10 restore } catch { Write-Warning $_.Exception.Message }
     }
-    if ($helper) { Stop-Process -Id $helper.Id -Force -ErrorAction SilentlyContinue }
+    if ($helper -and !$helper.HasExited) {
+        try {
+            $helper.Kill()
+            if (!$helper.WaitForExit(5000)) { Write-Warning 'Owned helper remained alive after cleanup.' }
+        } catch { Write-Warning $_.Exception.Message }
+    }
     if (Test-Path (Join-Path $env:LOCALAPPDATA 'moon\moon.log')) {
         Copy-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'moon\moon.log') -Destination (Join-Path $testDirectory 'daemon.log')
     }

@@ -428,10 +428,6 @@ pub fn move_dialog(id: WindowId, x: i32, y: i32) -> Result<()> {
     }
 }
 
-pub fn shell_cloaked(id: WindowId) -> bool {
-    cloaked(id).is_ok_and(|flags| flags & DWM_CLOAKED_SHELL != 0)
-}
-
 #[cfg(test)]
 mod native_prompt_tests {
     use super::*;
@@ -665,26 +661,32 @@ pub fn place_if(id: WindowId, target: Rect, still_owned: impl Fn() -> bool) -> R
         if IsZoomed(handle).as_bool() && still_owned() {
             let _ = ShowWindowAsync(handle, SW_RESTORE);
         }
-        let frame = window_rect(id)?;
-        let mut outer = RECT::default();
-        GetWindowRect(handle, &mut outer)?;
-        let left = frame.x - outer.left;
-        let top = frame.y - outer.top;
-        let right = outer.right - frame.right();
-        let bottom = outer.bottom - frame.bottom();
+        let outer = outer_for_frame(id, target)?;
         if !still_owned() {
             return Ok(());
         }
         SetWindowPos(
             handle,
             None,
-            target.x - left,
-            target.y - top,
-            target.width + left + right,
-            target.height + top + bottom,
+            outer.left,
+            outer.top,
+            outer.right - outer.left,
+            outer.bottom - outer.top,
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
         )
     }
+}
+
+fn outer_for_frame(id: WindowId, target: Rect) -> Result<RECT> {
+    let frame = window_rect(id)?;
+    let mut outer = RECT::default();
+    unsafe { GetWindowRect(hwnd(id), &mut outer)? };
+    Ok(RECT {
+        left: target.x + (outer.left - frame.x),
+        top: target.y + (outer.top - frame.y),
+        right: target.right() + (outer.right - frame.right()),
+        bottom: target.bottom() + (outer.bottom - frame.bottom()),
+    })
 }
 
 pub fn foreground() -> Option<WindowId> {
@@ -1203,8 +1205,49 @@ pub fn restore(id: WindowId, original: Rect) -> Result<()> {
     if !is_window(id) {
         return Ok(());
     }
-    set_hidden(id, false)?;
-    place(id, original)
+    // The oldest journal format has only the visible frame in screen pixels.
+    // WINDOWPLACEMENT uses work-area coordinates except for tool windows.
+    let mut normal = outer_for_frame(id, original)?;
+    if is_minimized(id) {
+        // An iconic frame omits the normal window's lower sizing border. For a
+        // system-drawn resize frame, its invisible part is the nonclient border
+        // less the visible DWM outline (both are measured at the window's DPI).
+        let mut info = WINDOWINFO { cbSize: size_of::<WINDOWINFO>() as u32, ..Default::default() };
+        let mut outline = 0u32;
+        if unsafe { GetWindowInfo(hwnd(id), &mut info) }.is_ok()
+            && info.dwStyle.0 & WS_THICKFRAME.0 != 0
+            && unsafe {
+                DwmGetWindowAttribute(
+                    hwnd(id),
+                    DWMWA_VISIBLE_FRAME_BORDER_THICKNESS,
+                    &mut outline as *mut _ as *mut c_void,
+                    size_of::<u32>() as u32,
+                )
+            }
+            .is_ok()
+            && original.x - normal.left == info.cxWindowBorders.saturating_sub(outline) as i32
+        {
+            normal.bottom = original.bottom() + info.cyWindowBorders.saturating_sub(outline) as i32;
+        }
+    }
+    if unsafe { GetWindowLongPtrW(hwnd(id), GWL_EXSTYLE) } as u32 & WS_EX_TOOLWINDOW.0 == 0 {
+        let mut monitor =
+            MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            GetMonitorInfoW(MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST), &mut monitor)
+                .ok()?
+        };
+        let dx = monitor.rcMonitor.left - monitor.rcWork.left;
+        let dy = monitor.rcMonitor.top - monitor.rcWork.top;
+        normal.left += dx;
+        normal.right += dx;
+        normal.top += dy;
+        normal.bottom += dy;
+    }
+    let mut placement = read_placement(id)?;
+    placement.rcNormalPosition = normal;
+    placement.showCmd = SW_SHOWNORMAL.0 as u32;
+    restore_show_state(id, placement)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1217,11 +1260,16 @@ pub struct OriginalPlacement {
     pub border_color: Option<u32>,
 }
 
+fn read_placement(id: WindowId) -> Result<WINDOWPLACEMENT> {
+    let mut placement =
+        WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    unsafe { GetWindowPlacement(hwnd(id), &mut placement)? };
+    Ok(placement)
+}
+
 pub fn capture_placement(id: WindowId) -> Result<OriginalPlacement> {
     unsafe {
-        let mut placement =
-            WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        GetWindowPlacement(hwnd(id), &mut placement)?;
+        let placement = read_placement(id)?;
         let mut color = 0u32;
         let border_color = DwmGetWindowAttribute(
             hwnd(id),
@@ -1246,7 +1294,6 @@ pub fn restore_placement(id: WindowId, original: &OriginalPlacement) -> Result<(
     if !is_window(id) {
         return Ok(());
     }
-    set_hidden(id, false)?;
     let normal = original.normal;
     let placement = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
@@ -1261,32 +1308,85 @@ pub fn restore_placement(id: WindowId, original: &OriginalPlacement) -> Result<(
             bottom: normal.bottom(),
         },
     };
-    unsafe {
-        SetWindowPlacement(hwnd(id), &placement)?;
-    }
+    restore_show_state(id, placement)?;
     // BORDER_COLOR is documented for setting, not querying. When Windows does
     // not expose the original, clear moon's tint back to the documented default.
     set_border_color(id, original.border_color)?;
     Ok(())
 }
 
+pub fn release_recovery_cloak(id: WindowId) -> Result<u32> {
+    // A shell cloak may also belong to another Windows virtual desktop. Only
+    // release Moon's workspace cloak on a confirmed current native desktop.
+    let mut cloak = cloaked(id)?;
+    if cloak & DWM_CLOAKED_SHELL != 0 && window_on_current_virtual_desktop(id)? {
+        WorkspaceCloak::default()
+            .request_if(id, false, || window_on_current_virtual_desktop(id).unwrap_or(false))?;
+        for _ in 0..10 {
+            cloak = cloaked(id)?;
+            if cloak & DWM_CLOAKED_SHELL == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if cloak & DWM_CLOAKED_SHELL != 0 && window_on_current_virtual_desktop(id)? {
+            return Err(windows::core::Error::new(
+                E_FAIL,
+                "Explorer has not released the window's workspace cloak",
+            ));
+        }
+    }
+    Ok(cloak)
+}
+
+fn restore_show_state(id: WindowId, mut placement: WINDOWPLACEMENT) -> Result<()> {
+    let cloak = release_recovery_cloak(id)?;
+    // GetWindowPlacement reports SW_SHOWNORMAL even for a hidden normal HWND.
+    // Read live style after shell IPC, immediately before changing placement.
+    let live = read_placement(id)?;
+    let style = unsafe { GetWindowLongPtrW(hwnd(id), GWL_STYLE) } as u32;
+    if style & WS_MINIMIZE.0 != 0 {
+        if placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+            || live.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0
+        {
+            placement.flags.0 |= WPF_RESTORETOMAXIMIZED.0;
+        }
+        placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+    } else if cloak != 0 {
+        // Windows or the application still owns visibility. SW_SHOWNA keeps the
+        // live maximize/restore mode and does not activate a different desktop.
+        placement.showCmd = SW_SHOWNA.0 as u32;
+    } else if placement.showCmd == SW_SHOWNORMAL.0 as u32 {
+        placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+    }
+    if style & WS_VISIBLE.0 == 0 {
+        // SW_HIDE updates the saved normal rectangle of a hidden HWND without
+        // displaying it, including a hidden window that is also minimized.
+        placement.showCmd = SW_HIDE.0 as u32;
+    }
+    unsafe { SetWindowPlacement(hwnd(id), &placement) }
+}
+
 pub fn restore_minimized_dialog(id: WindowId, normal: Rect) -> Result<()> {
     unsafe {
-        let mut placement =
-            WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        GetWindowPlacement(hwnd(id), &mut placement)?;
+        let mut placement = read_placement(id)?;
         let rect = &mut placement.rcNormalPosition;
         if rect.left <= -30_000 && rect.top <= -30_000 && IsIconic(hwnd(id)).as_bool() {
             rect.right = normal.x + (rect.right - rect.left);
             rect.bottom = normal.y + (rect.bottom - rect.top);
             rect.left = normal.x;
             rect.top = normal.y;
-            placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+            placement.showCmd =
+                if IsWindowVisible(hwnd(id)).as_bool() { SW_SHOWMINNOACTIVE } else { SW_HIDE }.0
+                    as u32;
             SetWindowPlacement(hwnd(id), &placement)?;
         }
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod recovery_tests;
 
 pub fn process_alive(pid: u32) -> bool {
     unsafe {
@@ -1545,6 +1645,7 @@ pub fn run_test_windows(count: usize) -> Result<()> {
     const GRANT_FOREGROUND_MESSAGE: u32 = WM_APP + 97;
     const STALL_HANDOFF_FIXTURE: u32 = WM_APP + 98;
     const PROMPT_FIXTURE: u32 = WM_APP + 99;
+    const SHUTDOWN_VISIBILITY_FIXTURE: u32 = WM_APP + 100;
     fn activate_test_window(handle: HWND) -> bool {
         unsafe {
             if GetForegroundWindow() == handle || SetForegroundWindow(handle).as_bool() {
@@ -1725,6 +1826,17 @@ pub fn run_test_windows(count: usize) -> Result<()> {
                 }
                 LRESULT(1)
             },
+            SHUTDOWN_VISIBILITY_FIXTURE
+                if std::env::var_os("MOON_TESTWIN_SHUTDOWN_VISIBILITY").is_some() =>
+            {
+                let command = match wparam.0 {
+                    0 => SW_HIDE,
+                    7 => SW_SHOWMINNOACTIVE,
+                    _ => return LRESULT(0),
+                };
+                let _ = unsafe { ShowWindow(handle, command) };
+                LRESULT(1)
+            }
             STALL_HANDOFF_FIXTURE if std::env::var_os("MOON_TESTWIN_HANDOFF_STALL").is_some() => {
                 // Only the integration runner opts this process in. Hold its actual GUI
                 // thread until the observer releases it, with a failsafe if the test exits.

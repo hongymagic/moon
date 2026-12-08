@@ -1,0 +1,175 @@
+use super::*;
+use windows::core::w;
+
+struct TestDesktop {
+    previous: HDESK,
+    private: HDESK,
+}
+
+impl TestDesktop {
+    fn new() -> Result<Self> {
+        unsafe {
+            let previous = GetThreadDesktop(GetCurrentThreadId())?;
+            let name =
+                wide(&format!("Moon.Recovery.{}.{}", std::process::id(), GetCurrentThreadId()));
+            let private = CreateDesktopW(
+                PCWSTR(name.as_ptr()),
+                None,
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                DESKTOP_CREATEWINDOW.0 | DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0,
+                None,
+            )?;
+            let desktop = Self { previous, private };
+            SetThreadDesktop(private)?;
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            Ok(desktop)
+        }
+    }
+}
+
+impl Drop for TestDesktop {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SetThreadDesktop(self.previous);
+            let _ = CloseDesktop(self.private);
+        }
+    }
+}
+
+struct TestWindow(HWND);
+impl TestWindow {
+    fn new() -> Result<Self> {
+        unsafe {
+            let window = Self(CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPEDWINDOW,
+                60,
+                85,
+                360,
+                280,
+                None,
+                None,
+                None,
+                None,
+            )?);
+            let disabled = windows::core::BOOL(1);
+            DwmSetWindowAttribute(
+                window.0,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disabled as *const _ as *const c_void,
+                size_of_val(&disabled) as u32,
+            )?;
+            Ok(window)
+        }
+    }
+}
+impl Drop for TestWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+fn check_recovery(
+    initial: SHOW_WINDOW_CMD,
+    live: SHOW_WINDOW_CMD,
+    hidden: bool,
+    legacy: bool,
+) -> Result<()> {
+    unsafe {
+        let window = TestWindow::new()?;
+        let id = window_id(window.0);
+        let _ = ShowWindow(window.0, initial);
+        let saved = capture_placement(id)?;
+        let frame = window_rect(id)?;
+        // Moon takes normal ownership of a frame before the application changes
+        // its own show state. All HWNDs belong to a private, non-input desktop.
+        let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+        SetWindowPos(window.0, None, 155, 185, 400, 300, SWP_NOZORDER | SWP_NOACTIVATE)?;
+        let _ = ShowWindow(window.0, live);
+        if hidden {
+            let _ = ShowWindow(window.0, SW_HIDE);
+        }
+        let iconic = IsIconic(window.0).as_bool();
+        let zoomed = IsZoomed(window.0).as_bool();
+        if hidden && !iconic && !zoomed {
+            assert_eq!(read_placement(id)?.showCmd, SW_SHOWNORMAL.0 as u32);
+        }
+        for _ in 0..2 {
+            if legacy {
+                restore(id, frame)?;
+            } else {
+                restore_placement(id, &saved)?;
+            }
+            assert_eq!(IsWindowVisible(window.0).as_bool(), !hidden);
+            assert_eq!(IsIconic(window.0).as_bool(), iconic);
+            let restored = read_placement(id)?;
+            assert_eq!(
+                rect(restored.rcNormalPosition),
+                saved.normal,
+                "initial={initial:?} live={live:?} hidden={hidden} legacy={legacy}"
+            );
+            if !iconic {
+                assert_eq!(
+                    IsZoomed(window.0).as_bool(),
+                    if hidden { zoomed } else { initial == SW_SHOWMAXIMIZED }
+                );
+            }
+            if iconic && initial == SW_SHOWMAXIMIZED {
+                assert_ne!(restored.flags.0 & WPF_RESTORETOMAXIMIZED.0, 0);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn recovery_preserves_hidden_and_minimized_windows_and_restores_normal_geometry() -> Result<()> {
+    std::thread::spawn(|| -> Result<()> {
+        let _desktop = TestDesktop::new()?;
+        for legacy in [false, true] {
+            check_recovery(SW_SHOWNORMAL, SW_SHOWNORMAL, true, legacy)?;
+            check_recovery(SW_SHOWNORMAL, SW_SHOWMINNOACTIVE, true, legacy)?;
+            check_recovery(SW_SHOWNORMAL, SW_SHOWMINNOACTIVE, false, legacy)?;
+            check_recovery(SW_SHOWNORMAL, SW_SHOWNORMAL, false, legacy)?;
+        }
+        check_recovery(SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, false, false)?;
+        check_recovery(SW_SHOWMAXIMIZED, SW_SHOWNORMAL, false, false)?;
+        check_recovery(SW_SHOWNORMAL, SW_SHOWMAXIMIZED, false, false)?;
+        check_recovery(SW_SHOWNORMAL, SW_SHOWMAXIMIZED, true, false)?;
+        Ok(())
+    })
+    .join()
+    .expect("native window recovery test thread")
+}
+
+#[test]
+fn recovery_leaves_an_application_cloak_in_place() -> Result<()> {
+    std::thread::spawn(|| -> Result<()> {
+        let _desktop = TestDesktop::new()?;
+        let window = TestWindow::new()?;
+        let id = window_id(window.0);
+        unsafe {
+            let _ = ShowWindow(window.0, SW_SHOWNORMAL);
+            let saved = capture_placement(id)?;
+            let cloak = windows::core::BOOL(1);
+            DwmSetWindowAttribute(
+                window.0,
+                DWMWA_CLOAK,
+                &cloak as *const _ as *const c_void,
+                size_of_val(&cloak) as u32,
+            )?;
+            assert_ne!(cloaked(id)? & DWM_CLOAKED_APP, 0);
+            restore_placement(id, &saved)?;
+            assert_ne!(cloaked(id)? & DWM_CLOAKED_APP, 0);
+            assert!(IsWindowVisible(window.0).as_bool());
+        }
+        Ok(())
+    })
+    .join()
+    .expect("application-cloak recovery test thread")
+}
