@@ -4,6 +4,7 @@ param([Parameter(Mandatory)][string]$BuildDirectory,[string]$ReportPath,[switch]
 . (Join-Path $PSScriptRoot 'test-window-foreground.ps1')
 $ErrorActionPreference='Stop'
 if(!$ReportPath){$ReportPath=Join-Path $env:LOCALAPPDATA 'moon-dev\carousel-integration.json'}
+[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ReportPath)))
 $moon=Join-Path $BuildDirectory 'moon.exe'
 $testwin=Join-Path $BuildDirectory 'testwin.exe'
 if(@(Get-Process moon,testwin,glazewm,komorebi -ErrorAction SilentlyContinue).Count){throw 'Carousel integration needs the previous manager stopped and no active Moon/testwin instances.'}
@@ -22,6 +23,8 @@ public static class MoonCarouselIntegration {
  [DllImport("user32.dll")]static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern int GetClassName(IntPtr h,StringBuilder s,int n);
  [DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr GetProp(IntPtr h,string key);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr RemoveProp(IntPtr h,string key);
  [DllImport("user32.dll")]public static extern IntPtr GetForegroundWindow();
  [DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);
  [DllImport("user32.dll")]public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
@@ -103,12 +106,12 @@ function Moon([string[]]$Words) {
   foreach($item in $parsed){Write-Output $item}
  } else {$text}
 }
-function Wait-Workspace([int]$VisibleCount,[bool]$RequireForeground=$foregroundAvailable) {
+function Wait-Workspace([int]$VisibleCount,[bool]$RequireForeground=$foregroundAvailable,[int]$Total=4) {
  Wait-MoonCondition -Description "$VisibleCount visible windows with exact native frames and no transition overlay" -Condition {
-  $stats=Moon -Words @('query','stats');if($stats.carousel_active){return $false}
+  $stats=Moon -Words @('query','stats');if($stats.carousel_active -or $stats.workspace_handoff.pending -or $stats.workspace_handoff.retry){return $false}
   $placements=@(Moon -Words @('query','windows'));$visible=@($placements|Where-Object visible)
   $script:lastObserved=[pscustomobject]@{stats=$stats;placements=$placements;foreground=[MoonCarouselIntegration]::GetForegroundWindow().ToInt64();native=@($placements|ForEach-Object{[pscustomobject]@{id=$_.id;frame=[MoonCarouselIntegration]::Frame([long]$_.id);cloak=[MoonCarouselIntegration]::Cloak([long]$_.id)}})}
-  if($placements.Count -ne 4 -or $visible.Count -ne $VisibleCount){return $false}
+  if($placements.Count -ne $Total -or $visible.Count -ne $VisibleCount){return $false}
   foreach($p in $placements){
    $cloak=[MoonCarouselIntegration]::Cloak([long]$p.id)
    if($p.visible){
@@ -132,9 +135,11 @@ function Test-WorkspaceHandoff([string]$Workspace) {
  $probe=[MoonCarouselIntegration+SwitchProbe]::new($outgoing,[long[]]@($incoming|ForEach-Object {$_.id}),$stale)
  try {
   $null=Invoke-MoonRpc -Method command -DevelopmentPath $moon -Commands @("workspace $Workspace")
+  # A command acknowledges the logical switch. Observe the native windows until
+  # the handoff finishes, including work that follows that acknowledgement.
+  Wait-Workspace 2
   $samples=$probe.Verify()
  }finally{$probe.Dispose()}
- Wait-Workspace 2
  return $samples
 }
 function Measure-WorkspaceSwitch([string]$Workspace) {
@@ -169,6 +174,115 @@ function Stop-OwnedDaemon {
  $closing=[int]$current.process_id
  $null=Moon -Words @('exit')
  Wait-MoonCondition -Description 'owned workspace daemon exit' -Condition {!(Get-Process -Id $closing -ErrorAction SilentlyContinue)}
+}
+function Close-TestWindows($Process) {
+ if(!$Process){return}
+ try {
+  if($Process.HasExited){return}
+  foreach($h in [MoonCarouselIntegration]::Windows([uint32]$Process.Id,'MoonTestWindow')){
+   [void][MoonCarouselIntegration]::PostMessage([IntPtr]$h,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
+  }
+  if(!$Process.WaitForExit(5000)){throw 'Owned workspace test windows did not close.'}
+ }finally{$Process.Dispose()}
+}
+function Hold-HandoffWindow([IntPtr]$Window,$Tile) {
+ $null=[MoonCarouselIntegration]::DisplaceHidden($Window.ToInt64(),$Tile.rect.x,$Tile.rect.y)
+ if(![MoonCarouselIntegration]::PostMessage($Window,0x8062,[IntPtr]::Zero,[IntPtr]::Zero)){throw 'Could not request the test window stall.'}
+ Wait-MoonCondition -Description 'stalled window owns the gate' -Condition {[MoonCarouselIntegration]::GetProp($Window,'MoonTest.HandoffBusy') -ne [IntPtr]::Zero}
+}
+function Test-StalledHandoff([int]$Count) {
+ $config=Join-Path $folder "load-$Count.toml"
+ [IO.File]::WriteAllText($config,@'
+config-version=1
+workspace-animation=false
+[[rules]]
+commands=["move-to-workspace 1"]
+matches=[{title={equals="moon test window 1"}}]
+[[rules]]
+commands=["set-floating","move-to-workspace 2"]
+matches=[{title={regex="^moon test window ([2-9]|[1-9][0-9]+)$"}}]
+[[rules]]
+commands=["move-to-workspace 2"]
+matches=[{title={equals="moon handoff fixture 1"}}]
+'@,[Text.UTF8Encoding]::new($false))
+ $owned=$null;$slow=$null;$fast=$null;$slowHwnd=[IntPtr]::Zero
+ $trial=0
+ $busy='MoonTest.HandoffBusy'
+ try {
+  $fixture=[Diagnostics.ProcessStartInfo]::new()
+  $fixture.FileName=$testwin;$fixture.UseShellExecute=$false;$fixture.Arguments='1'
+  $fixture.EnvironmentVariables['MOON_TESTWIN_HANDOFF_STALL']='1'
+  $slow=[Diagnostics.Process]::Start($fixture)
+  $fixture.EnvironmentVariables.Remove('MOON_TESTWIN_HANDOFF_STALL')
+  $fixture.Arguments=[string]$Count
+  $fast=[Diagnostics.Process]::Start($fixture)
+  Wait-MoonCondition -Description 'all owned handoff windows' -Condition {
+   [MoonCarouselIntegration]::Windows($fast.Id,'MoonTestWindow').Length -eq $Count -and
+   [MoonCarouselIntegration]::Windows($slow.Id,'MoonTestWindow').Length -eq 1
+  }
+  $slowHwnd=[IntPtr][MoonCarouselIntegration]::Windows($slow.Id,'MoonTestWindow')[0]
+  $owned=(Moon -Words @('start','--background','--only','testwin','--hook','--config',$config)).process_id
+  $null=Invoke-MoonRpc command -DevelopmentPath $moon -Commands 'workspace 1'
+  Wait-Workspace 1 $false ($Count+1)
+  $source=[long]@($script:lastObserved.placements|Where-Object visible)[0].id
+  $tile=@($script:lastObserved.placements|Where-Object id -eq $slowHwnd.ToInt64())[0]
+  if(!$tile -or $tile.floating -or $tile.visible -or $source -notin [MoonCarouselIntegration]::Windows($fast.Id,'MoonTestWindow')){throw 'Wrong source or destination in stalled handoff fixture.'}
+  $keyboard=Try-Set-MoonTestForeground $source $fast.Id
+  if($keyboard){Grant-MoonTestForeground $fast.Id $owned}
+  elseif(!$AllowBackgroundDesktop){throw 'Unable to test a real workspace shortcut on the owned window.'}
+  $samples=[Collections.Generic.List[double]]::new()
+  $rounds=if($keyboard){20}else{3}
+  foreach($trial in 1..$rounds){
+   Hold-HandoffWindow $slowHwnd $tile
+   try {
+    $null=Invoke-MoonRpc command -DevelopmentPath $moon -Commands 'workspace 2'
+    $stats=Invoke-MoonRpc query stats -DevelopmentPath $moon
+    $unsettled=$stats.workspace_handoff.pending -or $stats.workspace_handoff.retry
+    if(!$unsettled -or [MoonCarouselIntegration]::Cloak($source) -ne 0 -or [MoonCarouselIntegration]::Cloak($slowHwnd.ToInt64()) -eq 0){throw 'Expected the old workspace to remain visible while its destination was stalled.'}
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    if($keyboard){
+     [MoonElevatedNative]::Chord($source,0x31)
+     # IPC is an ordering boundary. Give the shortcut its own dispatch deadline
+     # before the observer asks for state. The daemon timestamps the sample.
+     Start-Sleep -Milliseconds 32
+    }
+    else{$null=Invoke-MoonRpc command -DevelopmentPath $moon -Commands 'workspace 1'}
+    Wait-MoonCondition -Seconds 4 -Description 'reversal dispatched while the destination GUI thread is stalled' -Condition {
+     $world=Invoke-MoonRpc query world -DevelopmentPath $moon
+     $index=$world.active.PSObject.Properties[[string]$world.active_monitor].Value
+     $world.workspaces[$index].name -eq '1'
+    }
+    if([MoonCarouselIntegration]::GetProp($slowHwnd,$busy) -eq [IntPtr]::Zero){throw 'The GUI stall expired before the daemon processed the reversal.'}
+    if($keyboard){
+     $after=Invoke-MoonRpc query stats -DevelopmentPath $moon
+     if(@($after.key_to_dispatch_us).Count -ne @($stats.key_to_dispatch_us).Count+1){throw 'Expected one dispatch sample for the owned Alt+1 chord.'}
+     $samples.Add($after.key_to_dispatch_us[-1]/1000.0)
+    }else{$samples.Add($timer.Elapsed.TotalMilliseconds)}
+   }finally{[void][MoonCarouselIntegration]::RemoveProp($slowHwnd,$busy)}
+   Wait-Workspace 1 $keyboard ($Count+1)
+   if([MoonCarouselIntegration]::Cloak($source) -ne 0 -or [MoonCarouselIntegration]::Cloak($slowHwnd.ToInt64()) -eq 0){throw 'An obsolete handoff overrode the reversal.'}
+  }
+  if($Count -eq 1){Hold-HandoffWindow $slowHwnd $tile}
+  try{
+   $null=Invoke-MoonRpc command -DevelopmentPath $moon -Commands 'workspace 2'
+   if($Count -eq 1){
+    Wait-MoonCondition -Seconds 4 -Description 'retry scheduled for the stalled destination' -Condition {
+     [bool](Invoke-MoonRpc query stats -DevelopmentPath $moon).workspace_handoff.error
+    }
+    if([MoonCarouselIntegration]::GetProp($slowHwnd,$busy) -eq [IntPtr]::Zero -or [MoonCarouselIntegration]::Cloak($source) -ne 0 -or [MoonCarouselIntegration]::Cloak($slowHwnd.ToInt64()) -eq 0){throw 'A timed-out placement exposed an unfinished destination.'}
+   }
+  }finally{[void][MoonCarouselIntegration]::RemoveProp($slowHwnd,$busy)}
+  Wait-Workspace $Count $false ($Count+1)
+  $destination=@($script:lastObserved.placements|Where-Object visible|ForEach-Object {$_.id})
+  if($slowHwnd.ToInt64() -notin $destination -or $source -in $destination){throw 'Releasing the stalled window did not finish the requested handoff.'}
+  $sorted=@($samples|Sort-Object)
+  [pscustomobject]@{incoming_windows=$Count;trials=$rounds;clock=$(if($keyboard){'hook to dispatch'}else{'IPC reversal through logical state observation'});p95_ms=$sorted[[int][Math]::Ceiling(0.95*$rounds)-1];samples_ms=$samples.ToArray()}
+ }catch{
+  throw "Stalled handoff with $Count incoming windows, trial $trial. $($_.Exception.Message)"
+ }finally{
+  if($slowHwnd -ne [IntPtr]::Zero){[void][MoonCarouselIntegration]::RemoveProp($slowHwnd,$busy)}
+  try {if($owned){Stop-OwnedDaemon}}finally{try{Close-TestWindows $fast}finally{Close-TestWindows $slow}}
+ }
 }
 $helper=$null;$owned=$null;$original=@{};$checks=[Collections.Generic.List[string]]::new();$script:lastObserved=$null
 $measurements=[Collections.Generic.List[object]]::new();$measurementMonitors=$null
@@ -247,20 +361,17 @@ try {
   foreach($edge in @('Left','Top','Right','Bottom')){if([Math]::Abs($frame.$edge-$original[[string]$h].$edge)-gt 1){throw 'Exit did not restore original owned window frames.'}}
  }
  Record 'Exit restores all original frames and visibility'
- $report=[pscustomobject]@{passed=$true;checks=$checks.ToArray();foreground_checked=$foregroundAvailable;animation_active_observed=$activeObserved;handoff_samples=@{animated=$animatedHandoffSamples;instant=$instantHandoffSamples};moon_sha256=(Get-FileHash $moon -Algorithm SHA256).Hash;config=$config;measurement=[pscustomobject]@{enabled=[bool]$Measure;bar_and_borders=[bool]$Measure;monitors=$measurementMonitors;switches=$measurements.ToArray();clock_scope='Direct IPC request through disappearance of the owned overlay HWND; not hook-to-placement or compositor presentation latency'}}
- [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ReportPath)))
+ Close-TestWindows $helper
+ $helper=$null;$owned=$null
+ if(!('MoonElevatedNative' -as [type])){& (Join-Path $PSScriptRoot 'verify-elevated.ps1') -CompileOnly | Out-Null}
+ $load=@(foreach($count in 1,8,32){Test-StalledHandoff $count})
+ Record 'Subsequent workspace commands dispatch with a stalled window at 1, 8 and 32 incoming windows'
+ $report=[pscustomobject]@{passed=$true;checks=$checks.ToArray();foreground_checked=$foregroundAvailable;animation_active_observed=$activeObserved;handoff_samples=@{animated=$animatedHandoffSamples;instant=$instantHandoffSamples;stalled=$load};moon_sha256=(Get-FileHash $moon -Algorithm SHA256).Hash;config=$config;measurement=[pscustomobject]@{enabled=[bool]$Measure;bar_and_borders=[bool]$Measure;monitors=$measurementMonitors;switches=$measurements.ToArray();clock_scope='Direct IPC request through disappearance of the owned overlay HWND; not hook-to-placement or compositor presentation latency'}}
  [IO.File]::WriteAllText($ReportPath,($report|ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false));$report|ConvertTo-Json -Depth 12
 }catch{
  if($script:lastObserved){[IO.File]::WriteAllText(($ReportPath+'.failure.json'),($script:lastObserved|ConvertTo-Json -Depth 30),[Text.UTF8Encoding]::new($false))}
  throw
 }finally{
  try {if($owned){Stop-OwnedDaemon}}
- finally {
-  try {
-   if($helper -and !$helper.HasExited){
-    foreach($h in [MoonCarouselIntegration]::Windows([uint32]$helper.Id,'MoonTestWindow')){[void][MoonCarouselIntegration]::PostMessage([IntPtr]$h,0x10,[IntPtr]::Zero,[IntPtr]::Zero)}
-    if(!$helper.WaitForExit(5000)){throw 'Owned workspace test windows did not close.'}
-   }
-  }finally{if($helper){$helper.Dispose()}}
- }
+ finally {Close-TestWindows $helper}
 }

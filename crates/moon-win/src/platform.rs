@@ -50,6 +50,27 @@ thread_local! {
 pub struct Apartment {
     _thread: PhantomData<Rc<()>>,
 }
+
+/// Scope synchronous COM call cancellation to the workspace worker's apartment.
+pub struct CancellableCalls(PhantomData<Rc<()>>);
+impl CancellableCalls {
+    pub fn enable() -> Result<Self> {
+        unsafe { CoEnableCallCancellation(None)? };
+        Ok(Self(PhantomData))
+    }
+}
+impl Drop for CancellableCalls {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CoDisableCallCancellation(None);
+        }
+    }
+}
+pub fn cancel_pending_call(thread: u32) {
+    unsafe {
+        let _ = CoCancelCall(thread, 0);
+    }
+}
 impl Apartment {
     pub fn new() -> Result<Self> {
         unsafe {
@@ -377,9 +398,13 @@ pub fn window_rect(id: WindowId) -> Result<Rect> {
 }
 
 pub fn place(id: WindowId, target: Rect) -> Result<()> {
+    place_if(id, target, || true)
+}
+
+pub fn place_if(id: WindowId, target: Rect, still_owned: impl Fn() -> bool) -> Result<()> {
     unsafe {
         let handle = hwnd(id);
-        if IsZoomed(handle).as_bool() {
+        if IsZoomed(handle).as_bool() && still_owned() {
             let _ = ShowWindowAsync(handle, SW_RESTORE);
         }
         let frame = window_rect(id)?;
@@ -389,6 +414,9 @@ pub fn place(id: WindowId, target: Rect) -> Result<()> {
         let top = frame.y - outer.top;
         let right = outer.right - frame.right();
         let bottom = outer.bottom - frame.bottom();
+        if !still_owned() {
+            return Ok(());
+        }
         SetWindowPos(
             handle,
             None,
@@ -702,7 +730,7 @@ pub enum HideMethod {
 
 // Undocumented shell ABI is isolated here. QueryService requests the exact interface,
 // and every effect is verified using the documented DWM attribute before use.
-fn shell_cloak(id: WindowId, hidden: bool) -> Result<()> {
+fn shell_collection() -> Result<IUnknown> {
     const SHELL: GUID = GUID::from_u128(0xc2f03a33_21f5_47fa_b4bb_156362a2f239);
     const COLLECTION: GUID = GUID::from_u128(0x1841c6d7_4f9d_42c0_af41_8747538f10e5);
     unsafe {
@@ -718,37 +746,77 @@ fn shell_cloak(id: WindowId, hidden: bool) -> Result<()> {
         if collection.is_null() {
             return Err(windows::core::Error::new(E_POINTER, "Shell returned no collection"));
         }
-        let collection = IUnknown::from_raw(collection);
-        let table = *(Interface::as_raw(&collection) as *const *const *const c_void);
-        let get_view: unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT =
-            std::mem::transmute(*table.add(6));
-        let mut view = std::ptr::null_mut();
-        get_view(Interface::as_raw(&collection), hwnd(id), &mut view).ok()?;
-        if view.is_null() {
-            return Err(windows::core::Error::new(E_POINTER, "Shell returned no view"));
+        Ok(IUnknown::from_raw(collection))
+    }
+}
+
+/// One shell endpoint per workspace handoff, on its creating COM apartment.
+/// A new handoff binds again after Explorer restarts.
+#[derive(Default)]
+pub struct WorkspaceCloak {
+    collection: Option<IUnknown>,
+}
+impl WorkspaceCloak {
+    pub fn request(&mut self, id: WindowId, hidden: bool) -> Result<()> {
+        self.request_if(id, hidden, || true)
+    }
+    pub fn request_if(
+        &mut self,
+        id: WindowId,
+        hidden: bool,
+        still_owned: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        if self.collection.is_none() {
+            self.collection = Some(shell_collection()?);
         }
-        let view = IUnknown::from_raw(view);
-        let table = *(Interface::as_raw(&view) as *const *const *const c_void);
-        let set_cloak: unsafe extern "system" fn(*mut c_void, u32, i32) -> HRESULT =
-            std::mem::transmute(*table.add(12));
-        set_cloak(Interface::as_raw(&view), 1, if hidden { 2 } else { 0 }).ok()?;
-        for _ in 0..10 {
-            if (cloaked(id)? != 0) == hidden {
+        let collection = self.collection.as_ref().expect("shell collection initialized");
+        unsafe {
+            let table = *(Interface::as_raw(collection) as *const *const *const c_void);
+            let get_view: unsafe extern "system" fn(
+                *mut c_void,
+                HWND,
+                *mut *mut c_void,
+            ) -> HRESULT = std::mem::transmute(*table.add(6));
+            let mut view = std::ptr::null_mut();
+            get_view(Interface::as_raw(collection), hwnd(id), &mut view).ok()?;
+            if view.is_null() {
+                return Err(windows::core::Error::new(E_POINTER, "Shell returned no view"));
+            }
+            let view = IUnknown::from_raw(view);
+            if !still_owned() {
                 return Ok(());
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            let table = *(Interface::as_raw(&view) as *const *const *const c_void);
+            let set_cloak: unsafe extern "system" fn(*mut c_void, u32, i32) -> HRESULT =
+                std::mem::transmute(*table.add(12));
+            set_cloak(Interface::as_raw(&view), 1, if hidden { 2 } else { 0 }).ok()
         }
-        Err(windows::core::Error::new(E_FAIL, "Shell cloak did not reach its requested state"))
     }
 }
 
 pub fn set_hidden(id: WindowId, hidden: bool) -> Result<HideMethod> {
-    if shell_cloak(id, hidden).is_ok() {
-        return Ok(HideMethod::ShellCloak);
+    if WorkspaceCloak::default().request(id, hidden).is_ok() {
+        for _ in 0..10 {
+            if cloaked(id).is_ok_and(|state| (state != 0) == hidden) {
+                return Ok(HideMethod::ShellCloak);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
+    fallback_visibility(id, hidden)
+}
+
+pub fn fallback_visibility(id: WindowId, hidden: bool) -> Result<HideMethod> {
+    fallback_visibility_if(id, hidden, || true)
+}
+pub fn fallback_visibility_if(
+    id: WindowId,
+    hidden: bool,
+    still_owned: impl Fn() -> bool,
+) -> Result<HideMethod> {
     if hidden {
         let current = window_rect(id)?;
-        place(id, Rect::new(-32000, -32000, current.width, current.height))?;
+        place_if(id, Rect::new(-32000, -32000, current.width, current.height), still_owned)?;
     } else if cloaked(id).is_ok_and(|state| state != 0) {
         return Err(windows::core::Error::new(
             E_FAIL,
@@ -1084,6 +1152,7 @@ pub fn run_test_windows(count: usize) -> Result<()> {
     const MOUSE_UP_COUNT_MESSAGE: u32 = WM_APP + 95;
     const ACTIVATE_MESSAGE: u32 = WM_APP + 96;
     const GRANT_FOREGROUND_MESSAGE: u32 = WM_APP + 97;
+    const STALL_HANDOFF_FIXTURE: u32 = WM_APP + 98;
     fn activate_test_window(handle: HWND) -> bool {
         unsafe {
             if GetForegroundWindow() == handle || SetForegroundWindow(handle).as_bool() {
@@ -1221,6 +1290,22 @@ pub fn run_test_windows(count: usize) -> Result<()> {
                 }
                 unsafe { DefWindowProcW(handle, message, wparam, lparam) }
             }
+            STALL_HANDOFF_FIXTURE if std::env::var_os("MOON_TESTWIN_HANDOFF_STALL").is_some() => {
+                // Only the integration runner opts this process in. Hold its actual GUI
+                // thread until the observer releases it, with a failsafe if the test exits.
+                let busy = windows::core::w!("MoonTest.HandoffBusy");
+                if unsafe { SetPropW(handle, busy, Some(HANDLE(std::ptr::dangling_mut()))) }.is_ok()
+                {
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                    while std::time::Instant::now() < end
+                        && !unsafe { GetPropW(handle, busy) }.is_invalid()
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    let _ = unsafe { RemovePropW(handle, busy) };
+                }
+                LRESULT(0)
+            }
             KEY_COUNTS_MESSAGE => LRESULT(
                 (u64::from(KEY_DOWNS.load(Ordering::Relaxed))
                     | (u64::from(KEY_UPS.load(Ordering::Relaxed)) << 32)) as isize,
@@ -1308,8 +1393,13 @@ pub fn run_test_windows(count: usize) -> Result<()> {
         if RegisterClassW(&class) == 0 {
             return Err(windows::core::Error::from_thread());
         }
+        let title_prefix = if std::env::var_os("MOON_TESTWIN_HANDOFF_STALL").is_some() {
+            "moon handoff fixture"
+        } else {
+            "moon test window"
+        };
         for index in 0..count {
-            let title = wide(&format!("moon test window {}", index + 1));
+            let title = wide(&format!("{title_prefix} {}", index + 1));
             let handle = CreateWindowExW(
                 WS_EX_APPWINDOW,
                 PCWSTR(name.as_ptr()),

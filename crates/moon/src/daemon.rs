@@ -1,5 +1,6 @@
 use crate::{
     Options, config_path,
+    handoff::{Applied, Handoff, Target, frames_match},
     journal::{self, Journal, OriginalWindow, WorkspaceHistory},
     load_config,
     workspace_shortcuts::{self, Shortcut, WorkspaceShortcuts},
@@ -45,6 +46,11 @@ struct Daemon {
     journal_writer: Option<journal::JournalWriter>,
     path: PathBuf,
     applied: BTreeMap<WindowId, Placement>,
+    handoff: Handoff,
+    handoff_focus: Option<WindowId>,
+    handoff_foreground: Option<WindowId>,
+    handoff_error: Option<String>,
+    handoff_retry: bool,
     hooks: Hooks,
     surfaces: Option<Surfaces>,
     carousel: Carousel,
@@ -95,11 +101,22 @@ fn bindings(world: &World) -> Vec<HookBinding> {
         .collect()
 }
 
-fn frames_match(actual: moon_core::geometry::Rect, target: moon_core::geometry::Rect) -> bool {
-    actual.x.abs_diff(target.x) <= 1
-        && actual.y.abs_diff(target.y) <= 1
-        && actual.width.abs_diff(target.width) <= 1
-        && actual.height.abs_diff(target.height) <= 1
+fn handoff_may_focus(
+    foreground: Option<WindowId>,
+    original: Option<WindowId>,
+    focus: WindowId,
+    is_desktop_or_arriving: impl FnOnce(WindowId) -> bool,
+) -> bool {
+    foreground == original
+        || foreground == Some(focus)
+        || foreground.is_none_or(is_desktop_or_arriving)
+}
+
+fn check_close_foreground(id: WindowId, foreground: Option<WindowId>) -> Result<()> {
+    if foreground != Some(id) {
+        bail!("The foreground window changed before it could be closed");
+    }
+    Ok(())
 }
 
 fn forward<T: Send + 'static>(
@@ -294,7 +311,7 @@ pub fn run(options: Options) -> Result<()> {
     let foreground = platform::foreground();
     world.native_fullscreen = platform::fullscreen_at(foreground)?;
     world.games =
-        gaming.observe(&world, foreground, world.native_fullscreen, options.only.as_deref());
+        gaming.observe(&world, foreground, world.native_fullscreen, options.only.as_deref(), false);
     record.world = serde_json::to_value(&world)?;
     record.app_workspaces = world.app_workspaces.clone();
     // A successor may publish ownership only once its replacement watcher exists.
@@ -357,6 +374,11 @@ pub fn run(options: Options) -> Result<()> {
         journal_writer: Some(journal_writer),
         path,
         applied: BTreeMap::new(),
+        handoff: Handoff::start(main)?,
+        handoff_focus: None,
+        handoff_foreground: None,
+        handoff_error: None,
+        handoff_retry: false,
         hooks: hook,
         surfaces,
         carousel: Carousel::new()?,
@@ -394,19 +416,18 @@ pub fn run(options: Options) -> Result<()> {
         );
         let mut maintenance = Instant::now();
         let mut pending = None;
+        let frame_timer = runtime::FrameTimer::new();
         while !daemon.quit {
             // The native pump may have drained wake messages for more than one
             // batch. Keep dispatching if a close or other input is still queued.
             let wait_ms = if pending.is_some() {
                 0
             } else {
-                let idle = if daemon.carousel.is_active() { 16 } else { 1000 };
-                daemon
-                    .workspace_shortcuts
-                    .wait_ms(Instant::now())
-                    .map_or(idle, |wait| wait.min(idle))
+                daemon.workspace_shortcuts.wait_ms(Instant::now()).unwrap_or(1000).min(1000)
             };
-            if !runtime::pump(wait_ms) || runtime::shutdown_requested() {
+            if !frame_timer.pump(wait_ms, daemon.carousel.next_frame_deadline())
+                || runtime::shutdown_requested()
+            {
                 break;
             }
             let mut changed = Vec::new();
@@ -500,7 +521,9 @@ pub fn run(options: Options) -> Result<()> {
             // A full input batch skips sleeping, never a due workspace dispatch.
             // Otherwise a sustained producer could postpone its final target.
             daemon.flush_workspace_shortcut(&mut changed, false);
-            if let Err(error) = daemon.carousel.tick() {
+            daemon.advance_handoff();
+            let handoff_pending = daemon.handoff_pending();
+            if let Err(error) = daemon.carousel.tick_handoff(handoff_pending) {
                 daemon.carousel.cancel();
                 daemon.report(error.into());
             }
@@ -523,6 +546,13 @@ pub fn run(options: Options) -> Result<()> {
         Ok(())
     }));
     daemon.carousel.cancel();
+    daemon.handoff_retry = false;
+    if let Err(error) = daemon.handoff.shutdown() {
+        // Only the watchdog can safely restore after a stalled COM caller is gone.
+        // Keep the journal and watcher alive until this process exits.
+        startup_recovery.armed = false;
+        return Err(error);
+    }
     if daemon.restart && matches!(&outcome, Ok(Ok(()))) {
         let mut restart = runtime::internal_command()?;
         restart.args(["start", "--resume", "--wait-parent", &process::id().to_string()]);
@@ -702,7 +732,7 @@ impl Daemon {
             if !self.options.resume {
                 plan.focus = foreground.filter(|id| self.world.windows.contains_key(id));
             }
-            self.apply(plan, false)?;
+            self.apply(plan, false, false)?;
         }
         Ok(())
     }
@@ -881,9 +911,10 @@ impl Daemon {
         if self.undo.status(&transition.world, false).label.is_none() {
             self.undo_births.clear();
         }
+        let workspace_changed = self.world.active != transition.world.active;
         self.world = transition.world;
         let apply_started = Instant::now();
-        if let Err(error) = self.apply(transition.plan, kind == "command") {
+        if let Err(error) = self.apply(transition.plan, kind == "command", workspace_changed) {
             self.carousel.cancel();
             return Err(error);
         }
@@ -927,6 +958,8 @@ impl Daemon {
         kind: &str,
     ) -> Vec<CarouselTransition> {
         if self.session_suspended
+            || self.handoff.slow()
+            || self.handoff_retry
             || self.world.paused
             || next.paused
             || !self.world.config.workspace_animation
@@ -974,8 +1007,6 @@ impl Daemon {
                         if placement.fullscreen
                             || !self.owns_native_window(placement.id)
                             || platform::process_id(placement.id) != window.info.process_id
-                            || !platform::window_on_current_virtual_desktop(placement.id)
-                                .unwrap_or(false)
                         {
                             return None;
                         }
@@ -1036,96 +1067,234 @@ impl Daemon {
             }
         }
     }
-    fn apply(&mut self, plan: Plan, require_foreground_for_close: bool) -> Result<()> {
+    fn place_immediately(&mut self, placements: Vec<Placement>) {
+        let mut visible = Vec::new();
+        let mut outgoing = Vec::new();
+        for placement in placements {
+            if self.app_owns_frame(placement.id) || !self.owns_native_window(placement.id) {
+                continue;
+            }
+            if self.applied.get(&placement.id) == Some(&placement) {
+                continue;
+            }
+            if !platform::window_on_current_virtual_desktop(placement.id).unwrap_or(false) {
+                continue;
+            }
+            if placement.visible {
+                let cloaked = platform::cloaked(placement.id).unwrap_or(0) != 0;
+                visible.push((placement, cloaked));
+            } else {
+                outgoing.push(placement);
+            }
+        }
+        // Query the shell before posting native moves. Interleaving those
+        // synchronous queries with async placement serializes Explorer's updates.
+        let mut incoming = Vec::new();
+        for (placement, cloaked) in visible {
+            if !self.owns_native_window(placement.id) {
+                continue;
+            }
+            let result = platform::place(placement.id, placement.rect);
+            let was_hidden = self.applied.get(&placement.id).is_some_and(|p| !p.visible);
+            if cloaked || was_hidden {
+                incoming.push((placement, cloaked, result));
+            } else {
+                self.record_placement(placement, result.map_err(Into::into));
+            }
+        }
+        // Cross-thread SetWindowPos is asynchronous. Let responsive destinations
+        // reach their final rectangles while the old page still covers the
+        // monitor. One shared budget keeps a hung or size-constrained app from
+        // delaying every other window or holding up subsequent shortcuts.
+        let until = Instant::now() + Duration::from_millis(32);
+        while Instant::now() < until
+            && incoming.iter().any(|(p, _, positioned)| {
+                positioned.is_ok()
+                    && platform::window_rect(p.id).is_ok_and(|r| !frames_match(r, p.rect))
+            })
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        for (placement, cloaked, positioned) in incoming {
+            if !self.owns_native_window(placement.id) {
+                continue;
+            }
+            let result = if cloaked {
+                platform::set_hidden(placement.id, false).and(positioned)
+            } else {
+                positioned
+            };
+            self.record_placement(placement, result.map_err(Into::into));
+        }
+        for placement in outgoing {
+            if self.owns_native_window(placement.id) {
+                let result = platform::set_hidden(placement.id, true).map(|_| ());
+                self.record_placement(placement, result.map_err(Into::into));
+            }
+        }
+    }
+    fn focus_native(&mut self, focus: Option<WindowId>) {
+        if let Some(id) = focus
+            && self.world.games.foreground.is_none()
+            && !self.world.game_protected(id)
+            && self.owns_native_window(id)
+            && platform::foreground() != Some(id)
+            && !platform::is_minimized(id)
+            && platform::window_on_current_virtual_desktop(id).unwrap_or(false)
+            && self.world.windows.get(&id).is_some_and(|window| !window.suspended)
+            && platform::focus(id).is_err()
+        {
+            // Windows may keep the foreground even between ordinary applications.
+            // This is diagnostic history, not an error a config reload can fix.
+            self.last_focus_refusal = Some(format!("Windows declined to focus window {id}"));
+        }
+    }
+    fn handoff_pending(&self) -> bool {
+        self.handoff.pending.as_ref().is_some_and(|targets| !targets.is_empty())
+    }
+    fn submit_handoff(&mut self, placements: Vec<Placement>, focus: Option<WindowId>) {
+        let mut targets = Vec::new();
+        for placement in placements {
+            if self.applied.get(&placement.id) == Some(&placement)
+                || self.app_owns_frame(placement.id)
+            {
+                continue;
+            }
+            let Some(original) = self.journal.windows.get(&placement.id) else { continue };
+            let Some(window) = self.world.windows.get(&placement.id) else { continue };
+            if window.info.process_id != original.process_id {
+                continue;
+            }
+            // A superseded worker may already have affected this HWND. Its last
+            // completed diff becomes trustworthy only after the winning request.
+            self.applied.remove(&placement.id);
+            targets.push(Target {
+                placement,
+                pid: original.process_id,
+                birth: original.process_birth,
+                monitor: self.world.workspaces[window.workspace.index()].monitor,
+            });
+        }
+        self.handoff_retry = false;
+        if self.handoff.pending.is_none() || self.handoff_focus != focus {
+            self.handoff_foreground = platform::foreground();
+        }
+        self.handoff_focus = focus;
+        if targets.is_empty() && self.handoff.pending.is_none() {
+            self.focus_native(focus);
+        } else {
+            let suspended = self
+                .world
+                .windows
+                .iter()
+                .filter(|(_, w)| w.suspended)
+                .filter_map(|(&id, w)| {
+                    self.journal
+                        .windows
+                        .get(&id)
+                        .filter(|entry| entry.process_id == w.info.process_id)
+                        .map(|entry| (id, entry.process_id, entry.process_birth))
+                })
+                .collect();
+            self.handoff.submit(targets, suspended);
+        }
+    }
+    fn advance_handoff(&mut self) {
+        let Some(result) = self.handoff.completion() else { return };
+        let targets = self.handoff.pending.take().unwrap_or_default();
+        let applied =
+            result.unwrap_or_else(|error| Applied { error: Some(error), ..Default::default() });
+        let confirmed: BTreeSet<_> = applied.confirmed.into_iter().collect();
+        if let Some(error) = applied.error {
+            self.handoff_retry = true;
+            let message = format!("{error:#}");
+            if self.handoff_error.as_ref() != Some(&message) {
+                self.handoff_error = Some(message);
+                self.report(error);
+            }
+        } else if self.handoff_error.take().is_some_and(|e| self.error.as_ref() == Some(&e)) {
+            self.error = None;
+        }
+        for target in targets {
+            if confirmed.contains(&target.placement.id)
+                && self.owns_native_window(target.placement.id)
+                && self.journal.windows.get(&target.placement.id).is_some_and(|entry| {
+                    entry.process_id == target.pid && entry.process_birth == target.birth
+                })
+            {
+                self.record_placement(target.placement, Ok(()));
+            }
+        }
+        // Native desktop eligibility was checked on the worker. Minimize, close,
+        // process replacement and later workspace generations can race its reply.
+        for ((id, pid, birth), suspended) in applied
+            .inactive
+            .into_iter()
+            .map(|window| (window, true))
+            .chain(applied.resumed.into_iter().map(|window| (window, false)))
+        {
+            if !self.quit
+                && !self.session_suspended
+                && self.owns_native_window(id)
+                && self
+                    .journal
+                    .windows
+                    .get(&id)
+                    .is_some_and(|entry| entry.process_id == pid && entry.process_birth == birth)
+                && self.world.windows.get(&id).is_some_and(|w| w.suspended != suspended)
+                && (suspended || (!platform::is_minimized(id) && !platform::is_hidden_by_app(id)))
+            {
+                self.handoff_retry = true;
+                if let Err(error) =
+                    self.commit(Event::WindowSuspended { id, suspended }, "visibility")
+                {
+                    self.report(error);
+                }
+            }
+        }
+        if !self.quit
+            && !self.session_suspended
+            && !self.world.paused
+            && !self.handoff_pending()
+            && let Some(focus) = self.handoff_focus
+            && self.world.focused == Some(focus)
+            && self.applied.get(&focus).is_some_and(|p| p.visible)
+            && handoff_may_focus(platform::foreground(), self.handoff_foreground, focus, |id| {
+                platform::is_desktop_window(id)
+                    || confirmed.contains(&id)
+                        && self.applied.get(&id).is_some_and(|p| p.visible)
+                        && self.world.windows[&id].workspace == self.world.windows[&focus].workspace
+            })
+        {
+            self.handoff_focus = None;
+            self.focus_native(Some(focus));
+        }
+    }
+    fn apply(
+        &mut self,
+        plan: Plan,
+        require_foreground_for_close: bool,
+        workspace_changed: bool,
+    ) -> Result<()> {
         if !self.session_suspended {
             let live: BTreeSet<_> = plan.placements.iter().map(|p| p.id).collect();
             self.applied.retain(|id, _| live.contains(id));
             self.placement_started.retain(|id, _| live.contains(id));
             self.refusals.retain(|id, _| live.contains(id));
-            let mut visible = Vec::new();
-            let mut outgoing = Vec::new();
-            for placement in plan.placements {
-                if self.app_owns_frame(placement.id) || !self.owns_native_window(placement.id) {
-                    continue;
-                }
-                if self.applied.get(&placement.id) == Some(&placement) {
-                    continue;
-                }
-                if !platform::window_on_current_virtual_desktop(placement.id).unwrap_or(false) {
-                    continue;
-                }
-                if placement.visible {
-                    let cloaked = platform::cloaked(placement.id).unwrap_or(0) != 0;
-                    visible.push((placement, cloaked));
-                } else {
-                    outgoing.push(placement);
-                }
-            }
-            // Query the shell before posting native moves. Interleaving those
-            // synchronous queries with async placement serializes Explorer's updates.
-            let mut incoming = Vec::new();
-            for (placement, cloaked) in visible {
-                if !self.owns_native_window(placement.id) {
-                    continue;
-                }
-                let result = platform::place(placement.id, placement.rect);
-                let was_hidden = self.applied.get(&placement.id).is_some_and(|p| !p.visible);
-                if cloaked || was_hidden {
-                    incoming.push((placement, cloaked, result));
-                } else {
-                    self.record_placement(placement, result.map_err(Into::into));
-                }
-            }
-            // Cross-thread SetWindowPos is asynchronous. Let responsive destinations
-            // reach their final rectangles while the old page still covers the
-            // monitor. One shared budget keeps a hung or size-constrained app from
-            // delaying every other window or holding up subsequent shortcuts.
-            let until = Instant::now() + Duration::from_millis(32);
-            while Instant::now() < until
-                && incoming.iter().any(|(p, _, positioned)| {
-                    positioned.is_ok()
-                        && platform::window_rect(p.id).is_ok_and(|r| !frames_match(r, p.rect))
-                })
+            if self.handoff.is_running()
+                && (workspace_changed || self.handoff.pending.is_some() || self.handoff_retry)
             {
-                thread::sleep(Duration::from_millis(1));
-            }
-            for (placement, cloaked, positioned) in incoming {
-                if !self.owns_native_window(placement.id) {
-                    continue;
-                }
-                let result = if cloaked {
-                    platform::set_hidden(placement.id, false).and(positioned)
-                } else {
-                    positioned
-                };
-                self.record_placement(placement, result.map_err(Into::into));
-            }
-            for placement in outgoing {
-                if self.owns_native_window(placement.id) {
-                    let result = platform::set_hidden(placement.id, true).map(|_| ());
-                    self.record_placement(placement, result.map_err(Into::into));
-                }
-            }
-            if let Some(id) = plan.focus
-                && self.world.games.foreground.is_none()
-                && !self.world.game_protected(id)
-                && self.owns_native_window(id)
-                && !platform::is_minimized(id)
-                && platform::window_on_current_virtual_desktop(id).unwrap_or(false)
-                && self.world.windows.get(&id).is_some_and(|window| !window.suspended)
-                && platform::foreground() != Some(id)
-                && platform::focus(id).is_err()
-            {
-                // Windows may keep the foreground even between ordinary applications.
-                // This is diagnostic history, not an error a config reload can fix.
-                self.last_focus_refusal = Some(format!("Windows declined to focus window {id}"));
+                self.submit_handoff(plan.placements, plan.focus);
+            } else {
+                self.place_immediately(plan.placements);
+                self.focus_native(plan.focus);
             }
             for id in plan.close {
                 if self.world.game_protected(id) {
                     bail!("End game mode before closing this window");
                 }
-                if require_foreground_for_close && platform::foreground() != Some(id) {
-                    bail!("The foreground window changed before it could be closed");
+                if require_foreground_for_close {
+                    check_close_foreground(id, platform::foreground())?;
                 }
                 if self.owns_native_window(id) {
                     platform::close(id)?;
@@ -1273,6 +1442,7 @@ impl Daemon {
             foreground,
             native,
             self.options.only.as_deref(),
+            self.handoff.pending.is_some() || self.handoff_retry,
         );
         let effective_plan = transition.world.plan();
         transition.plan.placements = effective_plan.placements;
@@ -1341,6 +1511,22 @@ impl Daemon {
         if self.world.windows.contains_key(&id) && !self.owns_native_window(id) {
             self.commit(Event::WindowRemoved(id), "stale-window")?;
         }
+        if kind == 0x800b
+            && self
+                .handoff
+                .pending
+                .as_ref()
+                .is_some_and(|targets| targets.iter().any(|t| t.placement.id == id))
+        {
+            // Intermediate locations are expected while the worker stages this HWND.
+            // Drag-end, hide, foreground and destroy notifications are independent.
+            if platform::foreground() == Some(id)
+                && platform::fullscreen_at(Some(id))? != self.world.native_fullscreen
+            {
+                self.sync_native_fullscreen()?;
+            }
+            return Ok(());
+        }
         let foreground = platform::foreground();
         if kind == 3 || self.world.games.sessions.contains_key(&id) || foreground == Some(id) {
             // When the last window leaves, Windows can give the desktop focus.
@@ -1367,6 +1553,18 @@ impl Daemon {
             self.sync_suspension(id)?;
         }
         if kind == 3 && self.world.windows.contains_key(&id) {
+            if self.handoff_pending()
+                && self.handoff_foreground == Some(id)
+                && self
+                    .world
+                    .windows
+                    .get(&id)
+                    .is_some_and(|w| !self.world.workspace_visible(w.workspace))
+            {
+                // An old foreground notification can reach the pump while its
+                // workspace still covers an incoming client that is busy resizing.
+                return Ok(());
+            }
             if platform::foreground() == Some(id)
                 && !self.world.game_protected(id)
                 && self.world.focused != Some(id)
@@ -1380,7 +1578,15 @@ impl Daemon {
                 if !self.in_scope(&info.process) || self.gaming.excluded(&self.world, &info) {
                     return Ok(());
                 }
-                let echo = self.applied.get(&id).is_some_and(|p| !p.visible || p.rect == info.rect);
+                let echo = self
+                    .handoff
+                    .pending
+                    .as_ref()
+                    .and_then(|targets| {
+                        targets.iter().find(|t| t.placement.id == id).map(|t| &t.placement)
+                    })
+                    .or_else(|| self.applied.get(&id))
+                    .is_some_and(|p| !p.visible || p.rect == info.rect);
                 // Location echoes are verified by maintenance. Interactive drag end
                 // invalidates the diff so tiling can reclaim the window immediately.
                 let moved = kind == 0x000b && !echo;
@@ -1408,7 +1614,7 @@ impl Daemon {
         }
     }
     fn measure_placement(&mut self) {
-        if self.pending_input.is_empty() {
+        if self.pending_input.is_empty() || self.handoff_pending() || self.handoff_retry {
             return;
         }
         let placed = self.applied.values().all(|p| {
@@ -1443,6 +1649,13 @@ impl Daemon {
         self.reconcile_desktop()
     }
     fn reconcile_desktop(&mut self) -> Result<()> {
+        if self.handoff_retry && !self.world.paused {
+            if !self.handoff.is_running() {
+                self.handoff = Handoff::start(runtime::message_thread())?;
+            }
+            let plan = self.world.plan();
+            self.submit_handoff(plan.placements, self.handoff_focus);
+        }
         let current = modified(&config_path(&self.options));
         if current != self.config_modified
             && let Err(error) = self.reload()
@@ -1475,6 +1688,9 @@ impl Daemon {
             }
             for placement in self.world.plan().placements {
                 if !placement.visible
+                    || self.handoff.pending.as_ref().is_some_and(|targets| {
+                        targets.iter().any(|t| t.placement.id == placement.id)
+                    })
                     || placement.floating
                     || self.app_owns_frame(placement.id)
                     || !self.owns_native_window(placement.id)
@@ -1517,7 +1733,7 @@ impl Daemon {
     fn reapply_without_focus(&mut self) -> Result<()> {
         let mut plan = self.world.plan();
         plan.focus = None;
-        self.apply(plan, false)?;
+        self.apply(plan, false, false)?;
         self.refresh_surfaces()
     }
     fn sync_suspension(&mut self, id: WindowId) -> Result<()> {
@@ -1529,7 +1745,13 @@ impl Daemon {
         }
         let suspended = platform::is_minimized(id)
             || platform::is_hidden_by_app(id)
-            || !platform::window_on_current_virtual_desktop(id).unwrap_or(false);
+            || if self.handoff.pending.is_some() || self.handoff_retry {
+                // Only a confirmed native desktop can resume an old suspended
+                // window. The worker checks its candidates on a separate apartment.
+                self.world.windows[&id].suspended
+            } else {
+                !platform::window_on_current_virtual_desktop(id).unwrap_or(false)
+            };
         if self.world.windows.get(&id).is_some_and(|window| window.suspended != suspended) {
             self.applied.remove(&id);
             self.commit(Event::WindowSuspended { id, suspended }, "visibility")?;
@@ -1545,8 +1767,13 @@ impl Daemon {
     fn sync_native_fullscreen(&mut self) -> Result<()> {
         let foreground = platform::foreground();
         let native = platform::fullscreen_at(foreground).unwrap_or(None);
-        let games =
-            self.gaming.observe(&self.world, foreground, native, self.options.only.as_deref());
+        let games = self.gaming.observe(
+            &self.world,
+            foreground,
+            native,
+            self.options.only.as_deref(),
+            self.handoff.pending.is_some() || self.handoff_retry,
+        );
         self.hooks.set_game_input(hooks::GameInput::new(
             foreground,
             self.gaming.desktop,
@@ -1575,6 +1802,12 @@ impl Daemon {
         Ok(())
     }
     fn system_event(&mut self, event: SystemEvent) -> Result<()> {
+        if matches!(
+            event,
+            SystemEvent::DisplayChanged | SystemEvent::Resumed | SystemEvent::SessionUnlocked
+        ) {
+            self.carousel.invalidate_display_rates();
+        }
         if let SystemEvent::GamePower(active) = event {
             self.gaming.power = active;
             if !self.session_suspended {
@@ -1594,6 +1827,11 @@ impl Daemon {
         {
             self.hooks.set_game_input(hooks::GameInput { playing: true, ..Default::default() })?;
             self.workspace_shortcuts.clear();
+            if self.handoff.pending.is_some() {
+                self.handoff.submit(Vec::new(), Vec::new());
+            }
+            self.handoff_focus = None;
+            self.handoff_retry = false;
             self.carousel.suspend();
             if let Some(surfaces) = &mut self.surfaces {
                 surfaces.hide_bars();
@@ -1720,7 +1958,7 @@ impl Daemon {
             "undo" => serde_json::to_value(self.undo.status(&self.world, self.session_suspended))?,
             "transactions" => serde_json::to_value(&self.transactions)?,
             "stats" => {
-                json!({"process_id":process::id(),"executable":std::env::current_exe()?,"config_path":config_path(&self.options),"config_explicit":self.options.config.is_some(),"carousel_active":self.carousel.is_active(),"session_suspended":self.session_suspended,"paused":self.world.paused,"token":platform::token_capabilities(process::id())?,"uptime_seconds":self.started.elapsed().as_secs_f64(),"ready_us":self.ready_us,"revision":self.world.revision,"managed_windows":self.world.windows.len(),"resources":runtime::resource_stats()?,"surface_pixel_bytes":self.surfaces.as_ref().map_or(0, Surfaces::surface_pixel_bytes),"renderer":self.surfaces.as_ref().map(Surfaces::diagnostics),"hooks":hooks::stats(),"key_to_placed_us":self.key_latencies,"key_to_dispatch_us":self.dispatch_latencies,"recent_transactions":self.transactions,"last_error":self.error,"last_focus_refusal":self.last_focus_refusal})
+                json!({"process_id":process::id(),"executable":std::env::current_exe()?,"config_path":config_path(&self.options),"config_explicit":self.options.config.is_some(),"carousel_active":self.carousel.is_active(),"workspace_handoff":{"pending":self.handoff_pending(),"retry":self.handoff_retry,"last_duration_us":self.handoff.last_duration.as_micros(),"error":self.handoff_error},"session_suspended":self.session_suspended,"paused":self.world.paused,"token":platform::token_capabilities(process::id())?,"uptime_seconds":self.started.elapsed().as_secs_f64(),"ready_us":self.ready_us,"revision":self.world.revision,"managed_windows":self.world.windows.len(),"resources":runtime::resource_stats()?,"surface_pixel_bytes":self.surfaces.as_ref().map_or(0, Surfaces::surface_pixel_bytes),"renderer":self.surfaces.as_ref().map(Surfaces::diagnostics),"hooks":hooks::stats(),"key_to_placed_us":self.key_latencies,"key_to_dispatch_us":self.dispatch_latencies,"recent_transactions":self.transactions,"last_error":self.error,"last_focus_refusal":self.last_focus_refusal})
             }
             _ => bail!("unknown query {query:?}"),
         })
@@ -2033,6 +2271,21 @@ pub fn doctor(options: &Options, words: &[String]) -> Result<()> {
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_handoff_respects_external_focus_and_guards_close_until_activation() {
+    let old = WindowId(1);
+    let new = WindowId(2);
+    let sibling = WindowId(3);
+    let external = WindowId(4);
+    assert!(handoff_may_focus(Some(old), Some(old), new, |_| false));
+    assert!(handoff_may_focus(Some(sibling), Some(old), new, |id| id == sibling));
+    assert!(!handoff_may_focus(Some(external), Some(old), new, |_| false));
+    assert!(check_close_foreground(new, Some(old)).is_err());
+    assert!(check_close_foreground(new, Some(external)).is_err());
+    assert!(check_close_foreground(new, Some(new)).is_ok());
 }
 
 #[cfg(test)]

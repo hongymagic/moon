@@ -102,6 +102,7 @@ impl Tracker {
         foreground: Option<WindowId>,
         native: Option<(WindowId, MonitorId)>,
         only: Option<&str>,
+        workspace_handoff: bool,
     ) -> Games {
         self.observed_foreground = foreground;
         self.manual.retain(|id, (who, _)| who.live(*id));
@@ -182,7 +183,10 @@ impl Tracker {
             let visible = !minimized
                 && !platform::is_hidden_by_app(*id)
                 && platform::cloaked(*id).unwrap_or(0) == 0
-                && (input || platform::window_on_current_virtual_desktop(*id).unwrap_or(false));
+                // During a handoff Explorer may be busy. Protect an already
+                // visible game using native hit testing and the last presentation
+                // state; ordinary reconciliation verifies its shell desktop again.
+                && (input || workspace_handoff || platform::window_on_current_virtual_desktop(*id).unwrap_or(false));
             game.presenting = visible
                 && (input
                     || (foreground.is_none() && game.presenting)

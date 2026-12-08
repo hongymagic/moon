@@ -15,8 +15,13 @@ A workspace change during motion continues from the currently displayed position
 Reversing direction returns to an already visible workspace without first snapping
 to the previous destination. Only the visible pages and one incoming page are
 retained, with a maximum of three pages per monitor; there is no queue of obsolete
-transitions. The 200 ms easing duration is unchanged. Native focus and final window
-placement commit immediately, independently of the visual interpolation.
+transitions. The slide takes 200 ms. A workspace command acknowledges the new
+selection while a worker positions its windows. Each monitor keeps its outgoing
+windows visible until the incoming windows reach their target rectangles and
+Windows confirms they are visible. The slide can hold its final frame during
+that handoff. Moon then focuses the selected window if the user has kept focus
+on the switching workspace. A new workspace request supersedes an unfinished
+handoff. `moon query stats` reports native progress in `workspace_handoff`.
 
 Pointer input, display changes and invalid source windows cancel presentation.
 The animation preference is rechecked during an active transition so disabling

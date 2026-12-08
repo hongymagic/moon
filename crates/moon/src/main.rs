@@ -6,6 +6,8 @@ use std::{fs, path::PathBuf};
 mod daemon;
 #[cfg(windows)]
 mod gaming;
+#[cfg(windows)]
+mod handoff;
 #[cfg(any(windows, test))]
 mod journal;
 #[cfg(any(windows, test))]

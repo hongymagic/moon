@@ -2,6 +2,7 @@
 use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -11,9 +12,12 @@ use windows::{
             Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance, IServiceProvider},
             ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
             Threading::{
-                CreateMutexW, GR_GDIOBJECTS, GetCurrentProcess, GetCurrentThreadId,
-                GetGuiResources, GetProcessHandleCount, GetProcessTimes, INFINITE, OpenProcess,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateMutexW, CreateWaitableTimerExW,
+                GR_GDIOBJECTS, GetCurrentProcess, GetCurrentThreadId, GetGuiResources,
+                GetProcessHandleCount, GetProcessTimes, INFINITE, OpenProcess,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                SYNCHRONIZATION_SYNCHRONIZE, SetWaitableTimer, TIMER_MODIFY_STATE,
+                WaitForSingleObject,
             },
             Variant::VARIANT,
         },
@@ -744,8 +748,79 @@ pub fn wake(thread: u32) {
 
 /// One timer per second services clocks/config checks. Input wakes this immediately.
 pub fn pump(wait_ms: u32) -> bool {
+    pump_messages(wait_ms, None)
+}
+
+/// Wakes the normal message pump for an animation deadline without changing
+/// system timer resolution. Unavailable high-resolution timers fall back to
+/// the message wait's timeout. No periodic timer runs on an idle desktop.
+pub struct FrameTimer(Option<HANDLE>);
+impl Default for FrameTimer {
+    fn default() -> Self {
+        let access = (TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE).0;
+        Self(unsafe {
+            CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, access).ok()
+        })
+    }
+}
+impl FrameTimer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn pump(&self, wait_ms: u32, deadline: Option<Instant>) -> bool {
+        let Some(deadline) = deadline else { return pump(wait_ms) };
+        let remaining = deadline.saturating_duration_since(Instant::now()).as_nanos();
+        if remaining == 0 || wait_ms == 0 {
+            return pump(0);
+        }
+        if let Some(handle) = self.0 {
+            // A negative due time is relative, in 100-nanosecond units. Round
+            // up so a timer signal cannot accidentally consume a future frame.
+            let due = -(remaining.div_ceil(100).min(i64::MAX as u128) as i64);
+            if unsafe { SetWaitableTimer(handle, &due, 0, None, None, false) }.is_ok() {
+                return pump_messages(wait_ms, Some(std::slice::from_ref(&handle)));
+            }
+        }
+        pump(wait_ms.min(remaining.div_ceil(1_000_000).min(u128::from(u32::MAX)) as u32))
+    }
+}
+impl Drop for FrameTimer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0 {
+            let _ = unsafe { CloseHandle(handle) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_timer_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn animation_wait_preserves_queued_messages_and_the_timeout_fallback() {
+        let thread = message_thread();
+        for timer in [FrameTimer::new(), FrameTimer(None)] {
+            // WM_QUIT is thread-local. A scheduled frame must never prevent the
+            // existing pump from noticing a shutdown message immediately.
+            unsafe { PostThreadMessageW(thread, WM_QUIT, Default::default(), Default::default()) }
+                .unwrap();
+            let distant = Instant::now() + Duration::from_secs(10);
+            assert!(!timer.pump(1000, Some(distant)));
+            // Re-arm a much earlier deadline and exercise the timeout path as
+            // well. Other native messages may legitimately wake it sooner.
+            let frame = Instant::now() + Duration::from_millis(8);
+            while Instant::now() < frame {
+                assert!(timer.pump(1000, Some(frame)));
+            }
+            assert!(timer.pump(0, Some(frame)));
+        }
+    }
+}
+
+fn pump_messages(wait_ms: u32, handles: Option<&[HANDLE]>) -> bool {
     unsafe {
-        MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        MsgWaitForMultipleObjectsEx(handles, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT {

@@ -1,11 +1,13 @@
 //! Short-lived, clipped DWM presentation for workspace canvases.
 //! No foreign styles, regions, parenting, capture or input injection are used.
 use crate::platform;
+mod refresh;
 use moon_core::{
     geometry::{Point, Rect},
     ids::{WindowId, WorkspaceId},
     motion::WorkspaceMotion,
 };
+pub use refresh::{DisplayRate, active_display_rates};
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -14,7 +16,13 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Dwm::*,
+        Graphics::{
+            Dwm::*,
+            Gdi::{
+                DEVMODEW, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+                GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow,
+            },
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
@@ -24,11 +32,68 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, Result, w},
+    core::{BOOL, PCWSTR, Result, w},
 };
 
 const WAKE: u32 = WM_APP + 59;
 const DURATION: Duration = Duration::from_millis(200);
+
+/// Each overlay follows its own monitor's nominal mode. Deadlines stay on the
+/// original timeline even if the pump wakes early or a previous frame was late.
+struct FrameCadence {
+    period: Duration,
+    presented: Duration,
+    next: Option<Duration>,
+}
+impl FrameCadence {
+    fn new(hz: impl Into<f64>) -> Self {
+        // Windows uses 0/1 for an unspecified mode. Reject implausible driver
+        // values as well, so a bad report cannot spin the message loop.
+        let hz = hz.into();
+        let hz = if (2.0..=1000.0).contains(&hz) { hz } else { 60.0 };
+        let period = Duration::from_secs_f64(1.0 / hz);
+        Self { period, presented: Duration::ZERO, next: Some(period.min(DURATION)) }
+    }
+    fn for_window(window: HWND, rates: &[DisplayRate]) -> Self {
+        let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if monitor.is_invalid()
+            || !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool()
+        {
+            return Self::new(60);
+        }
+        let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+        let device = String::from_utf16_lossy(&info.szDevice[..end]);
+        if let Some(rate) = rates.iter().find(|rate| rate.device == device) {
+            return Self::new(rate.hz());
+        }
+        let hz = if unsafe {
+            EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode)
+        }
+        .as_bool()
+            && mode.dmFields.contains(DM_DISPLAYFREQUENCY)
+        {
+            mode.dmDisplayFrequency
+        } else {
+            0
+        };
+        Self::new(hz)
+    }
+    fn record(&mut self, elapsed: Duration) {
+        self.presented = elapsed.min(DURATION);
+        self.next = if elapsed >= DURATION {
+            None
+        } else {
+            let next_period = (elapsed.as_nanos() / self.period.as_nanos() + 1) as u32;
+            Some((self.period * next_period).min(DURATION))
+        };
+    }
+    fn progress(&self) -> f64 {
+        self.presented.as_secs_f64() / DURATION.as_secs_f64()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowRef {
@@ -226,9 +291,13 @@ fn create_window(input: &Rc<Input>, rect: Option<Rect>) -> Result<OwnedWindow> {
 }
 
 fn valid(window: WindowRef) -> bool {
+    source_valid(window, true)
+}
+fn source_valid(window: WindowRef, verify_desktop: bool) -> bool {
     if platform::process_id(window.id) != window.process_id
         || !platform::is_window(window.id)
-        || !platform::window_on_current_virtual_desktop(window.id).unwrap_or(false)
+        || verify_desktop
+            && !platform::window_on_current_virtual_desktop(window.id).unwrap_or(false)
     {
         return false;
     }
@@ -352,6 +421,7 @@ impl Thumbnail {
 struct DesktopBackground {
     thumbnail: Thumbnail,
     bounds: Rect,
+    crop: Cell<Option<RECT>>,
     #[cfg(test)]
     fixture: Option<OwnedWindow>,
 }
@@ -370,6 +440,7 @@ impl DesktopBackground {
         let background = Self {
             thumbnail: Thumbnail::register(destination, source)?,
             bounds: Rect::from_edges(bounds.left, bounds.top, bounds.right, bounds.bottom),
+            crop: Cell::new(None),
             #[cfg(test)]
             fixture: None,
         };
@@ -406,6 +477,14 @@ impl DesktopBackground {
         let dimensions = unsafe { DwmQueryThumbnailSourceSize(self.thumbnail.handle)? };
         let source = desktop_crop(self.bounds, dimensions, viewport)
             .ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
+        self.submit_crop(viewport, source).map(|_| ())
+    }
+    fn submit_crop(&self, viewport: Rect, source: RECT) -> Result<bool> {
+        // DWM keeps a registered thumbnail live. Its wallpaper can change
+        // without resubmitting identical source and destination rectangles.
+        if self.crop.get() == Some(source) {
+            return Ok(false);
+        }
         unsafe {
             DwmUpdateThumbnailProperties(
                 self.thumbnail.handle,
@@ -426,8 +505,10 @@ impl DesktopBackground {
                     fVisible: true.into(),
                     fSourceClientAreaOnly: false.into(),
                 },
-            )
+            )?;
         }
+        self.crop.set(Some(source));
+        Ok(true)
     }
 }
 
@@ -500,9 +581,10 @@ struct Overlay {
     window: OwnedWindow,
     spec: Transition,
     motion: WorkspaceMotion,
+    cadence: FrameCadence,
 }
 impl Overlay {
-    fn new(input: &Rc<Input>, spec: Transition) -> Result<Self> {
+    fn new(input: &Rc<Input>, spec: Transition, rates: &[DisplayRate]) -> Result<Self> {
         let window = create_window(input, Some(spec.viewport))?;
         // Do not show a solid-colour substitute if the desktop cannot cover this
         // viewport. prepare() then leaves the native workspace switch immediate.
@@ -512,7 +594,8 @@ impl Overlay {
             PresentedPage::new(window.0, spec.to_workspace, spec.to.clone())?,
         ];
         let motion = WorkspaceMotion::new(spec.from_workspace, spec.to_workspace, spec.direction);
-        Ok(Self { pages, background, window, spec, motion })
+        let cadence = FrameCadence::for_window(window.0, rates);
+        Ok(Self { pages, background, window, spec, motion, cadence })
     }
     fn can_retarget(&self, spec: &Transition) -> bool {
         self.spec.viewport == spec.viewport
@@ -527,7 +610,7 @@ impl Overlay {
                 .iter()
                 .find(|page| page.workspace == spec.to_workspace)
                 .is_none_or(|page| page.windows == spec.to)
-            && self.valid()
+            && self.sources_valid(true)
     }
     fn retarget(&mut self, spec: Transition, progress: f64) -> Result<()> {
         let motion = self.motion.retarget(spec.to_workspace, spec.direction, progress);
@@ -583,9 +666,13 @@ impl Overlay {
         }
         Ok(())
     }
-    fn valid(&self) -> bool {
+    fn sources_valid(&self, verify_desktop: bool) -> bool {
         self.background.valid()
-            && self.pages.iter().flat_map(|page| &page.windows).all(|page| valid(page.window))
+            && self
+                .pages
+                .iter()
+                .flat_map(|page| &page.windows)
+                .all(|page| source_valid(page.window, verify_desktop))
     }
     fn withdraw(&self) {
         unsafe {
@@ -615,6 +702,8 @@ pub struct Carousel {
     hook: Option<HHOOK>,
     overlays: Vec<Overlay>,
     started: Option<Instant>,
+    display_rates: Option<Vec<DisplayRate>>,
+    next_held_check: Option<Instant>,
 }
 impl Carousel {
     pub fn new() -> Result<Self> {
@@ -637,10 +726,21 @@ impl Carousel {
         let wake = create_window(&input, None)?;
         input.wake.set(wake.0);
         INPUT.with(|slot| *slot.borrow_mut() = Rc::downgrade(&input));
-        Ok(Self { input, _wake: wake, hook: None, overlays: Vec::new(), started: None })
+        Ok(Self {
+            input,
+            _wake: wake,
+            hook: None,
+            overlays: Vec::new(),
+            started: None,
+            display_rates: None,
+            next_held_check: None,
+        })
     }
     pub fn is_active(&self) -> bool {
         !self.overlays.is_empty()
+    }
+    pub fn invalidate_display_rates(&mut self) {
+        self.display_rates = None;
     }
     fn retire_hook(&mut self) {
         if !self.is_active()
@@ -656,6 +756,7 @@ impl Carousel {
         self.input.showing.set(false);
         self.overlays.clear();
         self.started = None;
+        self.next_held_check = None;
         self.input.viewports.borrow_mut().clear();
         self.input.cancelled.set(false);
         self.retire_hook();
@@ -694,9 +795,7 @@ impl Carousel {
             return Ok(false);
         }
         if self.is_active() {
-            let progress = self.progress();
-            let compatible = progress < 1.0
-                && specs.len() == self.overlays.len()
+            let compatible = specs.len() == self.overlays.len()
                 && specs
                     .iter()
                     .all(|spec| self.overlays.iter().any(|overlay| overlay.can_retarget(spec)));
@@ -706,10 +805,13 @@ impl Carousel {
                         let overlay = self
                             .overlays
                             .iter_mut()
-                            .find(|overlay| overlay.can_retarget(spec))
+                            .find(|overlay| overlay.spec.viewport == spec.viewport)
                             .expect("compatible overlay was checked");
-                        overlay.retarget(spec.clone(), progress)?;
+                        // A mixed-refresh monitor can still be showing its
+                        // previous frame. Retarget from its submitted position.
+                        overlay.retarget(spec.clone(), overlay.cadence.progress())?;
                         overlay.draw(0.0)?;
+                        overlay.cadence.record(Duration::ZERO);
                     }
                     // Retain the already visible popups and mouse ownership. Only
                     // their thumbnail positions and bounded page set change.
@@ -731,8 +833,9 @@ impl Carousel {
             GetCursorPos(&mut origin)?;
         }
         self.input.origin.set(origin);
+        let rates = self.display_rates.get_or_insert_with(active_display_rates);
         let built: Result<Vec<_>> =
-            specs.iter().map(|spec| Overlay::new(&self.input, spec.clone())).collect();
+            specs.iter().map(|spec| Overlay::new(&self.input, spec.clone(), rates)).collect();
         let Ok(overlays) = built else {
             self.cancel();
             return Ok(false);
@@ -789,42 +892,70 @@ impl Carousel {
             }
         }
     }
-    fn progress(&self) -> f64 {
-        self.started.map_or(0.0, |time| time.elapsed().as_secs_f64() / DURATION.as_secs_f64())
+    pub fn next_frame_deadline(&self) -> Option<Instant> {
+        let started = self.started?;
+        self.overlays
+            .iter()
+            .filter_map(|overlay| overlay.cadence.next)
+            .min()
+            .map(|next| started + next)
     }
     pub fn animate(&mut self) -> Result<()> {
         if self.is_active() {
             self.started = Some(Instant::now());
+            self.next_held_check = None;
             self.tick()?;
         }
         Ok(())
     }
     pub fn tick(&mut self) -> Result<()> {
-        let allowed = !self.is_active() || motion_allowed();
-        self.tick_with_motion_allowed(allowed)
+        self.tick_handoff(false)
     }
-    fn tick_with_motion_allowed(&mut self, motion_allowed: bool) -> Result<()> {
+    /// Retain the final composed destination while its native windows settle.
+    /// Input, accessibility preferences and stale sources can still cancel it.
+    pub fn tick_handoff(&mut self, pending: bool) -> Result<()> {
+        let allowed = !self.is_active() || motion_allowed();
+        self.tick_at(Instant::now(), allowed, pending)
+    }
+    fn tick_at(&mut self, now: Instant, motion_allowed: bool, pending: bool) -> Result<()> {
         if !self.is_active() {
             self.retire_hook();
             return Ok(());
         }
+        let elapsed =
+            self.started.map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+        let check_held = self.next_held_check.is_none_or(|deadline| now >= deadline);
         if self.input.cancelled.get()
             || !motion_allowed
-            || self.overlays.iter().any(|overlay| !overlay.valid())
+            || (elapsed >= DURATION && !pending)
+            || self.overlays.iter().any(|overlay| {
+                // Early wakes still check HWND, process and capture protection.
+                // Query Explorer membership before submitting each frame.
+                let due = overlay.cadence.next.map_or(check_held, |next| elapsed >= next);
+                !overlay.sources_valid(due)
+            })
         {
             self.cancel();
             return Ok(());
         }
-        let progress = self.progress();
-        if progress >= 1.0 {
-            self.cancel();
+        if self.started.is_none() {
             return Ok(());
         }
-        for overlay in &self.overlays {
+        if elapsed >= DURATION && check_held {
+            // A waiting destination stays static. Spurious pump wakes still
+            // verify lifetime and capture affinity without flooding Explorer.
+            self.next_held_check = Some(now + Duration::from_millis(16));
+        }
+        for overlay in &mut self.overlays {
+            if !overlay.cadence.next.is_some_and(|next| elapsed >= next) {
+                continue;
+            }
+            let progress = elapsed.min(DURATION).as_secs_f64() / DURATION.as_secs_f64();
             if let Err(error) = overlay.draw(progress) {
                 self.cancel();
                 return Err(error);
             }
+            overlay.cadence.record(elapsed);
         }
         Ok(())
     }
@@ -855,6 +986,7 @@ mod tests {
                 WindowRef { id, process_id: std::process::id() },
             )?,
             bounds: spec.viewport,
+            crop: Cell::new(None),
             fixture: Some(source),
         };
         let pages = vec![
@@ -862,7 +994,7 @@ mod tests {
             PresentedPage::new(window.0, spec.to_workspace, spec.to.clone())?,
         ];
         let motion = WorkspaceMotion::new(spec.from_workspace, spec.to_workspace, spec.direction);
-        Ok(Overlay { pages, background, window, spec, motion })
+        Ok(Overlay { pages, background, window, spec, motion, cadence: FrameCadence::new(60) })
     }
 
     #[test]
@@ -925,22 +1057,22 @@ mod tests {
                     carousel.input.cancelled.set(true);
                     carousel.cancel();
                 }
-                "reduced-motion" => carousel.tick_with_motion_allowed(false).unwrap(),
+                "reduced-motion" => carousel.tick_at(Instant::now(), false, true).unwrap(),
                 "monitor-removed" => assert!(!carousel.prepare(&[]).unwrap()),
                 "expiry" => {
                     carousel.started = Some(Instant::now() - DURATION);
-                    carousel.tick_with_motion_allowed(true).unwrap();
+                    carousel.tick_at(Instant::now(), true, false).unwrap();
                 }
                 "shell-replaced" => {
                     carousel.overlays[0].background.thumbnail.source.process_id = u32::MAX;
-                    carousel.tick_with_motion_allowed(true).unwrap();
+                    carousel.tick_at(Instant::now(), true, true).unwrap();
                 }
                 _ => {
                     carousel.overlays[0].pages[0].windows.push(PageWindow {
                         window: WindowRef { id: WindowId(0), process_id: u32::MAX },
                         rect: spec.viewport,
                     });
-                    carousel.tick_with_motion_allowed(true).unwrap();
+                    carousel.tick_at(Instant::now(), true, true).unwrap();
                 }
             }
             assert!(!carousel.is_active(), "{reason}");
@@ -954,12 +1086,98 @@ mod tests {
             let next_handle = next.window.0;
             carousel.overlays.push(next);
             carousel.started = Some(Instant::now());
-            carousel.tick_with_motion_allowed(true).unwrap();
+            carousel.tick_at(Instant::now(), true, false).unwrap();
             assert!(carousel.is_active());
             drop(carousel);
             assert!(!unsafe { IsWindow(Some(next_handle)) }.as_bool());
             assert!(INPUT.with(|slot| slot.borrow().upgrade().is_none()));
         }
+    }
+
+    #[test]
+    fn frames_follow_each_monitor_without_catch_up_or_extra_early_submissions() {
+        let mut carousel = Carousel::new().unwrap();
+        let start = Instant::now();
+        carousel.started = Some(start);
+        for hz in [60, 120, 144] {
+            let spec = Transition {
+                from_workspace: WorkspaceId(0),
+                to_workspace: WorkspaceId(1),
+                from: vec![],
+                to: vec![],
+                viewport: Rect::new(0, 0, 40, 40),
+                direction: 1,
+            };
+            let mut overlay = hidden_overlay(&carousel.input, spec).unwrap();
+            overlay.cadence = FrameCadence::new(hz);
+            carousel.overlays.push(overlay);
+        }
+        // A burst of messages before the fastest display's deadline cannot
+        // advance any viewport. At 7 ms only the 144 Hz output is due.
+        for ms in [1, 2, 3, 4, 5, 6, 7] {
+            carousel.tick_at(start + Duration::from_millis(ms), true, true).unwrap();
+        }
+        let presented = |carousel: &Carousel| {
+            carousel.overlays.iter().map(|o| o.cadence.presented.as_millis()).collect::<Vec<_>>()
+        };
+        assert_eq!(presented(&carousel), [0, 0, 7]);
+        assert_eq!(carousel.next_frame_deadline(), Some(start + FrameCadence::new(120).period));
+        carousel.tick_at(start + Duration::from_millis(9), true, true).unwrap();
+        assert_eq!(presented(&carousel), [0, 9, 7]);
+        // A delayed pump tick skips the missed refreshes. Its next frame still
+        // falls on the original time grid, rather than 173 ms + one period.
+        carousel.tick_at(start + Duration::from_millis(173), true, true).unwrap();
+        assert_eq!(presented(&carousel), [173, 173, 173]);
+        for overlay in &carousel.overlays {
+            let next = overlay.cadence.next.unwrap();
+            assert!(next > Duration::from_millis(173));
+            assert_eq!(next.as_nanos() % overlay.cadence.period.as_nanos(), 0);
+        }
+        carousel.tick_at(start + DURATION, true, true).unwrap();
+        assert_eq!(presented(&carousel), [200, 200, 200]);
+        assert_eq!(carousel.next_frame_deadline(), None);
+        carousel.tick_at(start + DURATION * 2, true, false).unwrap();
+        assert!(!carousel.is_active());
+    }
+
+    #[test]
+    fn fallback_uses_60_hz_and_retarget_resets_only_the_new_animation_timeline() {
+        for hz in [0, 1, u32::MAX] {
+            assert_eq!(FrameCadence::new(hz).period, FrameCadence::new(60).period);
+        }
+        let mut cadence = FrameCadence::new(144);
+        cadence.record(Duration::from_millis(50));
+        let original = WorkspaceMotion::new(WorkspaceId(0), WorkspaceId(1), 1);
+        let reverse = original.retarget(WorkspaceId(0), -1, cadence.progress());
+        for page in &reverse.pages {
+            let old = original.pages.iter().find(|old| old.workspace == page.workspace).unwrap();
+            assert_eq!(page.position(0.0), old.position(0.25));
+        }
+        cadence.record(Duration::ZERO);
+        assert_eq!(cadence.next, Some(FrameCadence::new(144).period));
+        assert_eq!(cadence.progress(), 0.0);
+    }
+
+    #[test]
+    fn live_background_submits_only_changed_thumbnail_crops() -> Result<()> {
+        let carousel = Carousel::new()?;
+        let viewport = Rect::new(0, 0, 40, 40);
+        let overlay = hidden_overlay(
+            &carousel.input,
+            Transition {
+                from_workspace: WorkspaceId(0),
+                to_workspace: WorkspaceId(1),
+                from: vec![],
+                to: vec![],
+                viewport,
+                direction: 1,
+            },
+        )?;
+        let full = RECT { left: 0, top: 0, right: 40, bottom: 40 };
+        assert!(overlay.background.submit_crop(viewport, full)?);
+        assert!(!overlay.background.submit_crop(viewport, full)?);
+        assert!(overlay.background.submit_crop(viewport, RECT { right: 39, ..full })?);
+        Ok(())
     }
 
     #[test]

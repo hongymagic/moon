@@ -610,7 +610,12 @@ try {
     if ($destinationWindows.Count -ne 1) {throw 'Expected one owned window on the destination workspace.'}
     $closing=[long]$destinationWindows[0].id
     Assert-HelperIdentity $closing
+    Assert-Placements
     if ($foregroundAvailable) {
+        Wait-Until -Seconds 5 -Description 'destination helper receives native and logical focus before close' -Condition {
+            [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -eq $closing -and
+                (Invoke-Moon query world).focused -eq $closing
+        }
         $null = Invoke-Moon close
     } elseif (![MoonIntegrationNative]::PostMessageW([IntPtr]$closing,0x10,[IntPtr]::Zero,[IntPtr]::Zero)) {
         throw [ComponentModel.Win32Exception]::new()
