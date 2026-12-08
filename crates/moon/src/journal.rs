@@ -4,11 +4,12 @@ use moon_core::{geometry::Rect, ids::WindowId};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 const JOURNAL_VERSION: u32 = 1;
@@ -89,31 +90,71 @@ fn save_atomic(path: &Path, content: &[u8]) -> Result<()> {
     file.write_all(content)?;
     file.sync_all()?;
     drop(file);
+    publish_file(&tmp, path)
+}
+
+fn publish_file(tmp: &Path, path: &Path) -> Result<()> {
     #[cfg(windows)]
-    moon_win::runtime::atomic_replace(&tmp, path)?;
+    moon_win::runtime::atomic_replace(tmp, path)?;
     #[cfg(not(windows))]
-    fs::rename(&tmp, path)?;
+    fs::rename(tmp, path)?;
     Ok(())
 }
 
 pub struct WorkspaceHistory {
     path: PathBuf,
     pub saved: Arc<AppWorkspaces>,
+    retry: bool,
+    last_sequence: u64,
 }
 
 impl WorkspaceHistory {
     pub fn open(path: PathBuf) -> Self {
-        let saved = read_app_workspaces(&path).unwrap_or_else(|error| {
-            eprintln!("moon: read app workspace history {}: {error:#}", path.display());
-            AppWorkspaces::new()
-        });
-        Self { path, saved: Arc::new(saved) }
+        let mut history = Self { path, saved: Arc::default(), retry: false, last_sequence: 0 };
+        let opened = (|| -> Result<AppWorkspaces> {
+            let mut pending = history.pending_files()?;
+            if pending.is_empty() {
+                return read_app_workspaces(&history.path);
+            }
+            history.last_sequence = pending.last().unwrap().0;
+            history.retry = true;
+            if let Some(_lock) = history.try_lock()? {
+                let merged = history.merge_pending()?;
+                history.retry = false;
+                return Ok(merged);
+            }
+            // Another session can finish merging between directory enumeration and
+            // reading a delta. Its replacement base always precedes its first deletion.
+            for _ in 0..3 {
+                if let Some(values) = history.read_snapshot(&pending)? {
+                    return Ok(values);
+                }
+                pending = history.pending_files()?;
+            }
+            // With sustained concurrent merges use one complete, newly published
+            // base. Any outstanding delta remains durable for the worker to retry.
+            read_app_workspaces(&history.path)
+        })();
+        match opened {
+            Ok(saved) => history.saved = Arc::new(saved),
+            Err(error) => {
+                eprintln!("moon: read app workspace history {}: {error:#}", history.path.display());
+                history.saved = Arc::new(read_app_workspaces(&history.path).unwrap_or_default());
+            }
+        }
+        history
     }
 
-    fn save_changes(&mut self, updated: &Arc<AppWorkspaces>) -> Result<()> {
-        if self.saved == *updated {
-            return Ok(());
+    fn read_snapshot(&self, files: &[(u64, PathBuf)]) -> Result<Option<AppWorkspaces>> {
+        let mut values = read_app_workspaces(&self.path)?;
+        for (_, file) in files {
+            let Some(changes) = read_workspace_file(file)? else { return Ok(None) };
+            values.extend(changes);
         }
+        Ok(Some(values))
+    }
+
+    fn try_lock(&self) -> Result<Option<File>> {
         let parent = self.path.parent().context("app workspace history has no parent directory")?;
         fs::create_dir_all(parent)?;
         let lock = OpenOptions::new()
@@ -122,29 +163,170 @@ impl WorkspaceHistory {
             .create(true)
             .truncate(false)
             .open(self.path.with_extension("lock"))?;
-        lock.lock()?;
-        // Another Moon session can share this profile. Merge only this session's changes.
-        let mut history = read_app_workspaces(&self.path)?;
-        for (app, name) in updated.iter() {
-            if self.saved.get(app) != Some(name) {
-                history.insert(app.clone(), name.clone());
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    fn pending_files(&self) -> Result<Vec<(u64, PathBuf)>> {
+        let entries = match fs::read_dir(self.path.with_extension("pending")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(sequence) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            if sequence.len() == 16
+                && let Ok(sequence) = u64::from_str_radix(sequence, 16)
+                && entry.file_type()?.is_file()
+            {
+                files.push((sequence, entry.path()));
             }
         }
-        let content = serde_json::to_vec(&history)?;
-        if content.len() as u64 > MAX_WORKSPACE_HISTORY_BYTES {
-            bail!("app workspace history exceeds 1 MiB");
+        files.sort_unstable();
+        Ok(files)
+    }
+
+    fn merged_through(&self) -> Result<u64> {
+        let mut file = match File::open(self.path.with_extension("pending").join("merged-through"))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = [0u8; 8];
+        file.read_exact(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn defer(&mut self, changes: &AppWorkspaces) -> Result<()> {
+        let directory = self.path.with_extension("pending");
+        fs::create_dir_all(&directory)?;
+        let contents = workspace_bytes(changes)?;
+        let mut sequence = self.last_sequence.max(self.merged_through()?);
+        loop {
+            sequence = sequence.checked_add(1).context("workspace history sequence exhausted")?;
+            let dest = directory.join(format!("{sequence:016x}.json"));
+            if dest.try_exists()? {
+                continue;
+            }
+            let stage = dest.with_extension("tmp");
+            // Reserve a name even when different machines share this config or a
+            // previous writer crashed. A partial file is never visible to readers.
+            let mut file = match File::create_new(&stage) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            };
+            // A merger may have retired this sequence since our first read. Its
+            // watermark is durable before it frees any name. A failed new write
+            // leaves only an ignored reservation, so later writers cannot fill a
+            // gap before an already published update.
+            let retired = self.merged_through()?;
+            if sequence <= retired || dest.try_exists()? {
+                drop(file);
+                fs::remove_file(&stage)?;
+                sequence = sequence.max(retired);
+                continue;
+            }
+            file.write_all(&contents)?;
+            file.sync_all()?;
+            drop(file);
+            publish_file(&stage, &dest)?;
+            self.last_sequence = sequence;
+            return Ok(());
         }
-        save_atomic(&self.path, &content)?;
+    }
+
+    fn merge_pending(&self) -> Result<AppWorkspaces> {
+        let files = self.pending_files()?;
+        let mut merged = read_app_workspaces(&self.path)?;
+        if !files.is_empty() {
+            for (_, file) in &files {
+                merged.extend(read_app_workspaces(file)?);
+            }
+            save_app_workspaces(&self.path, &merged)?;
+            let highest = files.last().unwrap().0;
+            if highest > self.merged_through()? {
+                save_atomic(
+                    &self.path.with_extension("pending").join("merged-through"),
+                    &highest.to_le_bytes(),
+                )?;
+            }
+            // If interrupted midway, replaying the remaining suffix produces the same result.
+            for (_, file) in files {
+                fs::remove_file(file)?;
+            }
+        }
+        Ok(merged)
+    }
+
+    fn save_changes(&mut self, updated: &Arc<AppWorkspaces>) -> Result<()> {
+        if !self.retry && self.saved == *updated {
+            return Ok(());
+        }
+        let changes: AppWorkspaces = updated
+            .iter()
+            .filter(|(app, name)| self.saved.get(*app) != Some(*name))
+            .map(|(app, name)| (app.clone(), name.clone()))
+            .collect();
+        let lock = self.try_lock()?;
+        if lock.is_none() {
+            if !changes.is_empty() {
+                self.defer(&changes)?;
+                self.retry = true;
+            }
+            self.saved = updated.clone();
+            return Ok(());
+        }
+        let pending = self.pending_files()?;
+        if !changes.is_empty() {
+            if pending.is_empty() {
+                let mut merged = read_app_workspaces(&self.path)?;
+                merged.extend(changes);
+                save_app_workspaces(&self.path, &merged)?;
+            } else {
+                self.defer(&changes)?;
+                self.retry = true;
+            }
+        }
         self.saved = updated.clone();
+        if self.retry || !pending.is_empty() {
+            self.merge_pending()?;
+            self.retry = false;
+        }
         Ok(())
     }
 }
 
+fn save_app_workspaces(path: &Path, values: &AppWorkspaces) -> Result<()> {
+    save_atomic(path, &workspace_bytes(values)?)
+}
+
+fn workspace_bytes(values: &AppWorkspaces) -> Result<Vec<u8>> {
+    let contents = serde_json::to_vec(values)?;
+    if contents.len() as u64 > MAX_WORKSPACE_HISTORY_BYTES {
+        bail!("app workspace history exceeds 1 MiB");
+    }
+    Ok(contents)
+}
+
 fn read_app_workspaces(path: &Path) -> Result<AppWorkspaces> {
+    Ok(read_workspace_file(path)?.unwrap_or_default())
+}
+
+fn read_workspace_file(path: &Path) -> Result<Option<AppWorkspaces>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(AppWorkspaces::new());
+            return Ok(None);
         }
         Err(error) => return Err(error.into()),
     };
@@ -153,7 +335,9 @@ fn read_app_workspaces(path: &Path) -> Result<AppWorkspaces> {
     if content.len() as u64 > MAX_WORKSPACE_HISTORY_BYTES {
         bail!("app workspace history exceeds 1 MiB");
     }
-    serde_json::from_slice(&content).context("parse app workspace history")
+    serde_json::from_slice(&content)
+        .map(Some)
+        .with_context(|| format!("parse app workspace history {}", path.display()))
 }
 
 #[derive(Default)]
@@ -176,10 +360,16 @@ pub struct JournalWriter {
 impl JournalWriter {
     pub fn start(path: PathBuf, mut history: Option<WorkspaceHistory>) -> Result<Self> {
         let mut history_error = false;
-        Self::spawn(move |journal| {
-            journal.save(&path)?;
+        let retry = history.as_ref().is_some_and(|history| history.retry);
+        let mut desired =
+            history.as_ref().map_or_else(Arc::default, |history| history.saved.clone());
+        Self::worker(retry, move |checkpoint| {
+            if let Some(journal) = checkpoint {
+                journal.save(&path)?;
+                desired = journal.app_workspaces;
+            }
             if let Some(history) = &mut history {
-                match history.save_changes(&journal.app_workspaces) {
+                match history.save_changes(&desired) {
                     Ok(()) => history_error = false,
                     Err(error) if !history_error => {
                         eprintln!(
@@ -190,33 +380,61 @@ impl JournalWriter {
                     }
                     Err(_) => {}
                 }
+                return Ok(history.retry || history_error);
             }
-            Ok(())
+            Ok(false)
         })
     }
 
+    #[cfg(test)]
     fn spawn(mut save: impl FnMut(Journal) -> Result<()> + Send + 'static) -> Result<Self> {
+        Self::worker(false, move |checkpoint| {
+            save(checkpoint.expect("test writer only receives submitted checkpoints"))?;
+            Ok(false)
+        })
+    }
+
+    fn worker(
+        mut retry: bool,
+        mut save: impl FnMut(Option<Journal>) -> Result<bool> + Send + 'static,
+    ) -> Result<Self> {
         let state = Arc::new((Mutex::new(WriterState::default()), Condvar::new()));
         let shared = state.clone();
         let worker = thread::Builder::new().name("moon-journal".into()).spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 loop {
-                    let (sequence, journal) = {
+                    let checkpoint = {
                         let (lock, wake) = &*shared;
                         let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
                         while state.pending.is_none() && !state.stopping {
-                            state = wake.wait(state).unwrap_or_else(|error| error.into_inner());
+                            if retry {
+                                let (next, timeout) = wake
+                                    .wait_timeout(state, Duration::from_secs(1))
+                                    .unwrap_or_else(|error| error.into_inner());
+                                state = next;
+                                if timeout.timed_out() {
+                                    break;
+                                }
+                            } else {
+                                state = wake.wait(state).unwrap_or_else(|error| error.into_inner());
+                            }
                         }
                         if state.stopping {
                             return;
                         }
-                        state.pending.take().expect("pending snapshot was checked")
+                        state.pending.take()
                     };
-                    let result = save(journal);
+                    let sequence = checkpoint.as_ref().map(|(sequence, _)| *sequence);
+                    let result = save(checkpoint.map(|(_, journal)| journal));
                     let (lock, wake) = &*shared;
                     let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
                     match result {
-                        Ok(()) => state.completed = sequence,
+                        Ok(again) => {
+                            retry = again;
+                            if let Some(sequence) = sequence {
+                                state.completed = sequence;
+                            }
+                        }
                         Err(error) => {
                             state.error = Some(format!("journal checkpoint failed: {error:#}"));
                             state.pending = None;
@@ -447,6 +665,189 @@ mod tests {
         assert_eq!(reopened.saved.len(), 2);
         assert_eq!(reopened.saved["reader"], "4");
         assert_eq!(reopened.saved["editor"], "7");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn history_lock_allows_recovery_save_and_exit_and_pending_changes_survive_restart() {
+        use std::process::{Command, Stdio};
+        const LOCK_OWNER: &str = "MOON_TEST_WORKSPACE_HISTORY_LOCK_OWNER";
+        const TEST_NAME: &str = "journal::tests::history_lock_allows_recovery_save_and_exit_and_pending_changes_survive_restart";
+        if let Some(directory) = std::env::var_os(LOCK_OWNER) {
+            let directory = PathBuf::from(directory);
+            let path = directory.join("history.json");
+            let lock = File::create_new(directory.join("history.lock")).unwrap();
+            lock.lock().unwrap();
+            let mut elsewhere = read_app_workspaces(&path).unwrap();
+            File::create_new(directory.join("locked")).unwrap();
+            // An exiting or panicking parent closes the pipe and releases the OS lock.
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
+            elsewhere.insert("mail".into(), "9".into());
+            save_app_workspaces(&path, &elsewhere).unwrap();
+            return;
+        }
+        let directory = std::env::temp_dir()
+            .join(format!("moon-history-contended-exit-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("history.json");
+        let journal = directory.join("journal.json");
+        let baseline = AppWorkspaces::from([("browser".into(), "1".into())]);
+        save_app_workspaces(&path, &baseline).unwrap();
+        let mut lock_owner = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(LOCK_OWNER, &directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !directory.join("locked").exists() {
+            assert!(
+                lock_owner.try_wait().unwrap().is_none(),
+                "lock owner exited before acquiring the lock"
+            );
+            assert!(std::time::Instant::now() < deadline, "lock owner did not become ready");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let (done, finished) = mpsc::channel();
+        let worker_path = path.clone();
+        let worker_journal = journal.clone();
+        let exiting = thread::spawn(move || {
+            let history = WorkspaceHistory::open(worker_path);
+            let mut state = checkpoint(1);
+            state.app_workspaces = history.saved.clone();
+            Arc::make_mut(&mut state.app_workspaces).insert("browser".into(), "2".into());
+            let writer = JournalWriter::start(worker_journal.clone(), Some(history)).unwrap();
+            writer.submit(state.clone()).unwrap();
+            writer.flush().unwrap();
+            state.world = serde_json::json!({"revision": 2});
+            Arc::make_mut(&mut state.app_workspaces).insert("browser".into(), "1".into());
+            Arc::make_mut(&mut state.app_workspaces).insert("editor".into(), "4".into());
+            writer.submit(state).unwrap();
+            writer.flush().unwrap();
+            drop(writer);
+            assert_eq!(Journal::read(&worker_journal).unwrap().world["revision"], 2);
+            fs::remove_file(worker_journal).unwrap();
+            done.send(()).unwrap();
+        });
+        let exited_while_locked = finished.recv_timeout(Duration::from_secs(5));
+        if exited_while_locked.is_ok() {
+            // A fresh launch while the lock is held can already route apps using the deltas.
+            let reopened = WorkspaceHistory::open(path.clone());
+            assert_eq!(reopened.saved["browser"], "1");
+            assert_eq!(reopened.saved["editor"], "4");
+        }
+        drop(lock_owner.stdin.take());
+        assert!(lock_owner.wait().unwrap().success());
+        exiting.join().unwrap();
+        exited_while_locked.expect("journal save and normal exit waited for workspace history");
+        let reopened = WorkspaceHistory::open(path.clone());
+        let persisted = read_app_workspaces(&path).unwrap();
+        assert_eq!(persisted, *reopened.saved);
+        assert_eq!(persisted["editor"], "4");
+        assert_eq!(persisted["mail"], "9");
+        assert_eq!(persisted["browser"], "1");
+        assert!(reopened.pending_files().unwrap().is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn idle_writer_merges_deferred_history_after_unlock_without_another_checkpoint() {
+        let directory = std::env::temp_dir()
+            .join(format!("moon-history-contended-idle-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("history.json");
+        let journal = directory.join("journal.json");
+        let lock = File::create(directory.join("history.lock")).unwrap();
+        lock.lock().unwrap();
+        let desired = Arc::new(AppWorkspaces::from([("editor".into(), "4".into())]));
+        let pending = path.with_extension("pending").join("0000000000000001.json");
+        save_app_workspaces(&pending, &desired).unwrap();
+        let reopened = WorkspaceHistory::open(path.clone());
+        assert_eq!(reopened.saved, desired);
+        let writer = JournalWriter::start(journal.clone(), Some(reopened)).unwrap();
+        drop(lock);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while read_app_workspaces(&path).unwrap() != *desired {
+            assert!(std::time::Instant::now() < deadline, "idle writer did not merge history");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(writer);
+        assert!(!journal.exists(), "retry must not recreate a window recovery journal");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn concurrent_deltas_survive_failed_merge_and_incomplete_file_is_ignored() {
+        let directory =
+            std::env::temp_dir().join(format!("moon-history-replay-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("history.json");
+        let history = WorkspaceHistory::open(path.clone());
+        let first = AppWorkspaces::from([("reader".into(), "2".into())]);
+        let second = AppWorkspaces::from([("editor".into(), "7".into())]);
+        // A prior writer stopped during staging. Both publishers start at the same sequence.
+        let pending = path.with_extension("pending");
+        fs::create_dir(&pending).unwrap();
+        fs::write(pending.join("0000000000000001.tmp"), b"{").unwrap();
+        let mut first_writer = WorkspaceHistory::open(path.clone());
+        let mut second_writer = WorkspaceHistory::open(path.clone());
+        thread::scope(|scope| {
+            let first = scope.spawn(|| first_writer.defer(&first));
+            second_writer.defer(&second).unwrap();
+            first.join().unwrap().unwrap();
+        });
+        let files = history.pending_files().unwrap();
+        assert_eq!(files.len(), 2);
+        fs::write(&path, b"invalid").unwrap();
+        assert!(history.merge_pending().is_err());
+        assert_eq!(history.pending_files().unwrap(), files);
+        // Simulate interruption after publishing a repaired base and retiring the first
+        // delta. Replaying the remainder is idempotent, including for an older-format base.
+        let mut committed = first;
+        committed.extend(second);
+        save_app_workspaces(&path, &committed).unwrap();
+        fs::remove_file(&files[0].1).unwrap();
+        assert!(history.read_snapshot(&files).unwrap().is_none());
+        assert_eq!(*WorkspaceHistory::open(path.clone()).saved, committed);
+        assert!(history.pending_files().unwrap().is_empty());
+        // A publisher whose local sequence predates the merge skips every retired slot.
+        first_writer.last_sequence = 0;
+        first_writer.defer(&committed).unwrap();
+        let next = history.pending_files().unwrap();
+        assert!(next[0].0 > files[1].0);
+        assert!(history.read_snapshot(&files).unwrap().is_none());
+        assert_eq!(*WorkspaceHistory::open(path).saved, committed);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn history_io_errors_do_not_bypass_the_lock_or_fail_window_recovery() {
+        let directory =
+            std::env::temp_dir().join(format!("moon-history-error-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("history.json");
+        let journal = directory.join("journal.json");
+        fs::create_dir(path.with_extension("lock")).unwrap();
+        let mut state = checkpoint(3);
+        Arc::make_mut(&mut state.app_workspaces).insert("editor".into(), "4".into());
+        let writer =
+            JournalWriter::start(journal.clone(), Some(WorkspaceHistory::open(path.clone())))
+                .unwrap();
+        writer.submit(state).unwrap();
+        writer.flush().unwrap();
+        assert_eq!(Journal::read(&journal).unwrap().world["revision"], 3);
+        assert!(!path.exists());
+        assert!(!path.with_extension("pending").exists());
+        fs::remove_dir(path.with_extension("lock")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < deadline, "history did not retry after I/O error");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(read_app_workspaces(&path).unwrap()["editor"], "4");
+        drop(writer);
         fs::remove_dir_all(directory).unwrap();
     }
 
