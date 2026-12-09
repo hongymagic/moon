@@ -313,6 +313,133 @@ pub enum NativePrompt {
     OwnedDialog,
 }
 
+fn has_dialog_frame(
+    class: &str,
+    style: u32,
+    extended: u32,
+    has_document: impl FnOnce() -> bool,
+) -> bool {
+    if style & (WS_CHILD.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0) != 0
+        || extended & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
+    {
+        return false;
+    }
+    let frame = style & WS_CAPTION.0;
+    // WS_CAPTION includes WS_DLGFRAME. Only the latter on its own signals
+    // a dialog border; an ordinary document's caption is not sufficient.
+    if matches!(class, "#32770" | "SunAwtDialog")
+        || extended & WS_EX_DLGMODALFRAME.0 != 0
+        || frame == WS_DLGFRAME.0
+    {
+        return true;
+    }
+    // WinUI's dialog presenter has a border and title bar, with sizing,
+    // minimize and maximize disabled. A fixed overlapped *main* window can
+    // use those same styles, so require evidence of a separate document.
+    frame == WS_CAPTION.0
+        && style & WS_THICKFRAME.0 == 0
+        && extended & (WS_EX_TOPMOST.0 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) == 0
+        && (style & WS_POPUP.0 != 0 || has_document())
+}
+
+fn has_document_peer(id: WindowId, require_disabled: bool) -> bool {
+    struct Search {
+        candidate: WindowId,
+        pid: u32,
+        require_disabled: bool,
+        found: bool,
+    }
+    unsafe extern "system" fn check(handle: HWND, data: LPARAM) -> windows::core::BOOL {
+        let search = unsafe { &mut *(data.0 as *mut Search) };
+        let other = window_id(handle);
+        if other != search.candidate && process_id(other) == search.pid {
+            unsafe {
+                let style = GetWindowLongPtrW(handle, GWL_STYLE) as u32;
+                let extended = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
+                search.found = style & (WS_VISIBLE.0 | WS_CHILD.0 | WS_CAPTION.0)
+                    == WS_VISIBLE.0 | WS_CAPTION.0
+                    && style & (WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0) != 0
+                    && extended & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
+                    && (!search.require_disabled || !IsWindowEnabled(handle).as_bool())
+                    && window_owner(other).is_none();
+            }
+        }
+        (!search.found).into()
+    }
+    let mut search = Search { candidate: id, pid: process_id(id), require_disabled, found: false };
+    // A document in an inactive Moon workspace may be shell-cloaked while
+    // still owning a visible HWND. It remains a peer of its application.
+    unsafe {
+        let _ = EnumWindows(Some(check), LPARAM(&raw mut search as isize));
+    }
+    search.found
+}
+
+fn layered_winui_dialog(class: &str, style: u32, extended: u32) -> bool {
+    let fixed_frame = WS_CAPTION.0 | WS_SYSMENU.0;
+    let document_controls = WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+    let overlay = WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0;
+    class == "WinUIDesktopWin32WindowClass"
+        && style & (fixed_frame | document_controls | WS_CHILD.0 | WS_POPUP.0 | WS_DISABLED.0)
+            == fixed_frame
+        && extended & (WS_EX_LAYERED.0 | overlay) == WS_EX_LAYERED.0
+}
+
+/// An independently presented dialog keeps its application's requested size.
+/// Ambiguous fixed windows need a same-process peer; a plain borderless popup
+/// also needs a disabled document, as it has no native dialog affordance.
+pub fn application_dialog(id: WindowId) -> bool {
+    if window_owner(id).is_some() {
+        return false;
+    }
+    unsafe {
+        let class = window_class(id);
+        let style = GetWindowLongPtrW(hwnd(id), GWL_STYLE) as u32;
+        let extended = GetWindowLongPtrW(hwnd(id), GWL_EXSTYLE) as u32;
+        if has_dialog_frame(&class, style, extended, || has_document_peer(id, false)) {
+            return true;
+        }
+        // Dia's WinUI dialog uses a layered, topmost presenter. The framework
+        // keeps WS_CAPTION even with its title bar suppressed. Recognize that
+        // presenter before Dia disables the other windows. Other layered
+        // toolkits need the disabled document to distinguish a modal from PiP.
+        let popup = style & WS_POPUP.0 != 0;
+        let layered = extended & WS_EX_LAYERED.0 != 0;
+        let layered_dialog = layered && (popup || style & WS_CAPTION.0 == WS_CAPTION.0);
+        let ordinary_popup = popup && extended & (WS_EX_LAYERED.0 | WS_EX_TOPMOST.0) == 0;
+        let winui_popup =
+            extended & WS_EX_TOPMOST.0 != 0 && layered_winui_dialog(&class, style, extended);
+        if !(layered_dialog || ordinary_popup)
+            || style
+                & (WS_CHILD.0
+                    | WS_DISABLED.0
+                    | WS_THICKFRAME.0
+                    | WS_MINIMIZEBOX.0
+                    | WS_MAXIMIZEBOX.0)
+                != 0
+            || extended & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0
+            || matches!(class.as_str(), "#32768" | "ComboLBox" | "tooltips_class32" | "SysShadow")
+            || !has_document_peer(id, !winui_popup && (layered || style & WS_SYSMENU.0 == 0))
+        {
+            return false;
+        }
+        let mut monitor =
+            MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd(id), MONITOR_DEFAULTTONEAREST), &mut monitor)
+            .as_bool()
+        {
+            return false;
+        }
+        // A game or video can be borderless and own a disabled launcher.
+        // Check native dimensions even when Moon has cloaked or parked it.
+        let bounds = rect(monitor.rcMonitor);
+        window_rect(id).is_ok_and(|frame| {
+            !frame.is_empty()
+                && (frame.width < bounds.width - 1 || frame.height < bounds.height - 1)
+        })
+    }
+}
+
 fn classify_prompt(
     process: &str,
     class: &str,
@@ -337,8 +464,12 @@ fn classify_prompt(
     {
         return Some(NativePrompt::PasswordPanel);
     }
-    (owned && (owner_disabled || matches!(class, "#32770" | "SunAwtDialog")))
-        .then_some(NativePrompt::OwnedDialog)
+    (owned
+        && (owner_disabled
+            || matches!(class, "#32770" | "SunAwtDialog")
+            || layered_winui_dialog(class, style, extended)
+            || has_dialog_frame(class, style, extended, || true)))
+    .then_some(NativePrompt::OwnedDialog)
 }
 
 fn prompt_for_process(id: WindowId, process: &str, class: &str) -> Option<NativePrompt> {
@@ -448,6 +579,197 @@ mod native_prompt_tests {
             classify_prompt("editor", "#32770", 0, 0, true, false),
             Some(NativePrompt::OwnedDialog)
         );
+    }
+
+    #[test]
+    fn dialog_styles_distinguish_documents_and_borderless_surfaces() {
+        let fixed = WS_CAPTION | WS_SYSMENU;
+        let no_scan = || panic!("unambiguous window styles must not enumerate peers");
+        for class in ["#32770", "SunAwtDialog"] {
+            assert!(has_dialog_frame(class, fixed.0 | WS_THICKFRAME.0, 0, no_scan));
+            assert_eq!(
+                classify_prompt(
+                    "editor",
+                    class,
+                    WS_OVERLAPPEDWINDOW.0,
+                    WS_EX_TOOLWINDOW.0,
+                    true,
+                    false
+                ),
+                Some(NativePrompt::OwnedDialog)
+            );
+        }
+        assert!(has_dialog_frame("Custom", WS_DLGFRAME.0, 0, no_scan));
+        assert!(has_dialog_frame("Custom", fixed.0, WS_EX_DLGMODALFRAME.0, no_scan));
+        assert!(has_dialog_frame("Custom", fixed.0 | WS_POPUP.0, WS_EX_APPWINDOW.0, no_scan));
+        assert!(has_dialog_frame("WinUIDesktopWin32WindowClass", fixed.0, 0, || true));
+        assert!(!has_dialog_frame("WinUIDesktopWin32WindowClass", fixed.0, 0, || false));
+        for (style, extended) in [
+            // Dia 1.10's normal WinUI browser window.
+            (0x14cf_0000, 0x100),
+            (WS_POPUP.0, WS_EX_TOPMOST.0),
+            (WS_OVERLAPPEDWINDOW.0, WS_EX_APPWINDOW.0),
+            (fixed.0 | WS_THICKFRAME.0, 0),
+            (fixed.0 | WS_MINIMIZEBOX.0, 0),
+            (fixed.0 | WS_MAXIMIZEBOX.0, 0),
+            (fixed.0 | WS_CHILD.0, 0),
+            (fixed.0, WS_EX_TOOLWINDOW.0),
+            (fixed.0, WS_EX_NOACTIVATE.0),
+            (fixed.0, WS_EX_TOPMOST.0),
+            (fixed.0, WS_EX_LAYERED.0),
+            (fixed.0, WS_EX_TRANSPARENT.0),
+        ] {
+            assert!(!has_dialog_frame("Custom", style, extended, no_scan));
+        }
+        assert_eq!(
+            classify_prompt("editor", "Custom", fixed.0, WS_EX_APPWINDOW.0, true, false),
+            Some(NativePrompt::OwnedDialog)
+        );
+        assert_eq!(
+            classify_prompt(
+                "editor",
+                "Custom",
+                WS_OVERLAPPEDWINDOW.0,
+                WS_EX_APPWINDOW.0,
+                true,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn fixed_window_requires_an_independent_document_on_its_desktop() -> Result<()> {
+        std::thread::spawn(|| -> Result<()> {
+            let _desktop = super::recovery_tests::TestDesktop::new()?;
+            struct Window(HWND);
+            impl Drop for Window {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+            let create = |style, owner| unsafe {
+                CreateWindowExW(
+                    WS_EX_APPWINDOW,
+                    w!("STATIC"),
+                    None,
+                    style,
+                    40,
+                    50,
+                    180,
+                    100,
+                    owner,
+                    None,
+                    None,
+                    None,
+                )
+                .map(Window)
+            };
+            unsafe extern "system" fn window_proc(
+                hwnd: HWND,
+                msg: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            let fixed = create(WS_CAPTION | WS_SYSMENU, None)?;
+            let candidate = window_id(fixed.0);
+            assert!(!application_dialog(candidate));
+            let owned = create(WS_OVERLAPPEDWINDOW | WS_VISIBLE, Some(fixed.0))?;
+            assert!(!application_dialog(candidate));
+            assert_eq!(modal_owner(window_id(owned.0)), None);
+            let doc = create(WS_OVERLAPPEDWINDOW, None)?;
+            assert!(!application_dialog(candidate));
+            unsafe {
+                let _ = ShowWindow(doc.0, SW_SHOWNOACTIVATE);
+            }
+            assert!(application_dialog(candidate));
+            assert!(!application_dialog(window_id(doc.0)));
+            let companion = create(WS_CAPTION | WS_SYSMENU, Some(doc.0))?;
+            assert!(window_enabled(window_id(doc.0)));
+            assert_eq!(modal_owner(window_id(companion.0)), Some(window_id(doc.0)));
+            assert!(!application_dialog(window_id(companion.0)));
+            let borderless = create(WS_POPUP, None)?;
+            let popup = window_id(borderless.0);
+            assert!(!application_dialog(popup));
+            let menu_frame = create(WS_POPUP | WS_SYSMENU, None)?;
+            assert!(application_dialog(window_id(menu_frame.0)));
+            unsafe {
+                // Measured after WinAppSDK CreateForDialog, IsAlwaysOnTop = true,
+                // SetBorderAndTitleBar(true, false), and Dia's layered style.
+                let extended = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_WINDOWEDGE;
+                let fixed_frame = WS_CLIPSIBLINGS | WS_CAPTION | WS_SYSMENU;
+                let instance =
+                    windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?.into();
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(window_proc),
+                    hInstance: instance,
+                    lpszClassName: w!("WinUIDesktopWin32WindowClass"),
+                    ..Default::default()
+                };
+                assert_ne!(RegisterClassW(&class), 0);
+                let window = |name, style, ex| {
+                    CreateWindowExW(
+                        ex,
+                        name,
+                        None,
+                        style,
+                        40,
+                        50,
+                        180,
+                        100,
+                        None,
+                        None,
+                        Some(instance),
+                        None,
+                    )
+                    .map(Window)
+                };
+                {
+                    let winui = window(class.lpszClassName, fixed_frame, extended)?;
+                    assert!(application_dialog(window_id(winui.0)));
+                    for style in [WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT] {
+                        let overlay = window(class.lpszClassName, fixed_frame, extended | style)?;
+                        assert!(!application_dialog(window_id(overlay.0)));
+                    }
+                    let resizable = window(class.lpszClassName, WS_OVERLAPPEDWINDOW, extended)?;
+                    assert!(!application_dialog(window_id(resizable.0)));
+                }
+                UnregisterClassW(class.lpszClassName, Some(instance))?;
+                let layered = window(w!("STATIC"), fixed_frame, extended)?;
+                let border = window(w!("STATIC"), WS_BORDER | WS_POPUP, extended)?;
+                assert!(!application_dialog(window_id(border.0)));
+                assert!(!application_dialog(window_id(layered.0)));
+                let _ = EnableWindow(doc.0, false);
+                assert!(application_dialog(window_id(border.0)));
+                assert!(application_dialog(window_id(layered.0)));
+                assert!(application_dialog(popup));
+                let mut monitor =
+                    MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                GetMonitorInfoW(
+                    MonitorFromWindow(borderless.0, MONITOR_DEFAULTTONEAREST),
+                    &mut monitor,
+                )
+                .ok()?;
+                let bounds = rect(monitor.rcMonitor);
+                SetWindowPos(
+                    borderless.0,
+                    None,
+                    bounds.x,
+                    bounds.y,
+                    bounds.width,
+                    bounds.height,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )?;
+                assert!(!application_dialog(popup));
+            }
+            Ok(())
+        })
+        .join()
+        .expect("private desktop dialog test")
     }
 
     #[test]
@@ -661,12 +983,19 @@ pub fn place_if(id: WindowId, target: Rect, still_owned: impl Fn() -> bool) -> R
         if IsZoomed(handle).as_bool() && still_owned() {
             let _ = ShowWindowAsync(handle, SW_RESTORE);
         }
+    }
+    place_frame_if(id, target, still_owned)
+}
+
+/// Set visible frame bounds without activating the window or changing its show state.
+pub fn place_frame_if(id: WindowId, target: Rect, still_owned: impl Fn() -> bool) -> Result<()> {
+    unsafe {
         let outer = outer_for_frame(id, target)?;
         if !still_owned() {
             return Ok(());
         }
         SetWindowPos(
-            handle,
+            hwnd(id),
             None,
             outer.left,
             outer.top,
@@ -1205,8 +1534,15 @@ pub fn restore(id: WindowId, original: Rect) -> Result<()> {
     if !is_window(id) {
         return Ok(());
     }
-    // The oldest journal format has only the visible frame in screen pixels.
-    // WINDOWPLACEMENT uses work-area coordinates except for tool windows.
+    let mut placement = read_placement(id)?;
+    placement.rcNormalPosition = normal_for_frame(id, original)?;
+    placement.showCmd = SW_SHOWNORMAL.0 as u32;
+    restore_show_state(id, placement)
+}
+
+// WINDOWPLACEMENT uses the outer window in work-area coordinates except for
+// tool windows. A saved DWM frame is in physical screen coordinates.
+fn normal_for_frame(id: WindowId, original: Rect) -> Result<RECT> {
     let mut normal = outer_for_frame(id, original)?;
     if is_minimized(id) {
         // An iconic frame omits the normal window's lower sizing border. For a
@@ -1244,10 +1580,7 @@ pub fn restore(id: WindowId, original: Rect) -> Result<()> {
         normal.top += dy;
         normal.bottom += dy;
     }
-    let mut placement = read_placement(id)?;
-    placement.rcNormalPosition = normal;
-    placement.showCmd = SW_SHOWNORMAL.0 as u32;
-    restore_show_state(id, placement)
+    Ok(normal)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1365,6 +1698,77 @@ fn restore_show_state(id: WindowId, mut placement: WINDOWPLACEMENT) -> Result<()
         placement.showCmd = SW_HIDE.0 as u32;
     }
     unsafe { SetWindowPlacement(hwnd(id), &placement) }
+}
+
+fn released_dialog_frame(actual: Rect, tile: Rect, original: Rect, pending: bool) -> Option<Rect> {
+    if actual.is_empty() || original.is_empty() {
+        return None;
+    }
+    let parked = actual.x <= -30_000 && actual.y <= -30_000;
+    let tile_size =
+        actual.width.abs_diff(tile.width) <= 1 && actual.height.abs_diff(tile.height) <= 1;
+    let tile_origin = actual.x.abs_diff(tile.x) <= 1 && actual.y.abs_diff(tile.y) <= 1;
+    if tile_size && (parked || tile_origin) {
+        Some(original)
+    } else if parked {
+        // The application selected this size while parked. Only Moon's
+        // offscreen origin needs undoing.
+        Some(Rect { x: original.x, y: original.y, ..actual })
+    } else {
+        // A preceding async resize may already be queued. Reassert the
+        // application's current frame after it, even if it has not moved yet.
+        pending.then_some(actual)
+    }
+}
+
+/// Return a formerly tiled native dialog to its own geometry while preserving
+/// a later application move, resize, hide, minimize or maximize.
+pub fn release_tiled_dialog_if(
+    id: WindowId,
+    original: Rect,
+    original_normal: Option<Rect>,
+    tile: Rect,
+    pending: bool,
+    still_owned: impl Fn() -> bool,
+) -> Result<()> {
+    if is_minimized(id) {
+        let mut placement = read_placement(id)?;
+        let original_normal = match original_normal {
+            Some(normal) => normal,
+            None => rect(normal_for_frame(id, original)?),
+        };
+        let tile = rect(normal_for_frame(id, tile)?);
+        // A minimized HWND's actual frame is its icon. Compare and update
+        // normal placement in the native coordinate system instead.
+        if let Some(target) =
+            released_dialog_frame(rect(placement.rcNormalPosition), tile, original_normal, pending)
+            && still_owned()
+            && is_minimized(id)
+        {
+            placement.rcNormalPosition = RECT {
+                left: target.x,
+                top: target.y,
+                right: target.right(),
+                bottom: target.bottom(),
+            };
+            placement.showCmd = if unsafe { IsWindowVisible(hwnd(id)) }.as_bool() {
+                SW_SHOWMINNOACTIVE
+            } else {
+                SW_HIDE
+            }
+            .0 as u32;
+            unsafe { SetWindowPlacement(hwnd(id), &placement)? };
+        }
+    } else if !unsafe { IsZoomed(hwnd(id)) }.as_bool()
+        && let Some(target) = released_dialog_frame(window_rect(id)?, tile, original, pending)
+    {
+        // SWP_NOACTIVATE with neither SWP_SHOWWINDOW nor SWP_HIDEWINDOW
+        // also corrects a hidden dialog's next opening frame.
+        place_frame_if(id, target, || {
+            still_owned() && !is_minimized(id) && !unsafe { IsZoomed(hwnd(id)) }.as_bool()
+        })?;
+    }
+    Ok(())
 }
 
 pub fn restore_minimized_dialog(id: WindowId, normal: Rect) -> Result<()> {
@@ -1646,6 +2050,21 @@ pub fn run_test_windows(count: usize) -> Result<()> {
     const STALL_HANDOFF_FIXTURE: u32 = WM_APP + 98;
     const PROMPT_FIXTURE: u32 = WM_APP + 99;
     const SHUTDOWN_VISIBILITY_FIXTURE: u32 = WM_APP + 100;
+    const CREATE_APP_WINDOW_FIXTURE: u32 = WM_APP + 101;
+    fn enable_confirmation_documents(dialog: HWND, enabled: bool) {
+        unsafe {
+            for name in [
+                windows::core::w!("MoonTest.ConfirmDocument"),
+                windows::core::w!("MoonTest.ConfirmSibling"),
+            ] {
+                let document = HWND(GetPropW(dialog, name).0);
+                let run = windows::core::w!("MoonTest.PromptRun");
+                if !document.is_invalid() && GetPropW(document, run) == GetPropW(dialog, run) {
+                    let _ = EnableWindow(document, enabled);
+                }
+            }
+        }
+    }
     fn activate_test_window(handle: HWND) -> bool {
         unsafe {
             if GetForegroundWindow() == handle || SetForegroundWindow(handle).as_bool() {
@@ -1807,6 +2226,7 @@ pub fn run_test_windows(count: usize) -> Result<()> {
                     if !parent.is_invalid() {
                         let _ = EnableWindow(parent, false);
                     }
+                    enable_confirmation_documents(handle, false);
                     let _ = ShowWindow(handle, SW_SHOWNOACTIVATE);
                     let _ = SetForegroundWindow(handle);
                 } else if matches!(wparam.0, 2 | 3) {
@@ -1817,6 +2237,7 @@ pub fn run_test_windows(count: usize) -> Result<()> {
                     if !parent.is_invalid() {
                         let _ = EnableWindow(parent, true);
                     }
+                    enable_confirmation_documents(handle, true);
                     if active && !previous.is_invalid() && GetPropW(previous, run) == token {
                         let _ = SetForegroundWindow(previous);
                     }
@@ -1826,6 +2247,103 @@ pub fn run_test_windows(count: usize) -> Result<()> {
                 }
                 LRESULT(1)
             },
+            CREATE_APP_WINDOW_FIXTURE
+                if std::env::var("MOON_TESTWIN_PROMPT_ROLE").as_deref() == Ok("documents") =>
+            {
+                let run = windows::core::w!("MoonTest.PromptRun");
+                let token = unsafe { GetPropW(handle, run) };
+                if token.is_invalid() {
+                    return LRESULT(0);
+                }
+                let (title, style, extended) = match wparam.0 {
+                    1 => (
+                        windows::core::w!("moon test window 3"),
+                        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                        WS_EX_DLGMODALFRAME | WS_EX_APPWINDOW,
+                    ),
+                    2 => (
+                        windows::core::w!("moon test window 2"),
+                        WS_OVERLAPPEDWINDOW,
+                        WS_EX_APPWINDOW,
+                    ),
+                    3 => (
+                        windows::core::w!("moon test window 3"),
+                        WS_CAPTION | WS_SYSMENU,
+                        WS_EX_WINDOWEDGE,
+                    ),
+                    4 | 5 => (
+                        windows::core::w!("moon test window 3"),
+                        WS_CLIPSIBLINGS | WS_CAPTION | WS_SYSMENU,
+                        WS_EX_LAYERED
+                            | WS_EX_WINDOWEDGE
+                            | if wparam.0 == 4 { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) },
+                    ),
+                    _ => return LRESULT(0),
+                };
+                let Ok(instance) =
+                    (unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) })
+                else {
+                    return LRESULT(0);
+                };
+                let window = unsafe {
+                    CreateWindowExW(
+                        extended,
+                        windows::core::w!("WinUIDesktopWin32WindowClass"),
+                        title,
+                        style,
+                        60,
+                        80,
+                        396,
+                        249,
+                        (wparam.0 == 5).then_some(handle),
+                        None,
+                        Some(instance.into()),
+                        None,
+                    )
+                };
+                let Ok(window) = window else { return LRESULT(0) };
+                WINDOWS.fetch_add(1, Ordering::SeqCst);
+                let setup = || -> Result<()> {
+                    unsafe {
+                        SetPropW(window, run, Some(token))?;
+                        let sibling = windows::core::w!("MoonTest.SecondDocument");
+                        if wparam.0 == 2 {
+                            SetPropW(handle, sibling, Some(HANDLE(window.0)))?;
+                        } else if matches!(wparam.0, 4 | 5) {
+                            SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA)?;
+                            if wparam.0 == 4 {
+                                SetPropW(
+                                    window,
+                                    windows::core::w!("MoonTest.ConfirmDocument"),
+                                    Some(HANDLE(handle.0)),
+                                )?;
+                                let other = GetPropW(handle, sibling);
+                                if other.is_invalid() {
+                                    return Err(windows::core::Error::new(
+                                        E_INVALIDARG,
+                                        "Second document missing",
+                                    ));
+                                }
+                                SetPropW(
+                                    window,
+                                    windows::core::w!("MoonTest.ConfirmSibling"),
+                                    Some(other),
+                                )?;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                if setup().is_err() {
+                    let _ = unsafe { DestroyWindow(window) };
+                    return LRESULT(0);
+                }
+                // The dialog stays hidden until the observer records its original frame.
+                if wparam.0 == 2 {
+                    let _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+                }
+                LRESULT(1)
+            }
             SHUTDOWN_VISIBILITY_FIXTURE
                 if std::env::var_os("MOON_TESTWIN_SHUTDOWN_VISIBILITY").is_some() =>
             {
@@ -1933,7 +2451,11 @@ pub fn run_test_windows(count: usize) -> Result<()> {
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
             .unwrap_or(0);
-        let name = wide(if role == "vault" { "Chrome_WidgetWin_1" } else { "MoonTestWindow" });
+        let name = wide(match role.as_str() {
+            "vault" => "Chrome_WidgetWin_1",
+            "documents" => "WinUIDesktopWin32WindowClass",
+            _ => "MoonTestWindow",
+        });
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance.into(),

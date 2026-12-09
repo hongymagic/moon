@@ -37,6 +37,7 @@ impl Target {
     fn owned(&self) -> bool {
         platform::process_id(self.placement.id) == self.pid
             && runtime::process_matches(self.pid, self.birth).unwrap_or(false)
+            && platform::modal_owner(self.placement.id).is_none()
     }
     fn eligible(&self) -> Result<bool> {
         let id = self.placement.id;
@@ -45,6 +46,7 @@ impl Target {
                 .with_context(|| format!("verify process for workspace window {id}"))?
             || platform::is_minimized(id)
             || platform::is_hidden_by_app(id)
+            || platform::modal_owner(id).is_some()
         {
             return Ok(false);
         }
@@ -287,7 +289,8 @@ impl Page<'_> {
         self.incoming.iter().find_map(|t| {
             let p = &t.placement;
             (platform::process_id(p.id) == t.pid
-                && !platform::window_rect(p.id).is_ok_and(|r| frames_match(r, p.rect)))
+                && !platform::window_rect(p.id).is_ok_and(|r| frames_match(r, p.rect))
+                && platform::modal_owner(p.id).is_none())
             .then_some(p.id)
         })
     }

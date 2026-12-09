@@ -279,6 +279,7 @@ pub fn catalog(
 struct WindowLayout {
     workspace: WorkspaceId,
     floating: bool,
+    explicit_floating: Option<bool>,
     fullscreen: bool,
     floating_rect: Rect,
 }
@@ -287,6 +288,7 @@ impl From<&WindowState> for WindowLayout {
         Self {
             workspace: window.workspace,
             floating: window.floating,
+            explicit_floating: window.explicit_floating,
             fullscreen: window.fullscreen,
             floating_rect: window.floating_rect,
         }
@@ -317,7 +319,7 @@ struct Checkpoint {
     label: String,
     config: crate::config::Config,
     monitors: Vec<crate::world::Monitor>,
-    identities: BTreeMap<WindowId, (u32, bool)>,
+    identities: BTreeMap<WindowId, (u32, bool, bool)>,
     native_fullscreen: Option<(WindowId, MonitorId)>,
     fullscreen_presenters: BTreeMap<MonitorId, WindowId>,
 }
@@ -365,7 +367,7 @@ impl LayoutUndo {
                 identities: after
                     .windows
                     .iter()
-                    .map(|(&id, w)| (id, (w.info.process_id, w.suspended)))
+                    .map(|(&id, w)| (id, (w.info.process_id, w.suspended, w.app_dialog)))
                     .collect(),
                 native_fullscreen: after.native_fullscreen,
                 fullscreen_presenters: after.fullscreen_presenters.clone(),
@@ -382,7 +384,8 @@ impl LayoutUndo {
                 && saved.fullscreen_presenters == world.fullscreen_presenters
                 && saved.identities.len() == world.windows.len()
                 && world.windows.iter().all(|(id, w)| {
-                    saved.identities.get(id) == Some(&(w.info.process_id, w.suspended))
+                    saved.identities.get(id)
+                        == Some(&(w.info.process_id, w.suspended, w.app_dialog))
                 })
         })
     }
@@ -435,6 +438,7 @@ impl LayoutUndo {
             let workspace_changed = window.workspace != saved.workspace;
             window.workspace = saved.workspace;
             window.floating = saved.floating;
+            window.explicit_floating = saved.explicit_floating;
             window.fullscreen = saved.fullscreen;
             window.floating_rect = saved.floating_rect;
             window.info.monitor = next.workspaces[saved.workspace.index()].monitor;
@@ -703,6 +707,31 @@ mod tests {
             Layout::capture(&changed)
         );
     }
+    #[test]
+    fn undo_preserves_dialog_mode_choices_and_discards_a_checkpoint_with_stale_tiles() {
+        let before = fixture();
+        let id = WindowId(1);
+        let tiled = action(&before, id.0, WindowAction::Tile).world;
+        let mut undo = LayoutUndo::default();
+        undo.record(&before, &tiled, "Tile window");
+        let reverted = undo.transition(&tiled).unwrap().world;
+        assert_eq!(reverted.windows[&id].explicit_floating, None);
+
+        let classified = reduce(&tiled, Event::DialogRecognized(id, None)).unwrap().world;
+        assert!(!classified.windows[&id].floating);
+        assert!(undo.transition(&classified).is_err());
+        undo.reconcile(&classified);
+        assert!(!undo.status(&classified, false).available);
+
+        let floated = action(&classified, id.0, WindowAction::Float).world;
+        undo.record(&classified, &floated, "Float window");
+        let reverted = undo.transition(&floated).unwrap().world;
+        assert_eq!(reverted.windows[&id].explicit_floating, Some(false));
+        assert!(reverted.windows[&id].app_dialog);
+        assert!(reverted.workspaces[0].tree.contains(id));
+        reverted.check().unwrap();
+    }
+
     #[test]
     fn undo_covers_resize_split_float_fullscreen_and_rejects_context_changes() {
         let before = fixture();

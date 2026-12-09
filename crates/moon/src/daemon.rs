@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use moon_core::{
+    geometry::Rect,
     ids::WindowId,
     world::{self, Control, Event, Placement, Plan, WindowInfo, World},
 };
@@ -48,6 +49,9 @@ struct Daemon {
     journal_writer: Option<journal::JournalWriter>,
     path: PathBuf,
     applied: BTreeMap<WindowId, Placement>,
+    // A posted resize can leave the old tiled frame readable until the app's
+    // thread runs. Never let that observation overwrite the new floating size.
+    dialog_resizes: BTreeMap<WindowId, (Rect, Instant)>,
     handoff: Handoff,
     handoff_focus: Option<WindowId>,
     handoff_foreground: Option<WindowId>,
@@ -311,8 +315,11 @@ pub fn run(options: Options) -> Result<()> {
                     bail!(
                         "cannot resume window {id} with this process token; use the signed UIAccess installation"
                     );
-                } else if platform::native_prompt(id).is_some() {
-                    original.release_prompt()?;
+                } else if let Some(role) = platform::native_prompt(id) {
+                    let tile = (role == platform::NativePrompt::OwnedDialog)
+                        .then(|| original.saved_tile(&saved))
+                        .flatten();
+                    original.release_managed_prompt(tile.as_ref(), false)?;
                     stale.push(id);
                 }
             }
@@ -423,6 +430,7 @@ pub fn run(options: Options) -> Result<()> {
         journal_writer: Some(journal_writer),
         path,
         applied: BTreeMap::new(),
+        dialog_resizes: BTreeMap::new(),
         handoff: Handoff::start(main, hook.desktop().clone())?,
         handoff_focus: None,
         handoff_foreground: None,
@@ -743,23 +751,96 @@ impl Daemon {
         {
             return Ok(None);
         }
-        let transition =
-            world::reduce(world, Event::WindowAdded(info)).map_err(anyhow::Error::msg)?;
+        let event = if platform::application_dialog(id) {
+            // A custom dialog can have no native owner. Only use an invoking
+            // window's monitor if Windows focus ties it to the same process.
+            // Otherwise the app's own opening position identifies the display.
+            let invoker = if foreground == Some(id) { self.world.focused } else { foreground };
+            let monitor = invoker
+                .and_then(|id| world.windows.get(&id))
+                .filter(|w| {
+                    w.info.process_id == info.process_id
+                        && !w.app_dialog
+                        && !w.suspended
+                        && world.workspace_visible(w.workspace)
+                })
+                .map_or(info.monitor, |w| world.workspaces[w.workspace.index()].monitor);
+            Event::DialogAdded { info, monitor, activate: foreground == Some(id) }
+        } else {
+            Event::WindowAdded(info)
+        };
+        let activated_dialog = matches!(event, Event::DialogAdded { activate: true, .. });
+        let mut transition = world::reduce(world, event).map_err(anyhow::Error::msg)?;
+        if activated_dialog && transition.plan.focus == Some(id) {
+            // Windows already activated the dialog. Replaying that activation
+            // after saving the journal could steal focus back after dismissal.
+            transition.plan.focus = None;
+        }
         Ok(transition.world.windows.contains_key(&id).then_some(transition))
+    }
+
+    fn newly_recognized_dialog(&self, world: &World, id: WindowId) -> Option<Event> {
+        let window = world.windows.get(&id)?;
+        if window.app_dialog
+            || window.fullscreen
+            || world.game_protected(id)
+            || world.is_native_presenter(id)
+            || platform::process_id(id) != window.info.process_id
+            || !platform::application_dialog(id)
+        {
+            return None;
+        }
+        // A dialog may request a new size as its presenter changes. Trust an
+        // on-screen frame that differs from Moon's settled tile. Otherwise
+        // restore the natural bounds recorded before Moon first tiled it.
+        let native_frame = self
+            .applied
+            .get(&id)
+            .filter(|p| p.visible && !p.floating)
+            .filter(|_| {
+                !window.suspended
+                    && world.workspace_visible(window.workspace)
+                    && self
+                        .placement_started
+                        .get(&id)
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+            })
+            .and_then(|p| {
+                platform::window_rect(id).ok().filter(|r| {
+                    !r.is_empty()
+                        && !frames_match(*r, p.rect)
+                        && world.monitors.iter().any(|m| r.intersects(&m.work_area))
+                })
+            });
+        Some(Event::DialogRecognized(id, native_frame))
     }
 
     fn adopt_existing(&mut self, startup: bool) -> Result<()> {
         let started = Instant::now();
         let foreground = platform::foreground();
+        let windows = platform::enumerate_window_ids()?;
+        for &id in &windows {
+            if platform::modal_owner(id).is_some() {
+                self.owned_dialogs.insert(id);
+                self.retire_managed_prompt(id, platform::NativePrompt::OwnedDialog)?;
+            }
+        }
         let mut next = self.world.clone();
         let mut effects = Plan::default();
         let mut changed = false;
         let kind = if startup { "adopt" } else { "discover" };
-        for id in platform::enumerate_window_ids()? {
-            if platform::modal_owner(id).is_some() {
-                self.owned_dialogs.insert(id);
+        for id in windows {
+            if next.windows.contains_key(&id) {
+                // A resumed journal can contain a popup tiled by an older
+                // version. Some applications also finish setting its styles
+                // after the last show notification.
+                if let Some(event) = self.newly_recognized_dialog(&next, id) {
+                    next = world::reduce(&next, event).map_err(anyhow::Error::msg)?.world;
+                    changed = true;
+                }
+                continue;
             }
-            if next.windows.contains_key(&id) || !platform::is_manageable(id) {
+            if !platform::is_manageable(id) {
                 continue;
             }
             let Ok(info) = platform::window_info(id) else { continue };
@@ -907,6 +988,14 @@ impl Daemon {
         };
         let mut originals_changed = false;
         for (&id, window) in &transition.world.windows {
+            if window.app_dialog
+                && window.floating
+                && self.world.windows.get(&id).is_none_or(|old| !old.app_dialog)
+                && let Ok(previous) = platform::window_rect(id)
+                && !frames_match(previous, window.floating_rect)
+            {
+                self.dialog_resizes.insert(id, (previous, Instant::now()));
+            }
             if record
                 .windows
                 .get(&id)
@@ -1278,6 +1367,30 @@ impl Daemon {
         }
     }
 
+    fn retire_managed_prompt(&mut self, id: WindowId, role: platform::NativePrompt) -> Result<()> {
+        if self.world.windows.contains_key(&id)
+            && let Some(original) = self.journal.windows.get(&id)
+            && platform::process_id(id) == original.process_id
+            && runtime::process_matches(original.process_id, original.process_birth)?
+        {
+            let pending = self.handoff.pending.as_ref().and_then(|targets| {
+                targets.iter().find(|t| t.placement.id == id).map(|t| t.placement.clone())
+            });
+            if pending.is_some() {
+                self.handoff.cancel();
+                self.handoff_retry = true;
+            }
+            let tile = pending
+                .as_ref()
+                .or_else(|| self.applied.get(&id))
+                .filter(|p| role == platform::NativePrompt::OwnedDialog && !p.floating);
+            original.release_managed_prompt(tile, pending.is_some())?;
+            self.applied.remove(&id);
+            self.commit(Event::WindowRemoved(id), "native-prompt")?;
+        }
+        Ok(())
+    }
+
     fn sync_owned_dialogs(&mut self, align_to_owner: bool) -> Result<()> {
         if !self.desktop_active() {
             return Ok(());
@@ -1537,6 +1650,7 @@ impl Daemon {
         if self.desktop_active() {
             let live: BTreeSet<_> = plan.placements.iter().map(|p| p.id).collect();
             self.applied.retain(|id, _| live.contains(id));
+            self.dialog_resizes.retain(|id, _| live.contains(id));
             self.placement_started.retain(|id, _| live.contains(id));
             self.refusals.retain(|id, _| live.contains(id));
             if self.handoff.is_running()
@@ -1799,17 +1913,20 @@ impl Daemon {
         if self.world.windows.contains_key(&id) && !self.owns_native_window(id) {
             self.commit(Event::WindowRemoved(id), "stale-window")?;
         }
-        if matches!(kind, 3 | 0x8002)
+        let dialog_event = matches!(kind, 3 | 0x8002 | 0x800a)
+            .then(|| self.newly_recognized_dialog(&self.world, id))
+            .flatten();
+        let recognized_dialog = dialog_event.is_some();
+        if let Some(event) = dialog_event {
+            self.commit(event, "dialog")?;
+        }
+        if matches!(kind, 3 | 0x8002 | 0x800a)
             && self.world.windows.contains_key(&id)
-            && platform::native_prompt(id).is_some()
-            && let Some(original) = self.journal.windows.get(&id)
-            && runtime::process_matches(original.process_id, original.process_birth)?
+            && let Some(role) = platform::native_prompt(id)
         {
             // A window can become modal after creation. Retire Moon's placement
             // before accepting the activation, which could otherwise switch pages.
-            original.release_prompt()?;
-            self.applied.remove(&id);
-            self.commit(Event::WindowRemoved(id), "native-prompt")?;
+            self.retire_managed_prompt(id, role)?;
         }
         if kind == 0x800b
             && self
@@ -1911,6 +2028,7 @@ impl Daemon {
         {
             // A completed native move echoes the already committed placement.
             // Name, visibility, desktop and drag-end changes have separate events.
+            self.dialog_resizes.remove(&id);
             return Ok(());
         }
         if self.world.windows.contains_key(&id) {
@@ -1935,12 +2053,20 @@ impl Daemon {
             {
                 self.commit(Event::WindowFocused(id), "foreground")?;
             }
-        } else if (self.world.windows.contains_key(&id) || platform::is_manageable(id))
-            && let Ok(info) = platform::window_info(id)
+        } else if !recognized_dialog
+            && (self.world.windows.contains_key(&id) || platform::is_manageable(id))
+            && let Ok(mut info) = platform::window_info(id)
         {
             if let Some(current) = self.world.windows.get(&id) {
                 if !self.in_scope(&info.process) || self.gaming.excluded(&self.world, &info) {
                     return Ok(());
+                }
+                if let Some(&(previous, _)) = self.dialog_resizes.get(&id) {
+                    if current.floating && kind != 0x000b && frames_match(info.rect, previous) {
+                        info.rect = current.floating_rect;
+                    } else {
+                        self.dialog_resizes.remove(&id);
+                    }
                 }
                 let echo = self
                     .handoff
@@ -2017,6 +2143,19 @@ impl Daemon {
     }
     fn reconcile_desktop(&mut self) -> Result<()> {
         self.sync_owned_dialogs(false)?;
+        // If the application constrained the requested frame or ignored the
+        // resize, accept its live bounds. An actual drag end takes precedence
+        // immediately. Only newly recognized dialogs can enter this set.
+        let expired: Vec<_> = self
+            .dialog_resizes
+            .iter()
+            .filter(|(_, (_, since))| since.elapsed() >= Duration::from_secs(2))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in expired {
+            self.dialog_resizes.remove(&id);
+            self.window_event(id, 0x800b)?;
+        }
         if self.handoff_retry && !self.world.paused {
             if !self.handoff.is_running() {
                 self.handoff =

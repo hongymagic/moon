@@ -26,7 +26,12 @@ public static class MoonPromptFixture {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr GetProp(IntPtr window, string name);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongW")] static extern uint GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window, uint relationship);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] inputs, int size);
     [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW")] static extern IntPtr SendMessageTimeout(IntPtr window, uint msg, UIntPtr wp, IntPtr lp, uint flags, uint timeout, out UIntPtr result);
@@ -79,6 +84,38 @@ public static class MoonPromptFixture {
         return IsWindowVisible(window) && DwmGetWindowAttribute(window, 14, out cloak, 4) == 0 &&
             cloak == 0 && GetWindowRect(window, out r) && r.Right > -30000 && r.Bottom > -30000;
     }
+    public static string Frame(long id) {
+        var previous=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if (previous==IntPtr.Zero) throw new InvalidOperationException("Could not enter physical pixel coordinates.");
+        try {
+            Rect r;
+            if(!GetWindowRect(new IntPtr(id),out r)) throw new InvalidOperationException("Fixture frame unavailable.");
+            return String.Format("{0},{1},{2},{3}",r.Left,r.Top,r.Right,r.Bottom);
+        } finally { SetThreadDpiAwarenessContext(previous); }
+    }
+    public static long Owner(long id) { return GetWindow(new IntPtr(id),4).ToInt64(); }
+    public static uint Style(long id, bool extended) { return GetWindowLong(new IntPtr(id),extended?-20:-16); }
+    public static bool PresentFirst(uint owner, int token) {
+        long first=Find(owner,token,3), second=Find(owner,token,1);
+        if (first==0 || second==0 || !SetWindowPos(new IntPtr(first),IntPtr.Zero,0,0,0,0,0x13)) return false;
+        long found=0;
+        EnumWindows((w,p) => {
+            var id=w.ToInt64();
+            if(id!=first && id!=second) return true;
+            found=id;
+            return false;
+        },IntPtr.Zero);
+        return found==first;
+    }
+    public static void Close(long id, uint owner, int token) {
+        var window=new IntPtr(id);
+        uint pid;
+        UIntPtr result;
+        if(GetWindowThreadProcessId(window,out pid)==0 || pid!=owner ||
+            GetProp(window,"MoonTest.PromptRun").ToInt64()!=token ||
+            SendMessageTimeout(window,0x10,UIntPtr.Zero,IntPtr.Zero,3,3000,out result)==IntPtr.Zero)
+            throw new InvalidOperationException("Could not close the owned fixture window.");
+    }
 }
 '@
 $directory = Join-Path ([IO.Path]::GetTempPath()) ('moon-prompt-' + [guid]::NewGuid().ToString('N'))
@@ -88,6 +125,7 @@ $history = [IO.Path]::ChangeExtension($config, 'app-workspaces-v1.json')
 $runToken = Get-Random -Minimum 1 -Maximum ([int]::MaxValue)
 $helpers = [Collections.Generic.List[Diagnostics.Process]]::new()
 $checks = [Collections.Generic.List[string]]::new()
+$confirmations = [Collections.Generic.List[object]]::new()
 $daemonId = 0
 $launchAttempted = $false
 $interactive = $false
@@ -124,6 +162,93 @@ function Prompt-Action([long]$id, $process, [int]$action) {
     if (![MoonTestForeground]::Request($id, $process.Id, 0x8063, $action)) {
         throw "The synthetic dialog refused action $action."
     }
+}
+function New-DocumentFixtureWindow([uint32]$kind) {
+    if (![MoonTestForeground]::Request($document, $app.Id, 0x8065, $kind)) {
+        throw 'The document application could not create a new top-level window.'
+    }
+    $number = if ($kind -eq 2) { 2 } else { 3 }
+    $id = [MoonPromptFixture]::Find($app.Id, $runToken, $number)
+    $expectedOwner = if ($kind -eq 5) { $document } else { 0 }
+    if (!$id -or [MoonPromptFixture]::Owner($id) -ne $expectedOwner) { throw 'New fixture window has the wrong HWND owner.' }
+    return $id
+}
+function Test-AppDialog($window) {
+    $role = $window.PSObject.Properties['app_dialog']
+    return $null -ne $role -and $role.Value
+}
+function Confirm-AppDialog([long]$id, [string]$workspace, [string]$naturalFrame) {
+    Wait-MoonCondition -Description "unowned floating dialog on workspace $workspace at its original frame $naturalFrame" -Condition {
+        $world = Query world
+        $dialog = $world.windows.PSObject.Properties[[string]$id]
+        $dialog -and (Test-AppDialog $dialog.Value) -and $dialog.Value.floating -and
+            $world.workspaces[$dialog.Value.workspace].name -eq $workspace -and
+            [MoonPromptFixture]::Presented($id) -and [MoonPromptFixture]::Frame($id) -eq $naturalFrame
+    }
+    $saved = [IO.File]::ReadAllText($history) | ConvertFrom-Json
+    if ($saved.moondialogapp -ne '1') { throw 'The dialog overwrote its document application workspace history.' }
+}
+function Close-AppDialog([long]$id) {
+    [MoonPromptFixture]::Close($id,$app.Id,$runToken)
+    Wait-MoonCondition -Description 'destroyed app dialog leaves the desktop and Moon' -Condition {
+        [MoonPromptFixture]::Find($app.Id,$runToken,3) -eq 0 -and !(Query world).windows.PSObject.Properties[[string]$id]
+    }
+}
+function Confirm-LayeredDialog([bool]$owned) {
+    if ($interactive -and !(Try-Set-MoonTestForeground $document $app.Id)) { throw 'The initiating document could not obtain native focus.' }
+    $kind = if ($owned) { 5 } else { 4 }
+    $id = New-DocumentFixtureWindow $kind
+    $frame = [MoonPromptFixture]::Frame($id)
+    $hiddenStyle = [MoonPromptFixture]::Style($id,$false)
+    $hiddenExtended = [MoonPromptFixture]::Style($id,$true)
+    foreach ($doc in $docs) {
+        if (![MoonPromptFixture]::IsWindowEnabled([IntPtr]$doc)) { throw 'A document was already disabled before the confirmation opened.' }
+    }
+    Prompt-Action $id $app 1
+    $style = [MoonPromptFixture]::Style($id,$false)
+    $extended = [MoonPromptFixture]::Style($id,$true)
+    $expectedExtended = if ($owned) { 0x00080100 } else { 0x00080108 }
+    $observation = [pscustomobject]@{
+        owned=$owned; pre_show_style=('0x{0:X8}' -f $hiddenStyle); pre_show_extended_style=('0x{0:X8}' -f $hiddenExtended)
+        style=('0x{0:X8}' -f $style); extended_style=('0x{0:X8}' -f $extended); frame=$frame
+        document_enabled=[MoonPromptFixture]::IsWindowEnabled([IntPtr]$document)
+        sibling_enabled=[MoonPromptFixture]::IsWindowEnabled([IntPtr]$secondDocument)
+        foreground_verified=$false; documents_reenabled=$false
+    }
+    $confirmations.Add($observation)
+    # WinUI keeps caption and system-menu bits even after SetBorderAndTitleBar(true,false).
+    # The overlapped windows have no popup, child, resize, minimize, or maximize flags.
+    if (($hiddenStyle -band 0xD4CF0000L) -ne 0x04C80000 -or ($style -band 0xD4CF0000L) -ne 0x14C80000 -or
+        ($hiddenExtended -band 0x080C0188) -ne $expectedExtended -or ($extended -band 0x080C0188) -ne $expectedExtended) {
+        throw ('Unexpected confirmation style 0x{0:X8} and extended style 0x{1:X8}.' -f $style,$extended)
+    }
+    Wait-MoonCondition -Description 'layered confirmation takes input while the application disables its documents' -Condition {
+        [MoonPromptFixture]::Presented($id) -and ![MoonPromptFixture]::IsWindowEnabled([IntPtr]$document) -and
+            [MoonPromptFixture]::IsWindowEnabled([IntPtr]$secondDocument) -eq $owned -and
+            (!$interactive -or [MoonTestForeground]::GetForegroundWindow().ToInt64() -eq $id)
+    }
+    if (!$owned) { Confirm-AppDialog $id '1' $frame }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $world = Query world
+        $entry = $world.windows.PSObject.Properties[[string]$id]
+        if (($owned -and $entry) -or [MoonPromptFixture]::Frame($id) -ne $frame -or
+            (($world.workspaces[0].tree | ConvertTo-Json -Depth 64 -Compress) -ne $priorTree)) { throw 'The layered confirmation changed native geometry or tiling.' }
+        foreach ($doc in $docs) {
+            if ([MoonPromptFixture]::Frame($doc) -ne $priorFrames[$doc]) { throw 'A confirmation resized or moved a tiled document.' }
+        }
+        if ($interactive -and [MoonTestForeground]::GetForegroundWindow().ToInt64() -ne $id) { throw 'The layered confirmation lost foreground before dismissal.' }
+        Start-Sleep -Milliseconds 40
+    } while ($watch.ElapsedMilliseconds -lt 500)
+    Prompt-Action $id $app 2
+    Wait-MoonCondition -Description 'dismissing the confirmation re-enables documents and returns input' -Condition {
+        ![MoonPromptFixture]::Presented($id) -and [MoonPromptFixture]::IsWindowEnabled([IntPtr]$document) -and
+            [MoonPromptFixture]::IsWindowEnabled([IntPtr]$secondDocument) -and
+            (!$interactive -or [MoonTestForeground]::GetForegroundWindow().ToInt64() -eq $document)
+    }
+    Close-AppDialog $id
+    $observation.foreground_verified = $interactive
+    $observation.documents_reenabled = $true
 }
 function Confirm-PromptInput([long]$id, $process) {
     if (!$interactive) { return }
@@ -166,12 +291,19 @@ workspace-animation = true
 f24 = ["pause"]
 [[rules]]
 commands = ["ignore"]
-matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromptBrowser)$"}}]
+matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromptBrowser|MoonDialogApp)$"}}]
 '@,$utf8)
-    [IO.File]::WriteAllText($history,'{"1password":"1","credentialuibroker":"1","moonpromptbrowser":"6"}',$utf8)
+    [IO.File]::WriteAllText($history,'{"1password":"1","credentialuibroker":"1","moonpromptbrowser":"6","moondialogapp":"1"}',$utf8)
     $vaultProcess = Start-Fixture vault 1Password 2
     $browserProcess = Start-Fixture browser MoonPromptBrowser 2
     $brokerProcess = Start-Fixture broker CredentialUIBroker 1
+    $app = Start-Fixture documents MoonDialogApp 1
+    $document = [MoonPromptFixture]::Find($app.Id,$runToken,1)
+    # The fixed overlapped WinUI-style dialog has no owner, popup style or modal-frame hint.
+    $startupDialog = New-DocumentFixtureWindow 3
+    $startupFrame = [MoonPromptFixture]::Frame($startupDialog)
+    Prompt-Action $startupDialog $app 1
+    if (![MoonPromptFixture]::PresentFirst($app.Id,$runToken)) { throw 'The fixture could not enumerate its startup dialog before its document.' }
     $vault = [MoonPromptFixture]::Find($vaultProcess.Id,$runToken,1)
     $panel = [MoonPromptFixture]::Find($vaultProcess.Id,$runToken,2)
     $browser = [MoonPromptFixture]::Find($browserProcess.Id,$runToken,1)
@@ -180,6 +312,9 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
     $launchAttempted = $true
     $ready = (Invoke-MoonNative $moon @('start','--background','--hook','--config',$config)).Output | ConvertFrom-Json
     $daemonId = $ready.process_id
+    Confirm-AppDialog $startupDialog '1' $startupFrame
+    Close-AppDialog $startupDialog
+    $checks.Add('unowned fixed dialog enumerated before its document floats at its native startup frame')
     Switch-Workspace 6
     Wait-MoonCondition -Description 'vault hidden and browser presented' -Condition {
         ![MoonPromptFixture]::Presented($vault) -and [MoonPromptFixture]::Presented($browser)
@@ -244,6 +379,56 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
     }
     Prompt-Action $modal $browserProcess 3
     $checks.Add('ordinary modal follows its document across workspaces')
+
+    $browserFrame = [MoonPromptFixture]::Frame($browser)
+    $dialog = New-DocumentFixtureWindow 1
+    $naturalFrame = [MoonPromptFixture]::Frame($dialog)
+    Prompt-Action $dialog $app 1
+    Confirm-AppDialog $dialog '6' $naturalFrame
+    if ([MoonPromptFixture]::Frame($browser) -ne $browserFrame) { throw 'The dialog resized or moved the invoking workspace tile.' }
+    Switch-Workspace 7
+    Wait-MoonCondition -Description 'floating application dialog leaves with its workspace' -Condition {
+        ![MoonPromptFixture]::Presented($dialog) -and ![MoonPromptFixture]::Presented($browser)
+    }
+    Switch-Workspace 6
+    Confirm-AppDialog $dialog '6' $naturalFrame
+    Close-AppDialog $dialog
+    $checks.Add('fresh unowned dialog keeps its native frame on workspace 6 while its application remembers workspace 1')
+
+    # This regular window starts at the same size as the dialog, in the same process and class.
+    $secondDocument = New-DocumentFixtureWindow 2
+    Wait-MoonCondition -Description 'new resizable document follows saved workspace history' -Condition {
+        $world = Query world
+        $entry = $world.windows.PSObject.Properties[[string]$secondDocument]
+        $entry -and !(Test-AppDialog $entry.Value) -and !$entry.Value.floating -and $world.workspaces[$entry.Value.workspace].name -eq '1'
+    }
+    Switch-Workspace 1
+    Wait-MoonCondition -Description 'both ordinary documents presented' -Condition {
+        [MoonPromptFixture]::Presented($document) -and [MoonPromptFixture]::Presented($secondDocument)
+    }
+    $docs = @($document,$secondDocument)
+    $priorFrames = @{}
+    $world = Query world
+    foreach ($id in $docs) {
+        $entry = $world.windows.PSObject.Properties[[string]$id].Value
+        if ($entry.floating -or (Test-AppDialog $entry) -or $world.workspaces[$entry.workspace].name -ne '1') { throw 'Expected two regular tiled documents on workspace 1.' }
+        $priorFrames[$id] = [MoonPromptFixture]::Frame($id)
+    }
+    $priorTree = $world.workspaces[0].tree | ConvertTo-Json -Depth 64 -Compress
+    $reopened = New-DocumentFixtureWindow 1
+    $naturalFrame = [MoonPromptFixture]::Frame($reopened)
+    Prompt-Action $reopened $app 1
+    Confirm-AppDialog $reopened '1' $naturalFrame
+    $tree = (Query world).workspaces[0].tree | ConvertTo-Json -Depth 64 -Compress
+    if ($tree -ne $priorTree) { throw 'The reopened app dialog changed the document tiling tree.' }
+    foreach ($id in $docs) {
+        if ([MoonPromptFixture]::Frame($id) -ne $priorFrames[$id]) { throw 'The reopened dialog moved or resized a document.' }
+    }
+    Close-AppDialog $reopened
+    $checks.Add('a second ordinary document tiles while the reopened same-process dialog preserves both document frames and the tiling tree')
+    Confirm-LayeredDialog $false
+    Confirm-LayeredDialog $true
+    $checks.Add('layered application and owner-modal confirmations preserve both document frames and restore input on dismissal')
 } catch {
     $failure = $_.Exception.Message
     throw
@@ -256,7 +441,7 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
             $null = Invoke-MoonRpc lifecycle -LifecycleAction exit -DevelopmentPath $moon
             Wait-MoonCondition -Description 'fixture daemon exit' -Condition { !(Get-Process -Id $daemonId -ErrorAction SilentlyContinue) }
             $saved = [IO.File]::ReadAllText($history) | ConvertFrom-Json
-            if ($saved.'1password' -ne '1' -or $saved.credentialuibroker -ne '1') { throw 'Persisted prompt history changed.' }
+            if ($saved.'1password' -ne '1' -or $saved.credentialuibroker -ne '1' -or $saved.moondialogapp -ne '1') { throw 'Persisted prompt history changed.' }
         } elseif ($daemonId) { throw 'The prompt fixture daemon exited unexpectedly.' }
     } catch {
         $cleanupFailure = $_.Exception.Message
@@ -264,13 +449,16 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
         Write-Warning "Prompt fixture cleanup: $cleanupFailure"
     } finally {
         foreach ($child in $helpers) {
-            if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() }
+            if (!$child.HasExited) {
+                $child.Kill()
+                if (!$child.WaitForExit(5000)) { throw 'The owned fixture failed to exit during cleanup.' }
+            }
             $child.Dispose()
         }
         foreach ($file in [IO.Directory]::EnumerateFiles($directory)) { [IO.File]::Delete($file) }
         [IO.Directory]::Delete($directory)
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ReportPath)))
-        $report = [ordered]@{checks=$checks.ToArray();foreground_verified=$interactive;error=$failure;cleanup_error=$cleanupFailure}
+        $report = [ordered]@{checks=$checks.ToArray();layered_confirmations=$confirmations.ToArray();foreground_verified=$interactive;error=$failure;cleanup_error=$cleanupFailure}
         [IO.File]::WriteAllText($ReportPath,($report | ConvertTo-Json),$utf8)
         Write-Host ($report | ConvertTo-Json -Compress)
     }

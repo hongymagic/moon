@@ -35,12 +35,27 @@ pub struct WindowState {
     pub info: WindowInfo,
     pub workspace: WorkspaceId,
     pub floating: bool,
+    /// An ownerless application dialog still participates in Moon workspaces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_dialog: bool,
+    /// Last explicit float/tile choice from an admission rule or user command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_floating: Option<bool>,
     pub fullscreen: bool,
     #[serde(default)]
     pub suspended: bool,
     pub original_rect: Rect,
     pub floating_rect: Rect,
     pub last_focus: u64,
+}
+impl WindowState {
+    fn remap_floating_rect(&mut self, from: Rect, to: Rect) {
+        self.floating_rect = if self.app_dialog {
+            dialog_rect(self.floating_rect, to)
+        } else {
+            self.floating_rect.remapped(&from, &to)
+        };
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
@@ -80,6 +95,16 @@ pub struct World {
 #[derive(Clone, Debug)]
 pub enum Event {
     WindowAdded(WindowInfo),
+    /// The invoking monitor determines the default workspace, even when an app
+    /// creates its dialog on a different display.
+    DialogAdded {
+        info: WindowInfo,
+        monitor: MonitorId,
+        /// Whether the native application has activated this dialog.
+        activate: bool,
+    },
+    /// A settled tile may have been resized by its application before recognition.
+    DialogRecognized(WindowId, Option<Rect>),
     WindowRemoved(WindowId),
     WindowFocused(WindowId),
     WindowChanged(WindowInfo),
@@ -217,6 +242,118 @@ impl World {
         }
         Ok(commands)
     }
+    fn add_window(
+        &mut self,
+        mut info: WindowInfo,
+        invoking_monitor: Option<MonitorId>,
+        activate: bool,
+        effects: &mut Plan,
+    ) -> Result<(), String> {
+        let commands = self.window_commands(&info)?;
+        if commands.contains(&Command::Ignore) {
+            return Ok(());
+        }
+        let app_dialog = invoking_monitor.is_some();
+        let monitor = invoking_monitor.unwrap_or(info.monitor);
+        let monitor = self.monitor(monitor).map_or(self.active_monitor, |monitor| monitor.id);
+        let app = if app_dialog { None } else { unassigned_app(&info, &commands) };
+        let workspace = app
+            .as_ref()
+            .and_then(|app| self.app_workspaces.get(app))
+            .and_then(|name| self.workspace_named(name).ok())
+            .unwrap_or(self.active[&monitor]);
+        info.monitor = self.workspaces[workspace.index()].monitor;
+        let area = self.monitor(info.monitor).unwrap().work_area;
+        let id = info.id;
+        let rect = info.rect;
+        let floating = app_dialog && rule_floating(&commands).is_none();
+        let dialog_geometry_rule = app_dialog
+            && commands
+                .iter()
+                .any(|command| matches!(command, Command::Move(_) | Command::Resize { .. }));
+        self.windows.insert(
+            id,
+            WindowState {
+                info,
+                workspace,
+                floating,
+                app_dialog,
+                explicit_floating: None,
+                fullscreen: false,
+                suspended: false,
+                original_rect: rect,
+                floating_rect: if app_dialog { dialog_rect(rect, area) } else { rect },
+                last_focus: self.revision,
+            },
+        );
+        if !floating {
+            let anchor = self.workspaces[workspace.index()].focused;
+            self.workspaces[workspace.index()].tree.insert(id, anchor);
+        }
+        for command in commands {
+            self.command(command, effects, Some(id))?;
+        }
+        if let Some(app) = app {
+            self.remember_app_workspace(app, self.windows[&id].workspace);
+        }
+        if let Some(window) = self.windows.get(&id)
+            && window.floating
+            && !dialog_geometry_rule
+        {
+            let area =
+                self.monitor(self.workspaces[window.workspace.index()].monitor).unwrap().work_area;
+            // Rules may route the dialog back to the display where the application positioned it.
+            let bounds = if app_dialog {
+                dialog_rect(rect, area)
+            } else {
+                area.centered(Size { width: rect.width, height: rect.height })
+            };
+            self.windows.get_mut(&id).unwrap().floating_rect = bounds;
+        }
+        if activate
+            && let Some(window) = self.windows.get(&id)
+            && self.games.foreground.is_none()
+            && !self.game_protected(id)
+            && self.workspace_visible(window.workspace)
+        {
+            self.set_focus(Some(id));
+        }
+        Ok(())
+    }
+    fn recognize_dialog(
+        &mut self,
+        id: WindowId,
+        native_frame: Option<Rect>,
+    ) -> Result<bool, String> {
+        let Some(window) = self.windows.get(&id) else { return Ok(false) };
+        if window.app_dialog {
+            return Ok(false);
+        }
+        // Older journals lack mode provenance. Consult only float/tile directives:
+        // recognition must never re-run an exec, workspace move or focus command.
+        let explicit = match window.explicit_floating {
+            Some(choice) => Some(choice),
+            None => rule_floating(&self.window_commands(&window.info)?),
+        };
+        let window = self.windows.get_mut(&id).unwrap();
+        window.app_dialog = true;
+        window.explicit_floating = explicit;
+        if !window.floating {
+            // The last reported geometry of a managed tile belongs to Moon.
+            // Reuse the application's original frame, including on a later manual float.
+            window.floating_rect = if let Some(frame) = native_frame.filter(|r| !r.is_empty()) {
+                frame
+            } else if window.original_rect.is_empty() {
+                window.info.rect
+            } else {
+                window.original_rect
+            };
+            if explicit != Some(false) {
+                self.set_floating(id, true);
+            }
+        }
+        Ok(true)
+    }
     fn remember_app_workspace(&mut self, app: String, workspace: WorkspaceId) {
         let name = &self.workspaces[workspace.index()].name;
         if self.app_workspaces.get(&app) != Some(name) {
@@ -225,7 +362,9 @@ impl World {
     }
     pub(crate) fn remember_window_workspace(&mut self, id: WindowId) -> Result<(), String> {
         let window = &self.windows[&id];
-        if let Some(app) = unassigned_app(&window.info, &self.window_commands(&window.info)?) {
+        if !window.app_dialog
+            && let Some(app) = unassigned_app(&window.info, &self.window_commands(&window.info)?)
+        {
             self.remember_app_workspace(app, window.workspace);
         }
         Ok(())
@@ -280,7 +419,7 @@ impl World {
                 .work_area;
             let to = self.monitors.iter().find(|m| m.id == monitor).unwrap().work_area;
             if from != to {
-                window.floating_rect = window.floating_rect.remapped(&from, &to);
+                window.remap_floating_rect(from, to);
             }
             window.info.monitor = monitor;
         }
@@ -529,7 +668,7 @@ impl World {
         let window = self.windows.get_mut(&id).unwrap();
         window.workspace = target;
         window.info.monitor = monitor;
-        window.floating_rect = window.floating_rect.remapped(&from, &to);
+        window.remap_floating_rect(from, to);
         self.workspaces[target.index()].focused = Some(id);
         if follow {
             self.switch_workspace(target);
@@ -545,21 +684,26 @@ impl World {
         }
         let workspace = window.workspace;
         if floating {
-            let placed = self
-                .plan()
-                .placements
-                .into_iter()
-                .find(|p| p.id == id)
-                .map(|p| p.rect)
-                .unwrap_or(window.info.rect);
             let area = self.monitor(self.workspaces[workspace.index()].monitor).unwrap().work_area;
+            let rect = if window.app_dialog {
+                dialog_rect(window.floating_rect, area)
+            } else {
+                let placed = self
+                    .plan()
+                    .placements
+                    .into_iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.rect)
+                    .unwrap_or(window.info.rect);
+                area.centered(Size {
+                    width: placed.width.min(area.width * 3 / 4),
+                    height: placed.height.min(area.height * 3 / 4),
+                })
+            };
             self.workspaces[workspace.index()].tree.remove(id);
             let window = self.windows.get_mut(&id).unwrap();
             window.floating = true;
-            window.floating_rect = area.centered(Size {
-                width: placed.width.min(area.width * 3 / 4),
-                height: placed.height.min(area.height * 3 / 4),
-            });
+            window.floating_rect = rect;
         } else {
             self.windows.get_mut(&id).unwrap().floating = false;
             self.workspaces[workspace.index()].tree.insert(id, None);
@@ -681,19 +825,15 @@ impl World {
                     window.fullscreen = !window.fullscreen;
                 }
             }
-            Command::ToggleFloating => {
+            Command::ToggleFloating | Command::SetFloating | Command::SetTiling => {
                 if let Some(id) = focused {
-                    self.set_floating(id, !self.windows[&id].floating);
-                }
-            }
-            Command::SetFloating => {
-                if let Some(id) = focused {
-                    self.set_floating(id, true);
-                }
-            }
-            Command::SetTiling => {
-                if let Some(id) = focused {
-                    self.set_floating(id, false);
+                    let floating = match command {
+                        Command::ToggleFloating => !self.windows[&id].floating,
+                        Command::SetFloating => true,
+                        _ => false,
+                    };
+                    self.set_floating(id, floating);
+                    self.windows.get_mut(&id).unwrap().explicit_floating = Some(floating);
                 }
             }
             Command::Workspace(name) => {
@@ -752,6 +892,26 @@ impl World {
     }
 }
 
+/// Keep the application's position when any of it is on the destination
+/// display. A dialog created on another display keeps its size and is centered.
+fn dialog_rect(rect: Rect, area: Rect) -> Rect {
+    if rect.intersects(&area) {
+        rect.clamped_within(&area)
+    } else {
+        area.centered(Size { width: rect.width, height: rect.height })
+    }
+}
+
+fn rule_floating(commands: &[Command]) -> Option<bool> {
+    // Rules historically run against a tiled window, including toggle-floating.
+    commands.iter().fold(None, |state, command| match command {
+        Command::ToggleFloating => Some(!state.unwrap_or(false)),
+        Command::SetFloating => Some(true),
+        Command::SetTiling => Some(false),
+        _ => state,
+    })
+}
+
 fn unassigned_app(info: &WindowInfo, commands: &[Command]) -> Option<String> {
     let process = crate::config::executable_stem(&info.process);
     (!process.is_empty()
@@ -783,67 +943,21 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
     next.revision = next.revision.saturating_add(1);
     let mut effects = Plan::default();
     match event {
-        Event::WindowAdded(mut info) => {
+        Event::WindowAdded(info) => {
             if next.windows.contains_key(&info.id) {
                 return reduce(world, Event::WindowChanged(info));
             }
-            let commands = next.window_commands(&info)?;
-            if !commands.contains(&Command::Ignore) {
-                let monitor = if next.monitor(info.monitor).is_some() {
-                    info.monitor
-                } else {
-                    next.active_monitor
-                };
-                let app = unassigned_app(&info, &commands);
-                let workspace = app
-                    .as_ref()
-                    .and_then(|app| next.app_workspaces.get(app))
-                    .and_then(|name| next.workspace_named(name).ok())
-                    .unwrap_or(next.active[&monitor]);
-                info.monitor = next.workspaces[workspace.index()].monitor;
-                let id = info.id;
-                let rect = info.rect;
-                next.windows.insert(
-                    id,
-                    WindowState {
-                        info,
-                        workspace,
-                        floating: false,
-                        fullscreen: false,
-                        suspended: false,
-                        original_rect: rect,
-                        floating_rect: rect,
-                        last_focus: next.revision,
-                    },
-                );
-                let anchor = next.workspaces[workspace.index()].focused;
-                next.workspaces[workspace.index()].tree.insert(id, anchor);
-                for command in commands {
-                    next.command(command, &mut effects, Some(id))?;
-                }
-                if let Some(app) = app {
-                    next.remember_app_workspace(app, next.windows[&id].workspace);
-                }
-                if let Some(window) = next.windows.get(&id)
-                    && window.floating
-                {
-                    let area = next
-                        .monitor(next.workspaces[window.workspace.index()].monitor)
-                        .unwrap()
-                        .work_area;
-                    let size = Size {
-                        width: window.original_rect.width,
-                        height: window.original_rect.height,
-                    };
-                    next.windows.get_mut(&id).unwrap().floating_rect = area.centered(size);
-                }
-                if let Some(window) = next.windows.get(&id)
-                    && next.games.foreground.is_none()
-                    && !next.game_protected(id)
-                    && next.workspace_visible(window.workspace)
-                {
-                    next.set_focus(Some(id));
-                }
+            next.add_window(info, None, true, &mut effects)?;
+        }
+        Event::DialogAdded { info, monitor, activate } => {
+            if next.windows.contains_key(&info.id) {
+                return reduce(world, Event::DialogRecognized(info.id, None));
+            }
+            next.add_window(info, Some(monitor), activate, &mut effects)?;
+        }
+        Event::DialogRecognized(id, native_frame) => {
+            if !next.recognize_dialog(id, native_frame)? {
+                next.revision = world.revision;
             }
         }
         Event::WindowRemoved(id) => next.remove_window(id),
@@ -954,7 +1068,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                 if monitor != old.monitor {
                     let from = next.monitor(old.monitor).unwrap().work_area;
                     let to = rebuilt.monitor(monitor).unwrap().work_area;
-                    window.floating_rect = window.floating_rect.remapped(&from, &to);
+                    window.remap_floating_rect(from, to);
                 }
                 window.info.monitor = monitor;
                 if !window.floating
@@ -1107,6 +1221,179 @@ mod tests {
     }
     fn apply(world: &mut World, event: Event) {
         *world = reduce(world, event).unwrap().world;
+    }
+
+    #[test]
+    fn dialogs_use_the_invoking_workspace_without_disturbing_tiles_or_app_history() {
+        let mut w = World::new(Config::default(), vec![monitor(1, 0), monitor(2, 1920)]).unwrap();
+        let main = window(1);
+        apply(&mut w, Event::WindowAdded(main.clone()));
+        let main_rect = w.plan().placements[0].rect;
+        let mut dialog = window(2);
+        dialog.process = main.process.clone();
+        dialog.rect = Rect::new(2200, 80, 500, 310);
+        let id = dialog.id;
+        let active = w.active[&MonitorId(2)];
+        let opened = reduce(
+            &w,
+            Event::DialogAdded { info: dialog.clone(), monitor: MonitorId(2), activate: true },
+        )
+        .unwrap();
+        assert_eq!(opened.plan.focus, Some(id));
+        assert_eq!(
+            opened.plan.placements.iter().find(|p| p.id == main.id).unwrap().rect,
+            main_rect
+        );
+        w = opened.world;
+        assert!(w.windows[&id].app_dialog);
+        assert!(w.windows[&id].floating);
+        assert_eq!(w.windows[&id].workspace, active);
+        assert_eq!(w.windows[&id].floating_rect, dialog.rect);
+        assert!(!w.workspaces[active.index()].tree.contains(id));
+
+        apply(
+            &mut w,
+            Event::Command(Command::MoveToWorkspace { workspace: "4".into(), follow: true }),
+        );
+        assert_eq!(w.app_workspaces[&main.process], "1");
+        apply(&mut w, Event::WindowRemoved(id));
+        dialog.process = "no-main-window".into();
+        apply(&mut w, Event::DialogAdded { info: dialog, monitor: MonitorId(1), activate: true });
+        let area = w.monitor(MonitorId(1)).unwrap().work_area;
+        assert_eq!(w.windows[&id].floating_rect, area.centered(Size { width: 500, height: 310 }));
+        assert!(!w.app_workspaces.contains_key("no-main-window"));
+        w.check().unwrap();
+    }
+
+    #[test]
+    fn showing_a_modeless_dialog_preserves_document_focus_until_native_activation() {
+        let mut w = world();
+        let main = window(1);
+        apply(&mut w, Event::WindowAdded(main.clone()));
+        let ws = w.current_workspace();
+        let mut dialog = window(2);
+        dialog.process = main.process.clone();
+        let id = dialog.id;
+        let transition = reduce(
+            &w,
+            Event::DialogAdded { info: dialog, monitor: w.active_monitor, activate: false },
+        )
+        .unwrap();
+        assert!(transition.plan.placements.iter().any(|p| p.id == id && p.visible && p.floating));
+        assert_eq!(transition.plan.focus, None);
+        w = transition.world;
+        assert_eq!(w.focused, Some(main.id));
+        assert_eq!(w.workspaces[ws.index()].focused, Some(main.id));
+        apply(&mut w, Event::WindowFocused(id));
+        assert_eq!(w.focused, Some(id));
+    }
+
+    #[test]
+    fn dialog_placement_preserves_natural_bounds_and_honors_explicit_rules() {
+        let config = Config::load(
+            r#"
+[[rules]]
+commands=['set-floating', 'move-to-workspace 1']
+matches=[{title={equals='Routed'}}]
+[[rules]]
+commands=['set-tiling']
+matches=[{title={equals='Tile'}}]
+[[rules]]
+commands=['ignore']
+matches=[{title={equals='Ignored'}}]
+"#,
+        )
+        .unwrap();
+        let mut w = World::new(config, vec![monitor(1, 0), monitor(2, 1920)]).unwrap();
+        let mut dialog = window(1);
+        let id = dialog.id;
+        dialog.title = "Routed".into();
+        dialog.rect = Rect::new(-8, 900, 450, 240);
+        apply(
+            &mut w,
+            Event::DialogAdded { info: dialog.clone(), monitor: MonitorId(2), activate: true },
+        );
+        assert_eq!(w.windows[&id].workspace, w.workspace_named("1").unwrap());
+        assert_eq!(w.windows[&id].floating_rect, Rect::new(0, 840, 450, 240));
+        assert_eq!(w.windows[&id].explicit_floating, Some(true));
+
+        apply(&mut w, Event::WindowRemoved(id));
+        dialog.title = "Tile".into();
+        apply(
+            &mut w,
+            Event::DialogAdded { info: dialog.clone(), monitor: MonitorId(1), activate: true },
+        );
+        assert!(!w.windows[&id].floating);
+        assert!(w.workspaces[0].tree.contains(id));
+        assert_eq!(w.windows[&id].explicit_floating, Some(false));
+        apply(&mut w, Event::Command(Command::ToggleFloating));
+        assert_eq!(w.windows[&id].floating_rect, Rect::new(0, 840, 450, 240));
+
+        apply(&mut w, Event::WindowRemoved(id));
+        dialog.title = "Ignored".into();
+        apply(&mut w, Event::DialogAdded { info: dialog, monitor: MonitorId(2), activate: true });
+        assert!(!w.windows.contains_key(&id));
+        assert!(w.app_workspaces.is_empty());
+    }
+
+    #[test]
+    fn recognizing_a_legacy_tile_uses_the_original_frame_and_preserves_focus_and_workspace() {
+        let config = Config::load(
+            r#"
+[[rules]]
+commands=['exec example','move-to-workspace 3']
+matches=[{title={equals='Export'}}]
+"#,
+        )
+        .unwrap();
+        let mut w = World::new(config, vec![monitor(1, 0)]).unwrap();
+        apply(&mut w, Event::WindowAdded(window(1)));
+        let mut dialog = window(2);
+        dialog.title = "Export".into();
+        let id = dialog.id;
+        let original = dialog.rect;
+        let added = reduce(&w, Event::WindowAdded(dialog.clone())).unwrap();
+        assert_eq!(added.plan.launch, ["example"]);
+        w = added.world;
+        dialog.rect = Rect::new(15, 40, 1870, 1000);
+        apply(&mut w, Event::WindowChanged(dialog));
+        // The older journal did not store either dialog classification or explicit mode.
+        let json = serde_json::to_string(&w).unwrap();
+        assert!(!json.contains("app_dialog") && !json.contains("explicit_floating"));
+        let legacy: World = serde_json::from_str(&json).unwrap();
+        let requested = Rect::new(90, 100, 432, 231);
+        let resized = reduce(&legacy, Event::DialogRecognized(id, Some(requested))).unwrap();
+        assert_eq!(resized.world.windows[&id].floating_rect, requested);
+        let restored = reduce(&legacy, Event::DialogRecognized(id, None)).unwrap();
+        assert!(restored.plan.launch.is_empty());
+        assert_eq!(restored.plan.focus, None);
+        assert_eq!(restored.world.focused, legacy.focused);
+        assert_eq!(restored.world.windows[&id].workspace, legacy.windows[&id].workspace);
+        assert_eq!(restored.world.windows[&id].floating_rect, original);
+        assert!(restored.world.windows[&id].floating);
+        assert!(!restored.plan.placements.iter().find(|p| p.id == id).unwrap().visible);
+        let duplicate = reduce(&restored.world, Event::DialogRecognized(id, None)).unwrap();
+        assert_eq!(duplicate.world, restored.world);
+        assert_eq!(duplicate.plan, restored.plan);
+        duplicate.world.check().unwrap();
+    }
+
+    #[test]
+    fn an_explicit_tile_choice_survives_late_dialog_recognition_and_restart() {
+        let mut w = world();
+        let dialog = window(1);
+        let id = dialog.id;
+        apply(&mut w, Event::WindowAdded(dialog.clone()));
+        apply(&mut w, Event::WindowAction { id, action: crate::command::WindowAction::Tile });
+        let mut resumed: World = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        apply(&mut resumed, Event::DialogRecognized(id, None));
+        assert!(resumed.windows[&id].app_dialog);
+        assert!(!resumed.windows[&id].floating);
+        assert!(resumed.workspaces[0].tree.contains(id));
+        apply(&mut resumed, Event::Command(Command::SetFloating));
+        assert_eq!(resumed.windows[&id].floating_rect, dialog.rect);
+        assert_eq!(resumed.windows[&id].explicit_floating, Some(true));
+        resumed.check().unwrap();
     }
 
     #[test]

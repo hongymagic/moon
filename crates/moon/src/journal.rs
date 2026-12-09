@@ -30,8 +30,66 @@ pub struct OriginalWindow {
     pub native: Option<moon_win::platform::OriginalPlacement>,
 }
 
+impl OriginalWindow {
+    pub fn saved_tile(
+        &self,
+        world: &moon_core::world::World,
+    ) -> Option<moon_core::world::Placement> {
+        let window = world.windows.get(&self.id)?;
+        if window.info.process_id != self.process_id
+            || window.floating
+            || world.game_protected(self.id)
+        {
+            return None;
+        }
+        // Paused and minimized worlds suppress effects, but keep the tile's slot.
+        // Its rectangle is evidence only when the dialog still matches it.
+        let mut preview;
+        let layout = if world.paused || window.suspended {
+            preview = world.clone();
+            preview.paused = false;
+            preview.windows.get_mut(&self.id)?.suspended = false;
+            &preview
+        } else {
+            world
+        };
+        layout.plan().placements.into_iter().find(|p| p.id == self.id)
+    }
+}
+
 #[cfg(windows)]
 impl OriginalWindow {
+    pub fn release_managed_prompt(
+        &self,
+        tile: Option<&moon_core::world::Placement>,
+        pending: bool,
+    ) -> Result<()> {
+        use moon_win::{platform, runtime};
+        let id = self.id;
+        if let Some(tile) = tile
+            && !self.rect.is_empty()
+            && let Some(owner) = platform::modal_owner(id)
+        {
+            platform::release_tiled_dialog_if(
+                id,
+                self.rect,
+                self.native.as_ref().map(|placement| placement.normal),
+                tile.rect,
+                pending,
+                || {
+                    platform::process_id(id) == self.process_id
+                        && platform::modal_owner(id) == Some(owner)
+                },
+            )?;
+        }
+        if platform::process_id(id) == self.process_id
+            && runtime::process_matches(self.process_id, self.process_birth)?
+        {
+            self.release_prompt()?;
+        }
+        Ok(())
+    }
+
     /// A previous Moon version may have parked or shell-cloaked a native prompt.
     /// Release only Moon's visibility and border effects, without showing or
     /// activating a prompt that the application has already dismissed.
@@ -578,7 +636,9 @@ pub fn restore(path: &Path, force: bool) -> Result<usize> {
         .get("games")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
-    let saved_windows = journal.world.get("windows");
+    let saved_json = &journal.world;
+    let saved_windows = saved_json.get("windows");
+    let saved_layout = std::cell::OnceCell::new();
     let mut restored = 0;
     let mut failures = Vec::new();
     journal.windows.retain(|_, window| {
@@ -608,20 +668,40 @@ pub fn restore(path: &Path, force: bool) -> Result<usize> {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
             && platform::fullscreen_monitor(window.id).ok().flatten().is_some();
-        let result =
-            if window.dialog_owner.is_some() || platform::native_prompt(window.id).is_some() {
-                window.release_prompt()
-            } else if game_owns_frame {
-                platform::set_border_color(
-                    window.id,
-                    window.native.as_ref().and_then(|p| p.border_color),
-                )
-                .map_err(Into::into)
-            } else if let Some(native) = &window.native {
-                platform::restore_placement(window.id, native).map_err(Into::into)
+        let result = if window.dialog_owner.is_some() {
+            window.release_prompt()
+        } else if let Some(role) = platform::native_prompt(window.id) {
+            let tile = if role == platform::NativePrompt::OwnedDialog
+                && saved_windows.is_some_and(|ws| ws.get(window.id.0.to_string()).is_some())
+            {
+                // A partial or older world can still recover its native originals.
+                saved_layout
+                    .get_or_init(|| {
+                        let mut world =
+                            serde_json::from_value::<moon_core::world::World>(saved_json.clone())
+                                .ok()?;
+                        world.config.remove_retired_workspace_commands();
+                        world.config.validate().ok()?;
+                        world.check().ok()?;
+                        Some(world)
+                    })
+                    .as_ref()
+                    .and_then(|w| window.saved_tile(w))
             } else {
-                platform::restore(window.id, window.rect).map_err(Into::into)
+                None
             };
+            window.release_managed_prompt(tile.as_ref(), false)
+        } else if game_owns_frame {
+            platform::set_border_color(
+                window.id,
+                window.native.as_ref().and_then(|p| p.border_color),
+            )
+            .map_err(Into::into)
+        } else if let Some(native) = &window.native {
+            platform::restore_placement(window.id, native).map_err(Into::into)
+        } else {
+            platform::restore(window.id, window.rect).map_err(Into::into)
+        };
         match result {
             Ok(()) => {
                 restored += 1;
@@ -646,6 +726,52 @@ pub fn restore(path: &Path, force: bool) -> Result<usize> {
 mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn a_sleeping_tile_can_be_identified_without_resuming_its_world() {
+        use moon_core::{
+            config::Config,
+            ids::MonitorId,
+            world::{self, Event, Monitor, WindowInfo, World},
+        };
+        let bounds = Rect::new(0, 0, 1280, 800);
+        let monitor = Monitor {
+            id: MonitorId(1),
+            name: "Monitor".into(),
+            bounds,
+            work_area: bounds,
+            scale: 1.0,
+        };
+        let world = World::new(Config::default(), vec![monitor]).unwrap();
+        let id = WindowId(45);
+        let mut original = OriginalWindow {
+            id,
+            process_id: 7,
+            process_birth: 5,
+            rect: Rect::new(40, 80, 340, 290),
+            dialog_owner: None,
+            #[cfg(windows)]
+            native: None,
+        };
+        let info = WindowInfo {
+            id,
+            process_id: 7,
+            process: "editor".into(),
+            class: "Document".into(),
+            title: String::new(),
+            rect: original.rect,
+            monitor: MonitorId(1),
+        };
+        let w = world::reduce(&world, Event::WindowAdded(info)).unwrap().world;
+        let tile = original.saved_tile(&w).unwrap();
+        let mut paused =
+            world::reduce(&w, Event::WindowSuspended { id, suspended: true }).unwrap().world;
+        paused.paused = true;
+        assert_eq!(original.saved_tile(&paused), Some(tile));
+        assert!(paused.paused && paused.windows[&id].suspended);
+        original.process_id += 1;
+        assert!(original.saved_tile(&paused).is_none());
+    }
 
     fn checkpoint(revision: u64) -> Journal {
         let mut journal = Journal::new(42);

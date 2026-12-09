@@ -1,5 +1,13 @@
 # Windows integration validation
 
+## Application dialogs
+
+On a disposable Windows desktop, run `scripts/prompt-integration.ps1` with the release build directory and a JSON report path. The fixture opens two resizable documents from one process, then opens and dismisses fixed-size and layered dialogs. It checks native frame bounds, tiled document positions, workspace history, owner enablement and, on interactive runners, foreground focus.
+
+The layered fixture reproduces the presenter used by Dia 1.10.0.609. A private desktop probe using the Windows App SDK library bundled with Dia measured window style `0x04C80000` and extended style `0x00080108` before an ownerless window was shown. Its owner-backed equivalent omits the topmost bit. The dialog has a border and suppresses the title bar, while the native caption style remains set. The fixture uses the same styles without opening or quitting the user's browser. [Windows App SDK dialog presenter](https://learn.microsoft.com/en-us/windows/windows-app-sdk/api/winrt/microsoft.ui.windowing.overlappedpresenter.createfordialog)
+
+## Desktop integration
+
 Validated on 12 November 2026 on the user's Windows 11 machine, from WSL,
 using the native MSVC release build and four real `testwin` windows. Earlier
 runs ran beside GlazeWM with `testwin` explicitly ignored; the final run had

@@ -31,6 +31,8 @@ Open two ordinary app windows on the same workspace, then try these default shor
 
 Moon remembers the last workspace for apps without a workspace rule, including after a restart. Move a window to choose where that app opens next time.
 
+Confirmations and other application dialogs can float even when the app creates them as separate top-level windows. Moon uses Windows dialog frames, window controls and, for ambiguous windows, the presence of a separate document from the same process. A recognized standalone dialog opens at its requested size on the invoking workspace, within the monitor's work area. Moving it leaves the app's remembered document workspace intact. An explicit tiling rule or a manual tiling choice takes precedence.
+
 1Password Quick Access and unlock panels open in the view where you invoked them. The main vault keeps its workspace assignment. Windows presents Hello and PIN prompts itself, and ordinary modal dialogs stay with their owner. Moon leaves authentication input and dismissal to the application. [1Password Quick Access](https://support.1password.com/quick-access/) · [Windows Hello in 1Password](https://support.1password.com/windows-hello/)
 
 When loading an older profile, Moon skips its retired `recent-workspace` and `move-workspace` commands. Other actions you assigned to the same shortcut still run.

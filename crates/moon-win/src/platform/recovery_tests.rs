@@ -1,13 +1,13 @@
 use super::*;
 use windows::core::w;
 
-struct TestDesktop {
+pub(super) struct TestDesktop {
     previous: HDESK,
     private: HDESK,
 }
 
 impl TestDesktop {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         unsafe {
             let previous = GetThreadDesktop(GetCurrentThreadId())?;
             let name =
@@ -145,6 +145,75 @@ fn recovery_preserves_hidden_and_minimized_windows_and_restores_normal_geometry(
     })
     .join()
     .expect("native window recovery test thread")
+}
+
+#[test]
+fn releasing_an_owned_dialog_preserves_show_state_and_application_resizes() -> Result<()> {
+    std::thread::spawn(|| -> Result<()> {
+        let _desktop = TestDesktop::new()?;
+        for (parked, minimized, hidden, app_resized) in [
+            (false, false, true, false),
+            (false, true, false, false),
+            (false, true, true, false),
+            (true, false, false, false),
+            (true, false, false, true),
+            (true, true, true, false),
+            (true, true, false, true),
+            (false, false, true, true),
+            (false, true, false, true),
+        ] {
+            let window = TestWindow::new()?;
+            let id = window_id(window.0);
+            unsafe {
+                let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+            }
+            let natural = window_rect(id)?;
+            let original = capture_placement(id)?;
+            let tile = Rect::new(100, 105, 680, 440);
+            let app = Rect::new(192, 138, 372, 240);
+            let before_parking = if app_resized { app } else { tile };
+            place_frame_if(id, before_parking, || true)?;
+            let last_normal = capture_placement(id)?.normal;
+            if parked {
+                move_dialog(id, -32_000, -32_000)?;
+            }
+            unsafe {
+                if minimized {
+                    let _ = ShowWindow(window.0, SW_SHOWMINNOACTIVE);
+                }
+                if hidden {
+                    let _ = ShowWindow(window.0, SW_HIDE);
+                }
+            }
+            let active = unsafe { GetActiveWindow() };
+            release_tiled_dialog_if(id, natural, Some(original.normal), tile, false, || true)?;
+            assert_eq!(unsafe { GetActiveWindow() }, active);
+            assert_eq!(unsafe { IsWindowVisible(window.0) }.as_bool(), !hidden);
+            assert_eq!(is_minimized(id), minimized);
+            if minimized {
+                let expected = if !app_resized {
+                    original.normal
+                } else if parked {
+                    Rect { width: last_normal.width, height: last_normal.height, ..original.normal }
+                } else {
+                    last_normal
+                };
+                assert_eq!(capture_placement(id)?.normal, expected);
+            } else {
+                let expected = if !app_resized {
+                    natural
+                } else if parked {
+                    Rect { width: app.width, height: app.height, ..natural }
+                } else {
+                    app
+                };
+                assert_eq!(window_rect(id)?, expected);
+            }
+        }
+        Ok(())
+    })
+    .join()
+    .expect("private desktop dialog recovery")
 }
 
 #[test]
