@@ -94,6 +94,12 @@ public static class MoonPromptFixture {
         } finally { SetThreadDpiAwarenessContext(previous); }
     }
     public static long Owner(long id) { return GetWindow(new IntPtr(id),4).ToInt64(); }
+    public static uint FixtureProcess(long id, int token) {
+        var h=new IntPtr(id);
+        uint pid;
+        return id!=0 && GetProp(h,"MoonTest.PromptRun").ToInt64()==token &&
+            GetWindowThreadProcessId(h,out pid)!=0 ? pid : 0;
+    }
     public static uint Style(long id, bool extended) { return GetWindowLong(new IntPtr(id),extended?-20:-16); }
     public static bool PresentFirst(uint owner, int token) {
         long first=Find(owner,token,3), second=Find(owner,token,1);
@@ -163,6 +169,40 @@ function Prompt-Action([long]$id, $process, [int]$action) {
         throw "The synthetic dialog refused action $action."
     }
 }
+function Get-ForegroundRole {
+    $id = [MoonTestForeground]::GetForegroundWindow().ToInt64()
+    if (!$id) { return 'no foreground window' }
+    $owner = [MoonPromptFixture]::FixtureProcess($id,$runToken)
+    foreach ($child in $helpers) {
+        if ($child.Id -eq $owner) {
+            foreach ($number in 1..3) {
+                if ([MoonPromptFixture]::Find($owner,$runToken,$number) -eq $id) { return "$($child.ProcessName) fixture window $number" }
+            }
+        }
+    }
+    return 'outside fixture'
+}
+function Assert-FixtureForeground([long]$id, [string]$role) {
+    if (!$interactive) { return }
+    Wait-MoonCondition -Seconds 4 -Description "native foreground on $role" -Condition {
+        if ([MoonTestForeground]::GetForegroundWindow().ToInt64() -eq $id) { return $true }
+        throw "Foreground is $(Get-ForegroundRole)."
+    }
+}
+function Set-FixtureForeground([long]$id, $process, [string]$role) {
+    if (!$interactive) { return }
+    Wait-MoonCondition -Seconds 4 -Description "verified fixture activation of $role" -Condition {
+        $foreground = [MoonTestForeground]::GetForegroundWindow().ToInt64()
+        if ($foreground -eq $id) { return $true }
+        $source = [MoonPromptFixture]::FixtureProcess($foreground,$runToken)
+        if ($source -in $helpers.Id -and $source -ne $process.Id) {
+            if (![MoonTestForeground]::Request($foreground,$source,0x8061,$process.Id)) { throw "Grant failed from $(Get-ForegroundRole)." }
+        }
+        # This activation mode uses SetForegroundWindow alone. It cannot send mouse input.
+        if (![MoonTestForeground]::Request($id,$process.Id,0x8060,1)) { throw "Activation refused from $(Get-ForegroundRole)." }
+        return [MoonTestForeground]::GetForegroundWindow().ToInt64() -eq $id
+    }
+}
 function New-DocumentFixtureWindow([uint32]$kind) {
     if (![MoonTestForeground]::Request($document, $app.Id, 0x8065, $kind)) {
         throw 'The document application could not create a new top-level window.'
@@ -195,7 +235,7 @@ function Close-AppDialog([long]$id) {
     }
 }
 function Confirm-LayeredDialog([bool]$owned) {
-    if ($interactive -and !(Try-Set-MoonTestForeground $document $app.Id)) { throw 'The initiating document could not obtain native focus.' }
+    Assert-FixtureForeground $document 'the initiating document'
     $kind = if ($owned) { 5 } else { 4 }
     $id = New-DocumentFixtureWindow $kind
     $frame = [MoonPromptFixture]::Frame($id)
@@ -237,7 +277,7 @@ function Confirm-LayeredDialog([bool]$owned) {
         foreach ($doc in $docs) {
             if ([MoonPromptFixture]::Frame($doc) -ne $priorFrames[$doc]) { throw 'A confirmation resized or moved a tiled document.' }
         }
-        if ($interactive -and [MoonTestForeground]::GetForegroundWindow().ToInt64() -ne $id) { throw 'The layered confirmation lost foreground before dismissal.' }
+        if ($interactive -and [MoonTestForeground]::GetForegroundWindow().ToInt64() -ne $id) { throw "The layered confirmation lost foreground to $(Get-ForegroundRole) before dismissal." }
         Start-Sleep -Milliseconds 40
     } while ($watch.ElapsedMilliseconds -lt 500)
     Prompt-Action $id $app 2
@@ -392,6 +432,8 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
     }
     Switch-Workspace 6
     Confirm-AppDialog $dialog '6' $naturalFrame
+    Set-FixtureForeground $browser $browserProcess 'the browser on workspace 6'
+    Prompt-Action $dialog $app 2
     Close-AppDialog $dialog
     $checks.Add('fresh unowned dialog keeps its native frame on workspace 6 while its application remembers workspace 1')
 
@@ -401,6 +443,10 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
         $world = Query world
         $entry = $world.windows.PSObject.Properties[[string]$secondDocument]
         $entry -and !(Test-AppDialog $entry.Value) -and !$entry.Value.floating -and $world.workspaces[$entry.Value.workspace].name -eq '1'
+    }
+    if ($interactive) {
+        Assert-FixtureForeground $browser 'the browser granting activation to the document application'
+        Grant-MoonTestForeground $browserProcess.Id $app.Id
     }
     Switch-Workspace 1
     Wait-MoonCondition -Description 'both ordinary documents presented' -Condition {
@@ -415,15 +461,19 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
         $priorFrames[$id] = [MoonPromptFixture]::Frame($id)
     }
     $priorTree = $world.workspaces[0].tree | ConvertTo-Json -Depth 64 -Compress
+    Set-FixtureForeground $document $app 'the invoking document on workspace 1'
     $reopened = New-DocumentFixtureWindow 1
     $naturalFrame = [MoonPromptFixture]::Frame($reopened)
     Prompt-Action $reopened $app 1
+    Assert-FixtureForeground $reopened 'the reopened application dialog'
     Confirm-AppDialog $reopened '1' $naturalFrame
     $tree = (Query world).workspaces[0].tree | ConvertTo-Json -Depth 64 -Compress
     if ($tree -ne $priorTree) { throw 'The reopened app dialog changed the document tiling tree.' }
     foreach ($id in $docs) {
         if ([MoonPromptFixture]::Frame($id) -ne $priorFrames[$id]) { throw 'The reopened dialog moved or resized a document.' }
     }
+    Prompt-Action $reopened $app 2
+    Assert-FixtureForeground $document 'the document after application dialog dismissal'
     Close-AppDialog $reopened
     $checks.Add('a second ordinary document tiles while the reopened same-process dialog preserves both document frames and the tiling tree')
     Confirm-LayeredDialog $false

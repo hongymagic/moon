@@ -2065,10 +2065,13 @@ pub fn run_test_windows(count: usize) -> Result<()> {
             }
         }
     }
-    fn activate_test_window(handle: HWND) -> bool {
+    fn activate_test_window(handle: HWND, allow_click: bool) -> bool {
         unsafe {
             if GetForegroundWindow() == handle || SetForegroundWindow(handle).as_bool() {
                 return true;
+            }
+            if !allow_click {
+                return false;
             }
             // A fresh desktop may require input before it grants foreground rights.
             // Send one click only if the fixture still owns the client-area point.
@@ -2381,7 +2384,7 @@ pub fn run_test_windows(count: usize) -> Result<()> {
             }
             CHARACTER_COUNT_MESSAGE => LRESULT(CHARACTER_EVENTS.load(Ordering::Relaxed) as isize),
             MOUSE_UP_COUNT_MESSAGE => LRESULT(MOUSE_UPS.load(Ordering::Relaxed) as isize),
-            ACTIVATE_MESSAGE => LRESULT(activate_test_window(handle) as isize),
+            ACTIVATE_MESSAGE => LRESULT(activate_test_window(handle, wparam.0 == 0) as isize),
             GRANT_FOREGROUND_MESSAGE => {
                 let granted = u32::try_from(wparam.0).is_ok_and(|pid| {
                     pid != 0
