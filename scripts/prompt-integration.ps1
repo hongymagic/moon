@@ -36,6 +36,7 @@ public static class MoonPromptFixture {
     [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] inputs, int size);
     [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW")] static extern IntPtr SendMessageTimeout(IntPtr window, uint msg, UIntPtr wp, IntPtr lp, uint flags, uint timeout, out UIntPtr result);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attr, out int value, int size);
+    [DllImport("dwmapi.dll",EntryPoint="DwmGetWindowAttribute")] static extern int DwmFrame(IntPtr window, int attr, out Rect rect, int size);
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] struct Key {public ushort Vk, Scan; public uint Flags, Time; public UIntPtr Extra;}
     [StructLayout(LayoutKind.Sequential)] struct Mouse {public int X,Y; public uint Data,Flags,Time; public UIntPtr Extra;}
@@ -92,6 +93,11 @@ public static class MoonPromptFixture {
             if(!GetWindowRect(new IntPtr(id),out r)) throw new InvalidOperationException("Fixture frame unavailable.");
             return String.Format("{0},{1},{2},{3}",r.Left,r.Top,r.Right,r.Bottom);
         } finally { SetThreadDpiAwarenessContext(previous); }
+    }
+    public static string VisibleFrame(long id) {
+        Rect r;
+        Marshal.ThrowExceptionForHR(DwmFrame(new IntPtr(id),9,out r,Marshal.SizeOf(typeof(Rect))));
+        return String.Format("{0},{1},{2},{3}",r.Left,r.Top,r.Right-r.Left,r.Bottom-r.Top);
     }
     public static long Owner(long id) { return GetWindow(new IntPtr(id),4).ToInt64(); }
     public static uint FixtureProcess(long id, int token) {
@@ -234,9 +240,11 @@ function Close-AppDialog([long]$id) {
         [MoonPromptFixture]::Find($app.Id,$runToken,3) -eq 0 -and !(Query world).windows.PSObject.Properties[[string]$id]
     }
 }
-function Confirm-LayeredDialog([bool]$owned) {
+function Format-VisibleRect($rect) { return '{0},{1},{2},{3}' -f $rect.x,$rect.y,$rect.width,$rect.height }
+function Confirm-ApplicationConfirmation([ValidateSet('layered','owned','quit')][string]$variant) {
     Assert-FixtureForeground $document 'the initiating document'
-    $kind = if ($owned) { 5 } else { 4 }
+    $kind = @{layered=4; owned=5; quit=6}[$variant]
+    $owned = $variant -eq 'owned'
     $id = New-DocumentFixtureWindow $kind
     $frame = [MoonPromptFixture]::Frame($id)
     $hiddenStyle = [MoonPromptFixture]::Style($id,$false)
@@ -247,13 +255,17 @@ function Confirm-LayeredDialog([bool]$owned) {
     Prompt-Action $id $app 1
     $style = [MoonPromptFixture]::Style($id,$false)
     $extended = [MoonPromptFixture]::Style($id,$true)
-    $expectedExtended = if ($owned) { 0x00080100 } else { 0x00080108 }
+    $expectedExtended = @{layered=0x00080108; owned=0x00080100; quit=0x00000108}[$variant]
     $observation = [pscustomobject]@{
-        owned=$owned; pre_show_style=('0x{0:X8}' -f $hiddenStyle); pre_show_extended_style=('0x{0:X8}' -f $hiddenExtended)
+        variant=$variant; owned=$owned; native_owner=[MoonPromptFixture]::Owner($id)
+        pre_show_style=('0x{0:X8}' -f $hiddenStyle); pre_show_extended_style=('0x{0:X8}' -f $hiddenExtended)
         style=('0x{0:X8}' -f $style); extended_style=('0x{0:X8}' -f $extended); frame=$frame
+        dialog_enabled=[MoonPromptFixture]::IsWindowEnabled([IntPtr]$id)
+        document_style=('0x{0:X8}' -f [MoonPromptFixture]::Style($document,$false))
+        document_extended_style=('0x{0:X8}' -f [MoonPromptFixture]::Style($document,$true))
         document_enabled=[MoonPromptFixture]::IsWindowEnabled([IntPtr]$document)
         sibling_enabled=[MoonPromptFixture]::IsWindowEnabled([IntPtr]$secondDocument)
-        foreground_verified=$false; documents_reenabled=$false
+        foreground_verified=$false; documents_reenabled=$false; resized_outer_frame=$null; resized_floating_rect=$null
     }
     $confirmations.Add($observation)
     # WinUI keeps caption and system-menu bits even after SetBorderAndTitleBar(true,false).
@@ -262,24 +274,52 @@ function Confirm-LayeredDialog([bool]$owned) {
         ($hiddenExtended -band 0x080C0188) -ne $expectedExtended -or ($extended -band 0x080C0188) -ne $expectedExtended) {
         throw ('Unexpected confirmation style 0x{0:X8} and extended style 0x{1:X8}.' -f $style,$extended)
     }
-    Wait-MoonCondition -Description 'layered confirmation takes input while the application disables its documents' -Condition {
-        [MoonPromptFixture]::Presented($id) -and ![MoonPromptFixture]::IsWindowEnabled([IntPtr]$document) -and
-            [MoonPromptFixture]::IsWindowEnabled([IntPtr]$secondDocument) -eq $owned -and
+    if ($variant -eq 'quit' -and ($observation.style -ne '0x14C80000' -or $observation.extended_style -ne '0x00000108' -or
+        $observation.document_style -ne '0x14CF0000' -or $observation.document_extended_style -ne '0x00000100')) {
+        throw "Fixture quit confirmation did not match the observed application: $($observation | ConvertTo-Json -Compress)"
+    }
+    Wait-MoonCondition -Description "$variant confirmation has its native input and document states" -Condition {
+        [MoonPromptFixture]::Presented($id) -and [MoonPromptFixture]::IsWindowEnabled([IntPtr]$id) -and
+            [MoonPromptFixture]::IsWindowEnabled([IntPtr]$document) -eq ($variant -eq 'quit') -and
+            [MoonPromptFixture]::IsWindowEnabled([IntPtr]$secondDocument) -eq ($variant -ne 'layered') -and
             (!$interactive -or [MoonTestForeground]::GetForegroundWindow().ToInt64() -eq $id)
     }
     if (!$owned) { Confirm-AppDialog $id '1' $frame }
+    $sampleMilliseconds = 500
+    if ($variant -eq 'quit') {
+        $edges = [int[]]$frame.Split(',')
+        $frame = '{0},{1},{2},{3}' -f $edges[0],$edges[1],($edges[0]+304),($edges[1]+191)
+        # The application's own GUI thread resizes the already-admitted visible window.
+        Prompt-Action $id $app 4
+        Wait-MoonCondition -Description 'app-requested size reaches the native frame, floating rectangle and placement' -Condition {
+            $world = Query world
+            $entry = $world.windows.PSObject.Properties[[string]$id]
+            $placed = @(Query windows | Where-Object id -eq $id)
+            $visible = [MoonPromptFixture]::VisibleFrame($id)
+            [MoonPromptFixture]::Frame($id) -eq $frame -and $entry -and $entry.Value.floating -and
+                (Format-VisibleRect $entry.Value.floating_rect) -eq $visible -and $placed.Count -eq 1 -and
+                $placed[0].visible -and (Format-VisibleRect $placed[0].rect) -eq $visible
+        }
+        $observation.resized_outer_frame = $frame
+        $observation.resized_floating_rect = [MoonPromptFixture]::VisibleFrame($id)
+        # Observe across the daemon's one-second maintenance cycle.
+        $sampleMilliseconds = 1250
+    }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
         $world = Query world
         $entry = $world.windows.PSObject.Properties[[string]$id]
         if (($owned -and $entry) -or [MoonPromptFixture]::Frame($id) -ne $frame -or
-            (($world.workspaces[0].tree | ConvertTo-Json -Depth 64 -Compress) -ne $priorTree)) { throw 'The layered confirmation changed native geometry or tiling.' }
+            (($world.workspaces[0].tree | ConvertTo-Json -Depth 64 -Compress) -ne $priorTree)) { throw "The $variant confirmation changed native geometry or tiling." }
+        if ($variant -eq 'quit' -and (!$entry -or !$entry.Value.floating -or
+            (Format-VisibleRect $entry.Value.floating_rect) -ne $observation.resized_floating_rect)) { throw 'The app-requested floating rectangle reverted.' }
         foreach ($doc in $docs) {
             if ([MoonPromptFixture]::Frame($doc) -ne $priorFrames[$doc]) { throw 'A confirmation resized or moved a tiled document.' }
+            if ($variant -eq 'quit' -and ![MoonPromptFixture]::IsWindowEnabled([IntPtr]$doc)) { throw 'A document was disabled while the quit confirmation was open.' }
         }
-        if ($interactive -and [MoonTestForeground]::GetForegroundWindow().ToInt64() -ne $id) { throw "The layered confirmation lost foreground to $(Get-ForegroundRole) before dismissal." }
+        if ($interactive -and [MoonTestForeground]::GetForegroundWindow().ToInt64() -ne $id) { throw "The $variant confirmation lost foreground to $(Get-ForegroundRole) before dismissal." }
         Start-Sleep -Milliseconds 40
-    } while ($watch.ElapsedMilliseconds -lt 500)
+    } while ($watch.ElapsedMilliseconds -lt $sampleMilliseconds)
     Prompt-Action $id $app 2
     Wait-MoonCondition -Description 'dismissing the confirmation re-enables documents and returns input' -Condition {
         ![MoonPromptFixture]::Presented($id) -and [MoonPromptFixture]::IsWindowEnabled([IntPtr]$document) -and
@@ -476,9 +516,11 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
     Assert-FixtureForeground $document 'the document after application dialog dismissal'
     Close-AppDialog $reopened
     $checks.Add('a second ordinary document tiles while the reopened same-process dialog preserves both document frames and the tiling tree')
-    Confirm-LayeredDialog $false
-    Confirm-LayeredDialog $true
+    Confirm-ApplicationConfirmation layered
+    Confirm-ApplicationConfirmation owned
     $checks.Add('layered application and owner-modal confirmations preserve both document frames and restore input on dismissal')
+    Confirm-ApplicationConfirmation quit
+    $checks.Add('the ownerless topmost quit dialog preserves its opening frame and subsequent app resize while both documents remain tiled and enabled')
 } catch {
     $failure = $_.Exception.Message
     throw
@@ -508,7 +550,12 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
         foreach ($file in [IO.Directory]::EnumerateFiles($directory)) { [IO.File]::Delete($file) }
         [IO.Directory]::Delete($directory)
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ReportPath)))
-        $report = [ordered]@{checks=$checks.ToArray();layered_confirmations=$confirmations.ToArray();foreground_verified=$interactive;error=$failure;cleanup_error=$cleanupFailure}
+        $report = [ordered]@{
+            checks=$checks.ToArray()
+            layered_confirmations=@($confirmations | Where-Object variant -ne 'quit')
+            quit_confirmation=($confirmations | Where-Object variant -eq 'quit')
+            foreground_verified=$interactive; error=$failure; cleanup_error=$cleanupFailure
+        }
         [IO.File]::WriteAllText($ReportPath,($report | ConvertTo-Json),$utf8)
         Write-Host ($report | ConvertTo-Json -Compress)
     }

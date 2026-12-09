@@ -1284,6 +1284,16 @@ mod tests {
         w = transition.world;
         assert_eq!(w.focused, Some(main.id));
         assert_eq!(w.workspaces[ws.index()].focused, Some(main.id));
+        // A modeless host can shrink to its content after its first show.
+        let mut resized = w.windows[&id].info.clone();
+        let content = Rect::new(100, 100, 360, 240);
+        resized.rect = content;
+        let resized = reduce(&w, Event::WindowChanged(resized)).unwrap();
+        assert_eq!(resized.plan.focus, None);
+        assert!(resized.plan.placements.iter().any(|p| p.id == id && p.rect == content));
+        w = resized.world;
+        assert_eq!(w.windows[&id].floating_rect, content);
+        assert_eq!(w.focused, Some(main.id));
         apply(&mut w, Event::WindowFocused(id));
         assert_eq!(w.focused, Some(id));
     }

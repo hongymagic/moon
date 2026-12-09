@@ -4,7 +4,9 @@
 
 On a disposable Windows desktop, run `scripts/prompt-integration.ps1` with the release build directory and a JSON report path. The fixture opens two resizable documents from one process, then opens and dismisses fixed-size and layered dialogs. It checks native frame bounds, tiled document positions, workspace history, owner enablement and, on interactive runners, foreground focus.
 
-The layered fixture reproduces the presenter used by Dia 1.10.0.609. A private desktop probe using the Windows App SDK library bundled with Dia measured window style `0x04C80000` and extended style `0x00080108` before an ownerless window was shown. Its owner-backed equivalent omits the topmost bit. The dialog has a border and suppresses the title bar, while the native caption style remains set. The fixture uses the same styles without opening or quitting the user's browser. [Windows App SDK dialog presenter](https://learn.microsoft.com/en-us/windows/windows-app-sdk/api/winrt/microsoft.ui.windowing.overlappedpresenter.createfordialog)
+Dia 1.10.0.609's visible quit confirmation used window style `0x14C80000` and extended style `0x00000108`. It was a fixed, topmost WinUI window with no native owner. The browser document shared its window class and process, remained enabled and had ordinary document controls (`0x14CF0000` / `0x00000100`). The fixture exercises these exact styles, then lets the confirmation resize itself after opening. Both document tiles should keep their positions throughout.
+
+The fixture also covers layered variants of the Windows App SDK dialog presenter. On a private desktop, the SDK library bundled with Dia produced `0x04C80000` / `0x00080108` for a hidden, layered, topmost dialog. The owner-backed fixture omits the topmost bit. Both retain the native caption style when the presenter suppresses its title bar. [Windows App SDK dialog presenter](https://learn.microsoft.com/en-us/windows/windows-app-sdk/api/winrt/microsoft.ui.windowing.overlappedpresenter.createfordialog)
 
 ## Desktop integration
 

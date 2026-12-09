@@ -1281,10 +1281,29 @@ impl Daemon {
             if !self.owns_native_window(placement.id) {
                 continue;
             }
-            let result = platform::place_if(placement.id, placement.rect, || {
-                self.desktop_active() && self.owns_native_window(placement.id)
+            let id = placement.id;
+            let was_hidden = self.applied.get(&id).is_some_and(|p| !p.visible);
+            if !cloaked
+                && !was_hidden
+                && placement.floating
+                && !placement.fullscreen
+                && self
+                    .world
+                    .windows
+                    .get(&id)
+                    .is_some_and(|w| w.app_dialog && w.explicit_floating.is_none())
+                && !self.placement_started.contains_key(&id)
+                && !self.dialog_resizes.contains_key(&id)
+                && platform::window_rect(id).is_ok_and(|frame| frames_match(frame, placement.rect))
+            {
+                // The app has already chosen this frame. Posting it back to a
+                // different UI thread could overwrite its next native resize.
+                self.applied.insert(id, placement);
+                continue;
+            }
+            let result = platform::place_if(id, placement.rect, || {
+                self.desktop_active() && self.owns_native_window(id)
             });
-            let was_hidden = self.applied.get(&placement.id).is_some_and(|p| !p.visible);
             if cloaked || was_hidden {
                 incoming.push((placement, cloaked, result));
             } else {
@@ -1593,7 +1612,13 @@ impl Daemon {
                     entry.process_id == target.pid && entry.process_birth == target.birth
                 })
             {
+                let id = target.placement.id;
+                let visible_float = target.placement.visible && target.placement.floating;
                 self.record_placement(target.placement, Ok(()));
+                if visible_float {
+                    // The worker verified this frame before reporting completion.
+                    self.placement_started.remove(&id);
+                }
             }
         }
         // Native desktop eligibility was checked on the worker. Minimize, close,
@@ -2022,10 +2047,13 @@ impl Daemon {
             self.sync_native_fullscreen()?;
         }
         if kind == 0x800b
-            && self.applied.get(&id).is_some_and(|p| {
-                p.visible && platform::window_rect(id).is_ok_and(|rect| rect == p.rect)
-            })
+            && let Some(placement) = self.applied.get(&id)
+            && placement.visible
+            && platform::window_rect(id).is_ok_and(|rect| rect == placement.rect)
         {
+            if placement.floating {
+                self.placement_started.remove(&id);
+            }
             // A completed native move echoes the already committed placement.
             // Name, visibility, desktop and drag-end changes have separate events.
             self.dialog_resizes.remove(&id);
