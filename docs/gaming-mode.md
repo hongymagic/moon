@@ -45,6 +45,15 @@ The query reports `fullscreen_presenters` keyed by monitor, alongside the game r
 
 The Windows integration suite starts a release daemon, its real keyboard hook and two native windows. It measures the game’s frame, desktop work area and bar visibility, counts key-down and key-up at the game, switches out and back through Windows, and checks desktop shortcuts and recovery. The core suite covers a second monitor and the automatic classifier’s fullscreen and Windows Game Mode inputs. [Windows integration](../scripts/game-mode-integration.ps1), [two-monitor and detection tests](../crates/moon-core/src/gaming.rs).
 
+For a given revision, read `game-mode-results.json` in each CI artifact
+(`windows-x64-test-results` and `windows-arm64-test-results`). The two-press
+round trip has a named entry in `passed`:
+`Two separate native Alt+Tab presses take focus from game to desktop and back`.
+If `skipped` reports no interactive foreground, the round trip was not tested on
+that architecture, even if its job succeeded. A non-empty `error` means the run
+failed. This fixture uses two `testwin` windows; it does not verify a particular
+game title.
+
 ## Prior art
 
 | Windows manager | Behaviour and lesson for Moon |
