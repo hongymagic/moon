@@ -1037,9 +1037,9 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                     window.floating_rect = info.rect;
                     window.native_dialog_geometry =
                         window.app_dialog && window.explicit_floating.is_none();
-                } else if window.suspended && window.native_dialog_geometry {
-                    // Hidden backing windows can be resized to a valid, tiny
-                    // rectangle. Keep the last observed presentation geometry.
+                } else if window.native_dialog_geometry {
+                    // Metadata can change while an app or Moon hides the dialog.
+                    // Only a presented frame can replace its last visible geometry.
                     info.rect = window.info.rect;
                 }
                 window.info = info;
@@ -1339,6 +1339,30 @@ mod tests {
         assert_eq!(w.windows[&id].floating_rect, area.centered(Size { width: 500, height: 310 }));
         assert!(!w.app_workspaces.contains_key("no-main-window"));
         w.check().unwrap();
+    }
+
+    #[test]
+    fn title_changes_on_an_inactive_workspace_preserve_the_visible_dialog_frame() {
+        let mut w = world();
+        let mut info = window(1);
+        let id = info.id;
+        let opening = info.rect;
+        let area = w.monitors[0].work_area;
+        apply(
+            &mut w,
+            Event::DialogAdded { info: info.clone(), monitor: MonitorId(1), activate: true },
+        );
+        apply(&mut w, Event::Command(Command::Workspace("2".into())));
+        assert!(!w.plan().placements[0].visible);
+        assert!(!w.windows[&id].suspended);
+
+        info.title = "Background update".into();
+        info.rect = Rect::new(0, 0, 1, 1);
+        apply(&mut w, Event::WindowChanged(info));
+        assert_eq!(w.windows[&id].info.title, "Background update");
+        apply(&mut w, Event::Command(Command::Workspace("1".into())));
+        assert_eq!(w.plan().placements[0].rect, opening);
+        assert_eq!(w.windows[&id].requested_dialog_frame(opening, area), Some(opening));
     }
 
     #[test]
