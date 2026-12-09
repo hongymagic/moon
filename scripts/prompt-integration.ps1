@@ -328,7 +328,7 @@ function Confirm-ApplicationConfirmation([ValidateSet('layered','owned','quit')]
                 app_dialog=($entry -and (Test-AppDialog $entry.Value))
                 fullscreen=($entry -and $entry.Value.fullscreen)
                 native_presenter=(@($world.fullscreen_presenters.PSObject.Properties | ForEach-Object Value) -contains $id)
-                workspace=if ($entry) { $entry.Value.workspace }
+                workspace=$(if ($entry) { $entry.Value.workspace })
                 workspace_visible=($entry -and @($world.active.PSObject.Properties | ForEach-Object Value) -contains $entry.Value.workspace)
                 monitors=@($world.monitors | ForEach-Object { '{0} bounds {1} work {2}' -f $_.id,(Format-VisibleRect $_.bounds),(Format-VisibleRect $_.work_area) })
                 placement_count=$resize.placement_count; placement_visible=$resize.placement_visible; placement_rect=$resize.placement_rect
