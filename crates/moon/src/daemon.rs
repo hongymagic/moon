@@ -990,7 +990,13 @@ impl Daemon {
         for (&id, window) in &transition.world.windows {
             if window.app_dialog
                 && window.floating
-                && self.world.windows.get(&id).is_none_or(|old| !old.app_dialog)
+                && !window.native_dialog_geometry
+                && self.world.windows.get(&id).is_none_or(|old| {
+                    !old.app_dialog
+                        || old.floating_rect != window.floating_rect
+                        || old.workspace != window.workspace
+                        || old.fullscreen != window.fullscreen
+                })
                 && let Ok(previous) = platform::window_rect(id)
                 && !frames_match(previous, window.floating_rect)
             {
@@ -1297,10 +1303,18 @@ impl Daemon {
                 && self.automatic_dialog(&placement)
                 && !self.placement_started.contains_key(&id)
                 && !self.dialog_resizes.contains_key(&id)
-                && platform::window_rect(id).is_ok_and(|frame| frames_match(frame, placement.rect))
+                && platform::window_rect(id).is_ok_and(|frame| {
+                    let window = &self.world.windows[&id];
+                    let monitor = self.world.workspaces[window.workspace.index()].monitor;
+                    let area =
+                        self.world.monitor(monitor).expect("live workspace monitor").work_area;
+                    frames_match(frame, placement.rect)
+                        || window.requested_dialog_frame(frame, area).is_some()
+                })
             {
-                // The app has already chosen this frame. Posting it back to a
-                // different UI thread could overwrite its next native resize.
+                // An app-owned dialog can finish measuring its contents during
+                // our journal write. Let its native frame stand; the location
+                // event or maintenance publishes the new geometry.
                 self.applied.insert(id, placement);
                 continue;
             }
@@ -1644,9 +1658,7 @@ impl Daemon {
                 && (suspended || (!platform::is_minimized(id) && !platform::is_hidden_by_app(id)))
             {
                 self.handoff_retry = true;
-                if let Err(error) =
-                    self.commit(Event::WindowSuspended { id, suspended }, "visibility")
-                {
+                if let Err(error) = self.commit_suspension(id, suspended) {
                     self.report(error);
                 }
             }
@@ -2060,6 +2072,11 @@ impl Daemon {
             // A completed native move echoes the already committed placement.
             // Name, visibility, desktop and drag-end changes have separate events.
             self.dialog_resizes.remove(&id);
+            if self.automatic_dialog(placement) && !self.world.windows[&id].native_dialog_geometry {
+                let mut info = self.world.windows[&id].info.clone();
+                info.rect = placement.rect;
+                self.commit(Event::WindowChanged(info), "window")?;
+            }
             return Ok(());
         }
         if self.world.windows.contains_key(&id) {
@@ -2119,7 +2136,17 @@ impl Daemon {
                     || moved
                     || (current.floating && !echo)
                 {
-                    self.commit(Event::WindowChanged(info), "window")?;
+                    let event = if current.suspended
+                        && current.native_dialog_geometry
+                        && !platform::is_minimized(id)
+                        && !platform::is_hidden_by_app(id)
+                        && platform::cloaked(id).is_ok_and(|flags| flags == 0)
+                    {
+                        Event::VisibleDialogChanged(info)
+                    } else {
+                        Event::WindowChanged(info)
+                    };
+                    self.commit(event, "window")?;
                 }
             } else if let Some(transition) = self.window_admission(&self.world, info, foreground)? {
                 self.commit_transition(transition, "create", Instant::now())?;
@@ -2281,19 +2308,30 @@ impl Daemon {
             return;
         }
         let Ok(frame) = platform::window_rect(id) else { return };
-        if frame == placement.rect {
+        let window = &self.world.windows[&id];
+        let monitor = self.world.workspaces[window.workspace.index()].monitor;
+        let area = self.world.monitor(monitor).expect("live workspace monitor").work_area;
+        let requested = window.requested_dialog_frame(frame, area).unwrap_or(frame);
+        if frame == placement.rect && requested == frame {
             self.placement_started.remove(&id);
             return;
         }
         // An out-of-context LOCATIONCHANGE can run before DWM reports the final
         // frame. Recheck visible automatic dialogs even if no later event arrives.
         let outstanding = self.placement_started.get(&id).map(Instant::elapsed);
-        if dialog_size_changed(frame, self.world.windows[&id].floating_rect, outstanding)
-            && self.world.monitors.iter().any(|monitor| frame.intersects(&monitor.work_area))
+        if dialog_size_changed(requested, window.floating_rect, outstanding)
+            && frame.intersects(&area)
             && platform::cloaked(id).is_ok_and(|flags| flags == 0)
         {
+            let mut info = window.info.clone();
+            info.rect = requested;
+            if requested != frame {
+                // A stale post reinstated the old rectangle after the app
+                // reported its desired size. Follow that post with the repair.
+                self.dialog_resizes.insert(id, (frame, Instant::now()));
+            }
             self.placement_started.remove(&id);
-            if let Err(error) = self.window_event(id, 0x800b) {
+            if let Err(error) = self.commit(Event::WindowChanged(info), "window") {
                 self.report(error);
             }
         }
@@ -2322,9 +2360,23 @@ impl Daemon {
             };
         if self.world.windows.get(&id).is_some_and(|window| window.suspended != suspended) {
             self.applied.remove(&id);
-            self.commit(Event::WindowSuspended { id, suspended }, "visibility")?;
+            self.commit_suspension(id, suspended)?;
         }
         Ok(())
+    }
+    fn commit_suspension(&mut self, id: WindowId, suspended: bool) -> Result<()> {
+        let event = if !suspended
+            && self.world.windows.get(&id).is_some_and(|w| {
+                w.native_dialog_geometry && self.world.workspace_visible(w.workspace)
+            })
+            && platform::cloaked(id).is_ok_and(|flags| flags == 0)
+            && let Ok(frame) = platform::window_rect(id)
+        {
+            Event::DialogResumed { id, frame }
+        } else {
+            Event::WindowSuspended { id, suspended }
+        };
+        self.commit(event, "visibility")
     }
     fn owns_native_window(&self, id: WindowId) -> bool {
         self.world

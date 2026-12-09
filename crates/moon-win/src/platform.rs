@@ -2298,18 +2298,26 @@ pub fn run_test_windows(count: usize) -> Result<()> {
                 } else if wparam.0 == 4
                     && GetPropW(handle, windows::core::w!("MoonTest.QuitConfirmation")) == token
                 {
-                    return LRESULT(
-                        SetWindowPos(
-                            handle,
-                            None,
-                            0,
-                            0,
-                            304,
-                            191,
-                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
-                        )
-                        .is_ok() as isize,
-                    );
+                    let mut rect = RECT::default();
+                    if SetWindowPos(
+                        handle,
+                        None,
+                        0,
+                        0,
+                        304,
+                        191,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+                    )
+                    .is_err()
+                        || GetWindowRect(handle, &mut rect).is_err()
+                    {
+                        return LRESULT(0);
+                    }
+                    // Return the outer size observed inside the application's own
+                    // request, before the message loop can service a posted move.
+                    let width = (rect.right - rect.left) as u32;
+                    let height = (rect.bottom - rect.top) as u32;
+                    return LRESULT(((u64::from(width) << 32) | u64::from(height)) as isize);
                 } else {
                     return LRESULT(0);
                 }

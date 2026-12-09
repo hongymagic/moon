@@ -107,6 +107,14 @@ public static class MoonPromptFixture {
             GetWindowThreadProcessId(h,out pid)!=0 ? pid : 0;
     }
     public static uint Style(long id, bool extended) { return GetWindowLong(new IntPtr(id),extended?-20:-16); }
+    public static string ResizeQuitConfirmation(long id, uint owner, int token) {
+        UIntPtr size;
+        if (FixtureProcess(id,token)!=owner ||
+            SendMessageTimeout(new IntPtr(id),0x8063,new UIntPtr(4),IntPtr.Zero,3,3000,out size)==IntPtr.Zero ||
+            size==UIntPtr.Zero) throw new InvalidOperationException("The quit fixture did not report its accepted size.");
+        ulong packed=size.ToUInt64();
+        return (packed>>32)+","+((uint)packed);
+    }
     public static bool PresentFirst(uint owner, int token) {
         long first=Find(owner,token,3), second=Find(owner,token,1);
         if (first==0 || second==0 || !SetWindowPos(new IntPtr(first),IntPtr.Zero,0,0,0,0,0x13)) return false;
@@ -295,10 +303,12 @@ function Confirm-ApplicationConfirmation([ValidateSet('layered','owned','quit')]
             placement_count=0; placement_visible=$false; placement_rect=$null; samples=0
         }
         $observation | Add-Member -NotePropertyName resize_observation -NotePropertyValue $resize
-        # The application's own GUI thread resizes the already-admitted visible window.
-        Prompt-Action $id $app 4
-        Wait-MoonCondition -Description 'app-requested size reaches the native frame, floating rectangle and placement' -Condition {
-            $resize.samples++
+        $timeline = [Collections.Generic.List[object]]::new()
+        $observation | Add-Member -NotePropertyName resize_timeline -NotePropertyValue $timeline
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $trace = @{ signature=$null }
+        $sample = {
+            param([string]$phase)
             $resize.outer = [MoonPromptFixture]::Frame($id)
             $resize.dwm = [MoonPromptFixture]::VisibleFrame($id)
             $world = Query world
@@ -312,6 +322,31 @@ function Confirm-ApplicationConfirmation([ValidateSet('layered','owned','quit')]
             $resize.placement_count = $placed.Count
             $resize.placement_visible = $placed.Count -eq 1 -and $placed[0].visible
             $resize.placement_rect = if ($placed.Count -eq 1) { Format-VisibleRect $placed[0].rect }
+            $state = [ordered]@{
+                outer=$resize.outer; dwm=$resize.dwm; info_rect=$resize.info_rect; floating_rect=$resize.floating_rect
+                managed=$resize.managed; floating=$resize.floating; suspended=$resize.suspended
+                app_dialog=($entry -and (Test-AppDialog $entry.Value))
+                fullscreen=($entry -and $entry.Value.fullscreen)
+                native_presenter=(@($world.fullscreen_presenters.PSObject.Properties | ForEach-Object Value) -contains $id)
+                workspace=if ($entry) { $entry.Value.workspace }
+                workspace_visible=($entry -and @($world.active.PSObject.Properties | ForEach-Object Value) -contains $entry.Value.workspace)
+                monitors=@($world.monitors | ForEach-Object { '{0} bounds {1} work {2}' -f $_.id,(Format-VisibleRect $_.bounds),(Format-VisibleRect $_.work_area) })
+                placement_count=$resize.placement_count; placement_visible=$resize.placement_visible; placement_rect=$resize.placement_rect
+            }
+            $signature = $state | ConvertTo-Json -Compress
+            if (($phase -ne 'poll' -or $trace.signature -ne $signature) -and $timeline.Count -lt 24) {
+                $trace.signature = $signature
+                $timeline.Add([ordered]@{phase=$phase; elapsed_ms=$clock.ElapsedMilliseconds; world_revision=$world.revision
+                    state=$state; recent_events=@(Query transactions | Select-Object -Last 8 -ExpandProperty event)})
+            }
+        }
+        & $sample 'before_request'
+        # The GUI thread returns the size it read before returning to its message loop.
+        $resize.accepted_outer_size = [MoonPromptFixture]::ResizeQuitConfirmation($id,$app.Id,$runToken)
+        & $sample 'after_request'
+        Wait-MoonCondition -Description 'app-requested size reaches the native frame, floating rectangle and placement' -Condition {
+            $resize.samples++
+            & $sample 'poll'
             if ($resize.outer -eq $resize.expected_outer -and $resize.floating -and $resize.floating_rect -eq $resize.dwm -and
                 $resize.placement_visible -and $resize.placement_rect -eq $resize.dwm) { return $true }
             throw ($resize | ConvertTo-Json -Compress)
@@ -572,7 +607,7 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
             quit_confirmation=($confirmations | Where-Object variant -eq 'quit')
             foreground_verified=$interactive; error=$failure; cleanup_error=$cleanupFailure
         }
-        [IO.File]::WriteAllText($ReportPath,($report | ConvertTo-Json -Depth 5),$utf8)
-        Write-Host ($report | ConvertTo-Json -Depth 5 -Compress)
+        [IO.File]::WriteAllText($ReportPath,($report | ConvertTo-Json -Depth 8),$utf8)
+        Write-Host ($report | ConvertTo-Json -Depth 8 -Compress)
     }
 }

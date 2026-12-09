@@ -41,6 +41,10 @@ pub struct WindowState {
     /// Last explicit float/tile choice from an admission rule or user command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_floating: Option<bool>,
+    /// A visible native frame is authoritative until Moon explicitly requests a
+    /// move, a resize, or restoration of the former tile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_dialog_geometry: bool,
     pub fullscreen: bool,
     #[serde(default)]
     pub suspended: bool,
@@ -49,7 +53,29 @@ pub struct WindowState {
     pub last_focus: u64,
 }
 impl WindowState {
+    pub fn requested_dialog_frame(&self, live: Rect, area: Rect) -> Option<Rect> {
+        if !self.native_dialog_geometry
+            || !self.app_dialog
+            || !self.floating
+            || self.fullscreen
+            || self.explicit_floating.is_some()
+        {
+            return None;
+        }
+        // An older pending placement can catch up after a verified application
+        // resize. Its echo must not erase the more recent in-bounds observation.
+        let requested = if live == self.floating_rect && self.info.rect != self.floating_rect {
+            self.info.rect
+        } else {
+            live
+        };
+        (!requested.is_empty() && requested == requested.clamped_within(&area)).then_some(requested)
+    }
+
     fn remap_floating_rect(&mut self, from: Rect, to: Rect) {
+        if from != to {
+            self.native_dialog_geometry = false;
+        }
         self.floating_rect = if self.app_dialog {
             dialog_rect(self.floating_rect, to)
         } else {
@@ -108,9 +134,16 @@ pub enum Event {
     WindowRemoved(WindowId),
     WindowFocused(WindowId),
     WindowChanged(WindowInfo),
+    /// A visible, uncloaked dialog can finish measuring while virtual desktop
+    /// membership is still settling.
+    VisibleDialogChanged(WindowInfo),
     WindowSuspended {
         id: WindowId,
         suspended: bool,
+    },
+    DialogResumed {
+        id: WindowId,
+        frame: Rect,
     },
     NativeFullscreen {
         foreground: Option<(WindowId, MonitorId)>,
@@ -279,6 +312,7 @@ impl World {
                 floating,
                 app_dialog,
                 explicit_floating: None,
+                native_dialog_geometry: false,
                 fullscreen: false,
                 suspended: false,
                 original_rect: rect,
@@ -309,6 +343,14 @@ impl World {
                 area.centered(Size { width: rect.width, height: rect.height })
             };
             self.windows.get_mut(&id).unwrap().floating_rect = bounds;
+        }
+        if app_dialog
+            && !dialog_geometry_rule
+            && let Some(window) = self.windows.get_mut(&id)
+        {
+            window.native_dialog_geometry = window.floating
+                && window.explicit_floating.is_none()
+                && window.info.rect == window.floating_rect;
         }
         if activate
             && let Some(window) = self.windows.get(&id)
@@ -667,6 +709,7 @@ impl World {
         let monitor = self.workspaces[target.index()].monitor;
         let window = self.windows.get_mut(&id).unwrap();
         window.workspace = target;
+        window.native_dialog_geometry = false;
         window.info.monitor = monitor;
         window.remap_floating_rect(from, to);
         self.workspaces[target.index()].focused = Some(id);
@@ -769,6 +812,7 @@ impl World {
                             .work_area;
                         let w = self.windows.get_mut(&id).unwrap();
                         w.floating_rect = w.floating_rect.translated(dx, dy).clamped_within(&area);
+                        w.native_dialog_geometry = false;
                     } else {
                         self.workspaces[workspace.index()].tree.move_visible_window(
                             id,
@@ -806,6 +850,7 @@ impl World {
                             }
                         };
                         w.floating_rect = w.floating_rect.clamped_within(&area);
+                        w.native_dialog_geometry = false;
                     } else {
                         self.workspaces[workspace.index()].tree.resize(id, axis, delta, None);
                     }
@@ -823,6 +868,7 @@ impl World {
             Command::ToggleFullscreen => {
                 if let Some(window) = focused.and_then(|id| self.windows.get_mut(&id)) {
                     window.fullscreen = !window.fullscreen;
+                    window.native_dialog_geometry = false;
                 }
             }
             Command::ToggleFloating | Command::SetFloating | Command::SetTiling => {
@@ -833,7 +879,9 @@ impl World {
                         _ => false,
                     };
                     self.set_floating(id, floating);
-                    self.windows.get_mut(&id).unwrap().explicit_floating = Some(floating);
+                    let window = self.windows.get_mut(&id).unwrap();
+                    window.explicit_floating = Some(floating);
+                    window.native_dialog_geometry = false;
                 }
             }
             Command::Workspace(name) => {
@@ -939,6 +987,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                 | Command::MoveToWorkspace { follow: true, .. }
         )
     );
+    let visible_dialog_change = matches!(&event, Event::VisibleDialogChanged(_));
     let mut next = world.clone();
     next.revision = next.revision.saturating_add(1);
     let mut effects = Plan::default();
@@ -972,19 +1021,46 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                 next.set_focus(Some(id));
             }
         }
-        Event::WindowChanged(info) => {
+        Event::WindowChanged(mut info) | Event::VisibleDialogChanged(mut info) => {
             let update_rect = next.windows.get(&info.id).is_some_and(|window| {
                 window.floating
                     && !window.fullscreen
-                    && !window.suspended
+                    && (!window.suspended
+                        || visible_dialog_change
+                            && window.native_dialog_geometry
+                            && !info.rect.is_empty())
                     && next.workspace_visible(window.workspace)
                     && next.monitors.iter().any(|m| info.rect.intersects(&m.work_area))
             });
             if let Some(window) = next.windows.get_mut(&info.id) {
                 if update_rect {
                     window.floating_rect = info.rect;
+                    window.native_dialog_geometry =
+                        window.app_dialog && window.explicit_floating.is_none();
+                } else if window.suspended && window.native_dialog_geometry {
+                    // Hidden backing windows can be resized to a valid, tiny
+                    // rectangle. Keep the last observed presentation geometry.
+                    info.rect = window.info.rect;
                 }
                 window.info = info;
+            }
+        }
+        Event::DialogResumed { id, frame } => {
+            if let Some(window) = next.windows.get(&id) {
+                let area = next
+                    .monitor(next.workspaces[window.workspace.index()].monitor)
+                    .unwrap()
+                    .work_area;
+                let requested = window.requested_dialog_frame(frame, area);
+                let window = next.windows.get_mut(&id).unwrap();
+                window.suspended = false;
+                if let Some(requested) = requested {
+                    // A stale native echo needs one corrective move before the
+                    // application can own subsequent geometry again.
+                    window.native_dialog_geometry = requested == frame;
+                    window.floating_rect = requested;
+                    window.info.rect = requested;
+                }
             }
         }
         Event::WindowSuspended { id, suspended } => {
@@ -1263,6 +1339,71 @@ mod tests {
         assert_eq!(w.windows[&id].floating_rect, area.centered(Size { width: 500, height: 310 }));
         assert!(!w.app_workspaces.contains_key("no-main-window"));
         w.check().unwrap();
+    }
+
+    #[test]
+    fn an_app_resize_survives_suspension_and_a_posted_opening_frame() {
+        let mut w = world();
+        let opening = Rect::new(67, 80, 382, 242);
+        let compact = Rect::new(67, 80, 290, 184);
+        let area = w.monitors[0].work_area;
+        let mut info = window(1);
+        info.rect = opening;
+        let id = info.id;
+        apply(
+            &mut w,
+            Event::DialogAdded { info: info.clone(), monitor: MonitorId(1), activate: true },
+        );
+        assert_eq!(w.windows[&id].requested_dialog_frame(compact, area), Some(compact));
+
+        // The native resize reached metadata while the old plan and native
+        // frame still described the opening size.
+        let mut split = w.clone();
+        split.windows.get_mut(&id).unwrap().info.rect = compact;
+        assert_eq!(split.plan().placements[0].rect, opening);
+        assert_eq!(split.windows[&id].requested_dialog_frame(opening, area), Some(compact));
+        let mut resuming = split.clone();
+        apply(&mut resuming, Event::WindowSuspended { id, suspended: true });
+        apply(&mut resuming, Event::DialogResumed { id, frame: opening });
+        assert_eq!(resuming.windows[&id].floating_rect, compact);
+        assert_eq!(resuming.windows[&id].requested_dialog_frame(opening, area), None);
+        let confirmed = split.windows[&id].info.clone();
+        apply(&mut split, Event::WindowChanged(confirmed));
+        assert_eq!(split.plan().placements[0].rect, compact);
+
+        apply(&mut w, Event::WindowSuspended { id, suspended: true });
+        info.rect = Rect::new(0, 0, 1, 1);
+        apply(&mut w, Event::WindowChanged(info.clone()));
+        assert_eq!(w.windows[&id].info.rect, opening);
+        assert_eq!(w.windows[&id].floating_rect, opening);
+        info.rect = compact;
+        apply(&mut w, Event::VisibleDialogChanged(info));
+        assert!(w.plan().placements.is_empty());
+        assert_eq!(w.windows[&id].floating_rect, compact);
+        apply(&mut w, Event::DialogResumed { id, frame: compact });
+        assert_eq!(w.plan().placements[0].rect, compact);
+
+        apply(&mut w, Event::WindowFocused(id));
+        let before = w.clone();
+        apply(&mut w, Event::Command(Command::Move(Direction::Right)));
+        let mut undo = crate::desktop::LayoutUndo::default();
+        undo.record(&before, &w, "Move");
+        let undone = undo.transition(&w).unwrap().world;
+        assert_eq!(undone.windows[&id].floating_rect, compact);
+        assert_eq!(
+            undone.windows[&id].requested_dialog_frame(w.windows[&id].floating_rect, area),
+            None
+        );
+
+        let mut full = before;
+        apply(&mut full, Event::Command(Command::ToggleFullscreen));
+        apply(&mut full, Event::Command(Command::ToggleFullscreen));
+        assert_eq!(full.windows[&id].requested_dialog_frame(area, area), None);
+        assert_eq!(full.plan().placements[0].rect, compact);
+        assert_eq!(w.windows[&id].requested_dialog_frame(compact, area), None);
+        let requested = w.windows[&id].floating_rect;
+        apply(&mut w, Event::DialogResumed { id, frame: compact });
+        assert_eq!(w.windows[&id].floating_rect, requested);
     }
 
     #[test]

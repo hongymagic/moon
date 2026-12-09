@@ -280,6 +280,7 @@ struct WindowLayout {
     workspace: WorkspaceId,
     floating: bool,
     explicit_floating: Option<bool>,
+    native_dialog_geometry: bool,
     fullscreen: bool,
     floating_rect: Rect,
 }
@@ -289,6 +290,7 @@ impl From<&WindowState> for WindowLayout {
             workspace: window.workspace,
             floating: window.floating,
             explicit_floating: window.explicit_floating,
+            native_dialog_geometry: window.native_dialog_geometry,
             fullscreen: window.fullscreen,
             floating_rect: window.floating_rect,
         }
@@ -342,6 +344,7 @@ impl LayoutUndo {
         matches!(
             event,
             Event::WindowSuspended { .. }
+                | Event::DialogResumed { .. }
                 | Event::ConfigChanged(_)
                 | Event::MonitorsChanged(_)
                 | Event::PlacementRejected(_)
@@ -436,9 +439,16 @@ impl LayoutUndo {
         for (&id, saved) in &checkpoint.layout.windows {
             let window = next.windows.get_mut(&id).expect("matched window set");
             let workspace_changed = window.workspace != saved.workspace;
+            let geometry_changed = workspace_changed
+                || window.floating != saved.floating
+                || window.fullscreen != saved.fullscreen
+                || window.floating_rect != saved.floating_rect;
             window.workspace = saved.workspace;
             window.floating = saved.floating;
             window.explicit_floating = saved.explicit_floating;
+            // Undo requests a native move. A dialog's current HWND can still
+            // be at the position being undone until that request is acknowledged.
+            window.native_dialog_geometry = saved.native_dialog_geometry && !geometry_changed;
             window.fullscreen = saved.fullscreen;
             window.floating_rect = saved.floating_rect;
             window.info.monitor = next.workspaces[saved.workspace.index()].monitor;
