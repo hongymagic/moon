@@ -1242,6 +1242,15 @@ impl Daemon {
                 .get(&id)
                 .is_some_and(|w| !w.fullscreen && self.world.is_native_presenter(id))
     }
+    fn automatic_dialog(&self, placement: &Placement) -> bool {
+        placement.floating
+            && !placement.fullscreen
+            && self
+                .world
+                .windows
+                .get(&placement.id)
+                .is_some_and(|w| w.app_dialog && w.explicit_floating.is_none())
+    }
     fn record_placement(&mut self, placement: Placement, result: Result<()>) {
         match result {
             Ok(()) => {
@@ -1285,13 +1294,7 @@ impl Daemon {
             let was_hidden = self.applied.get(&id).is_some_and(|p| !p.visible);
             if !cloaked
                 && !was_hidden
-                && placement.floating
-                && !placement.fullscreen
-                && self
-                    .world
-                    .windows
-                    .get(&id)
-                    .is_some_and(|w| w.app_dialog && w.explicit_floating.is_none())
+                && self.automatic_dialog(&placement)
                 && !self.placement_started.contains_key(&id)
                 && !self.dialog_resizes.contains_key(&id)
                 && platform::window_rect(id).is_ok_and(|frame| frames_match(frame, placement.rect))
@@ -2227,10 +2230,14 @@ impl Daemon {
                     || self.handoff.pending.as_ref().is_some_and(|targets| {
                         targets.iter().any(|t| t.placement.id == placement.id)
                     })
-                    || placement.floating
+                    || (placement.floating && !self.automatic_dialog(&placement))
                     || self.app_owns_frame(placement.id)
                     || !self.owns_native_window(placement.id)
                 {
+                    continue;
+                }
+                if placement.floating {
+                    self.reconcile_dialog_frame(&placement);
                     continue;
                 }
                 if let Ok(actual) = platform::window_rect(placement.id) {
@@ -2267,6 +2274,29 @@ impl Daemon {
             }
         }
         Ok(())
+    }
+    fn reconcile_dialog_frame(&mut self, placement: &Placement) {
+        let id = placement.id;
+        if self.applied.get(&id) != Some(placement) || self.dialog_resizes.contains_key(&id) {
+            return;
+        }
+        let Ok(frame) = platform::window_rect(id) else { return };
+        if frame == placement.rect {
+            self.placement_started.remove(&id);
+            return;
+        }
+        // An out-of-context LOCATIONCHANGE can run before DWM reports the final
+        // frame. Recheck visible automatic dialogs even if no later event arrives.
+        let outstanding = self.placement_started.get(&id).map(Instant::elapsed);
+        if dialog_size_changed(frame, self.world.windows[&id].floating_rect, outstanding)
+            && self.world.monitors.iter().any(|monitor| frame.intersects(&monitor.work_area))
+            && platform::cloaked(id).is_ok_and(|flags| flags == 0)
+        {
+            self.placement_started.remove(&id);
+            if let Err(error) = self.window_event(id, 0x800b) {
+                self.report(error);
+            }
+        }
     }
     fn reapply_without_focus(&mut self) -> Result<()> {
         let mut plan = self.world.plan();
@@ -2621,6 +2651,12 @@ impl Daemon {
     }
 }
 
+fn dialog_size_changed(frame: Rect, remembered: Rect, outstanding: Option<Duration>) -> bool {
+    !frame.is_empty()
+        && frame != remembered
+        && outstanding.is_none_or(|elapsed| elapsed >= Duration::from_secs(2))
+}
+
 fn coalesced_window_events(
     pending: &mut Vec<(WindowId, u32)>,
 ) -> impl Iterator<Item = (WindowId, u32)> {
@@ -2879,6 +2915,19 @@ fn workspace_handoff_respects_external_focus_and_guards_close_until_activation()
     assert!(check_close_foreground(new, Some(old)).is_err());
     assert!(check_close_foreground(new, Some(external)).is_err());
     assert!(check_close_foreground(new, Some(new)).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn a_delayed_dialog_resize_can_be_observed_again_after_an_early_location_event() {
+    let opening = Rect::new(68, 80, 380, 241);
+    let compact = Rect::new(68, 80, 288, 183);
+    assert!(!dialog_size_changed(opening, opening, None));
+    assert!(dialog_size_changed(compact, opening, None));
+    assert!(!dialog_size_changed(compact, compact, None));
+    assert!(!dialog_size_changed(compact, opening, Some(Duration::from_millis(30))));
+    assert!(dialog_size_changed(compact, opening, Some(Duration::from_secs(2))));
+    assert!(!dialog_size_changed(Rect::default(), opening, None));
 }
 
 #[cfg(test)]

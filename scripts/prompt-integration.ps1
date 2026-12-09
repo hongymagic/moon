@@ -289,16 +289,32 @@ function Confirm-ApplicationConfirmation([ValidateSet('layered','owned','quit')]
     if ($variant -eq 'quit') {
         $edges = [int[]]$frame.Split(',')
         $frame = '{0},{1},{2},{3}' -f $edges[0],$edges[1],($edges[0]+304),($edges[1]+191)
+        $resize = [ordered]@{
+            expected_outer=$frame; outer=$null; dwm_before=[MoonPromptFixture]::VisibleFrame($id); dwm=$null
+            managed=$false; floating=$false; suspended=$null; floating_rect=$null; info_rect=$null
+            placement_count=0; placement_visible=$false; placement_rect=$null; samples=0
+        }
+        $observation | Add-Member -NotePropertyName resize_observation -NotePropertyValue $resize
         # The application's own GUI thread resizes the already-admitted visible window.
         Prompt-Action $id $app 4
         Wait-MoonCondition -Description 'app-requested size reaches the native frame, floating rectangle and placement' -Condition {
+            $resize.samples++
+            $resize.outer = [MoonPromptFixture]::Frame($id)
+            $resize.dwm = [MoonPromptFixture]::VisibleFrame($id)
             $world = Query world
             $entry = $world.windows.PSObject.Properties[[string]$id]
+            $resize.managed = $null -ne $entry
+            $resize.floating = $entry -and $entry.Value.floating
+            $resize.suspended = if ($entry) { $entry.Value.suspended }
+            $resize.info_rect = if ($entry) { Format-VisibleRect $entry.Value.info.rect }
+            $resize.floating_rect = if ($entry) { Format-VisibleRect $entry.Value.floating_rect }
             $placed = @(Query windows | Where-Object id -eq $id)
-            $visible = [MoonPromptFixture]::VisibleFrame($id)
-            [MoonPromptFixture]::Frame($id) -eq $frame -and $entry -and $entry.Value.floating -and
-                (Format-VisibleRect $entry.Value.floating_rect) -eq $visible -and $placed.Count -eq 1 -and
-                $placed[0].visible -and (Format-VisibleRect $placed[0].rect) -eq $visible
+            $resize.placement_count = $placed.Count
+            $resize.placement_visible = $placed.Count -eq 1 -and $placed[0].visible
+            $resize.placement_rect = if ($placed.Count -eq 1) { Format-VisibleRect $placed[0].rect }
+            if ($resize.outer -eq $resize.expected_outer -and $resize.floating -and $resize.floating_rect -eq $resize.dwm -and
+                $resize.placement_visible -and $resize.placement_rect -eq $resize.dwm) { return $true }
+            throw ($resize | ConvertTo-Json -Compress)
         }
         $observation.resized_outer_frame = $frame
         $observation.resized_floating_rect = [MoonPromptFixture]::VisibleFrame($id)
@@ -556,7 +572,7 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
             quit_confirmation=($confirmations | Where-Object variant -eq 'quit')
             foreground_verified=$interactive; error=$failure; cleanup_error=$cleanupFailure
         }
-        [IO.File]::WriteAllText($ReportPath,($report | ConvertTo-Json),$utf8)
-        Write-Host ($report | ConvertTo-Json -Compress)
+        [IO.File]::WriteAllText($ReportPath,($report | ConvertTo-Json -Depth 5),$utf8)
+        Write-Host ($report | ConvertTo-Json -Depth 5 -Compress)
     }
 }
