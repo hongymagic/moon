@@ -16,10 +16,6 @@
 .moon-demo [hidden] {
   display: none !important;
 }
-.moon-demo button {
-  font: inherit;
-  cursor: pointer;
-}
 .moon-demo :where(button, [role="tabpanel"]):focus-visible {
   outline: 2px solid var(--demo-orange);
   outline-offset: 3px;
@@ -51,6 +47,9 @@
 .moon-demo .md-tabs button[aria-selected="true"] {
   background: #f1eae0;
   color: #272521;
+}
+.moon-demo .md-tabs button:active {
+  transform: translateY(1px);
 }
 
 .moon-demo .md-desktop {
@@ -348,12 +347,17 @@
     400 14px/1.45 var(--font-geist-sans, "Segoe UI"),
     sans-serif;
 }
+.moon-demo .md-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
 .moon-demo .md-panel button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.8em;
-  min-height: 43px;
+  min-height: 44px;
   padding: 0 12px;
   border: 1px solid #e7a37d;
   border-radius: 5px;
@@ -367,6 +371,14 @@
 }
 .moon-demo .md-panel button:active {
   background: #f49e70;
+  transform: translateY(1px);
+}
+.moon-demo .md-shortcut {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--demo-muted);
+  font-size: 12px;
 }
 .moon-demo .md-keys {
   display: inline-flex;
@@ -374,12 +386,14 @@
   gap: 0.22em;
 }
 .moon-demo .md-keys kbd {
-  padding: 0.15em 0.3em;
-  border: 1px solid #996649;
-  border-radius: 3px;
+  padding: 0.2em 0.4em;
+  border: 1px solid #51554b;
+  border-radius: 4px;
+  background: #2c2f28;
+  color: var(--demo-ink);
   font: 550 11px/1.2 var(--demo-mono);
 }
-.moon-demo .md-announcement {
+.moon-demo .md-visually-hidden {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -414,9 +428,6 @@
   }
   .moon-demo .md-panel > p {
     flex-basis: 100%;
-  }
-  .moon-demo .md-panel button {
-    min-height: 44px;
   }
 }
 @container (max-width: 340px) {

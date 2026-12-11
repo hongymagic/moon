@@ -15,7 +15,8 @@ export default function LunarPlate() {
           <Image
             src={lunar}
             alt=""
-            priority
+            loading="eager"
+            fetchPriority="high"
             sizes="(max-width: 640px) 68vw, (max-width: 960px) 38vw, 490px"
           />
         </div>

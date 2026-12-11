@@ -3,9 +3,9 @@ import { GeistSans } from "geist/font/sans";
 import { GeistMono } from "geist/font/mono";
 import "./globals.css";
 
-const title = "Moon — Tiling window manager for Windows 11";
+const title = "Moon | Tiling window manager for Windows 11";
 const description =
-  "Moon arranges your windows as you open apps on Windows 11. Download the Windows installer or try the keyboard shortcuts in your browser.";
+  "Moon arranges your windows as you open apps on Windows 11. Download the installer or see how tiling works in the browser.";
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://moon.hongy.dev"),

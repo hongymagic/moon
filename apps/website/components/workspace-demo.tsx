@@ -1,7 +1,7 @@
 "use client";
 
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs";
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { ReactNode } from "react";
 
 import "./workspace-demo.css";
@@ -204,14 +204,17 @@ function DesktopPreview({ desktop }: { desktop: Desktop }) {
 }
 
 export default function WorkspaceDemo() {
+  const demoId = useId();
   const [desktop, setDesktop] = useState(initialDesktop);
   const { windows, focused } = desktop.spaces[desktop.active];
   const onLeft = windows[0] === focused;
   const direction = onLeft ? "right" : "left";
+  const arrow = onLeft ? "→" : "←";
+  const arrowName = onLeft ? "Right Arrow" : "Left Arrow";
   const destination = desktop.active === 1 ? "2" : "1";
   const actionKeys = {
-    focus: ["Alt", onLeft ? "→" : "←"],
-    move: ["Alt", "Shift", onLeft ? "→" : "←"],
+    focus: ["Alt", arrow],
+    move: ["Alt", "Shift", arrow],
     switch: ["Alt", destination],
   };
   const actionLabels = {
@@ -231,27 +234,43 @@ export default function WorkspaceDemo() {
           ))}
         </TabsList>
         <DesktopPreview desktop={desktop} />
-        {lessons.map(({ id, detail }) => (
-          <TabsPanel key={id} value={id} className="md-panel">
-            <p>{detail}</p>
-            <button
-              type="button"
-              onClick={() =>
-                setDesktop((previous) => runShortcut(previous, id))
-              }
-              aria-label={`${actionLabels[id]} (${actionKeys[id].join(" + ")})`}
-            >
-              <span>{actionLabels[id]}</span>
-              <span className="md-keys" aria-hidden="true">
-                {actionKeys[id].map((key) => (
-                  <kbd key={key}>{key}</kbd>
-                ))}
-              </span>
-            </button>
-          </TabsPanel>
-        ))}
+        {lessons.map(({ id, detail }) => {
+          const shortcutId = `${demoId}-${id}-shortcut`;
+          const keys = actionKeys[id];
+          return (
+            <TabsPanel key={id} value={id} className="md-panel">
+              <p>{detail}</p>
+              <div className="md-action">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDesktop((previous) => runShortcut(previous, id))
+                  }
+                  aria-describedby={shortcutId}
+                >
+                  {actionLabels[id]}
+                </button>
+                <p className="md-shortcut" id={shortcutId}>
+                  In Moon
+                  <span className="md-keys" aria-hidden="true">
+                    {keys.map((key) => (
+                      <kbd key={key}>{key}</kbd>
+                    ))}
+                  </span>
+                  <span className="md-visually-hidden">
+                    {" press "}
+                    {keys
+                      .map((key) => (key === arrow ? arrowName : key))
+                      .join(" plus ")}
+                    .
+                  </span>
+                </p>
+              </div>
+            </TabsPanel>
+          );
+        })}
       </Tabs>
-      <span className="md-announcement" role="status" aria-atomic="true">
+      <span className="md-visually-hidden" role="status" aria-atomic="true">
         Workspace {desktop.active}. {windowTitles[focused]} focused on the{" "}
         {onLeft ? "left" : "right"}.
       </span>

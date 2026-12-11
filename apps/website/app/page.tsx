@@ -4,7 +4,6 @@ import {
   ArrowUpRight,
   Keyboard,
   LayoutGrid,
-  Monitor,
   Palette,
   ScanSearch,
   Undo2,
@@ -29,8 +28,8 @@ function DownloadLink({ architecture }: { architecture: "x64" | "Arm64" }) {
   const href = architecture === "Arm64" ? "/download?arch=arm64" : "/download";
   return (
     <a className="download-button" href={href}>
-      <ArrowDownToLine size={18} />
-      Download for {architecture}
+      <ArrowDownToLine size={18} aria-hidden="true" />
+      Download {architecture}
     </a>
   );
 }
@@ -76,23 +75,22 @@ export default function Home() {
             <a href="#quick-start">Quick start</a>
             <a href="#navigation">Navigation</a>
             <a href="#settings">Settings</a>
+            <a className="repo-link" href={repository}>
+              GitHub <ArrowUpRight size={15} aria-hidden="true" />
+            </a>
           </nav>
-          <a className="repo-link" href={repository}>
-            GitHub <ArrowUpRight size={15} />
-          </a>
         </div>
       </header>
       <main id="main">
         <section className="hero" aria-labelledby="hero-title" data-enter>
           <div className="wrap hero-inner">
             <div className="hero-copy">
-              <p className="eyebrow hero-eyebrow">
-                <span className="status-light" />
-                Free and open source
-              </p>
+              <p className="hero-license">Free and open source</p>
               <h1 id="hero-title">
                 Window tiling <br />
-                <em>for Windows 11</em>
+                <em>
+                  for <span className="platform-name">Windows 11</span>
+                </em>
               </h1>
               <p className="hero-lead">
                 Moon puts your editor and browser side by side as you open them.
@@ -100,14 +98,17 @@ export default function Home() {
                 two.
               </p>
               <div className="hero-actions">
-                <DownloadLink architecture="x64" />
-                <DownloadLink architecture="Arm64" />
-                <a className="hero-guide" href="#quick-start">
-                  Quick start <ArrowDown size={16} />
+                <div className="installer-links">
+                  <DownloadLink architecture="x64" />
+                  <DownloadLink architecture="Arm64" />
+                </div>
+                <p className="installer-note">
+                  Match the installer to <strong>System type</strong> in{" "}
+                  <strong>Windows Settings → System → About</strong>.
+                </p>
+                <a className="hero-guide" href="#navigation">
+                  Try the tiling demo <ArrowDown size={16} aria-hidden="true" />
                 </a>
-              </div>
-              <div className="platform-info">
-                <Monitor size={14} /> Windows 11
               </div>
             </div>
             <LunarPlate />
@@ -119,25 +120,23 @@ export default function Home() {
           className="quick-section"
           aria-labelledby="quick-title"
         >
-          <div className="wrap quick-grid">
-            <div className="setup-copy">
-              <p className="eyebrow">
-                <ArrowDownToLine size={14} /> Quick start
-              </p>
-              <h2 id="quick-title">Install Moon</h2>
+          <div className="wrap">
+            <h2 id="quick-title">Install Moon</h2>
+            <div className="quick-grid">
               <ol className="setup-steps">
                 <li>
                   <p>
-                    Download and open the <a href="/download">x64 installer</a>{" "}
-                    or <a href="/download?arch=arm64">Arm64 installer</a> for
-                    your Windows 11 PC.
+                    Check <strong>System type</strong> in{" "}
+                    <strong>Windows Settings → System → About</strong> and
+                    download the matching <a href="/download">x64 installer</a>{" "}
+                    or <a href="/download?arch=arm64">Arm64 installer</a>.
                   </p>
                 </li>
                 <li>
                   <p>
-                    Exit any other window manager, approve the Windows prompt
-                    and choose <strong>Install</strong>. Windows installs Moon
-                    in Program Files.
+                    Exit any other tiling window manager. Open the installer,
+                    approve the Windows prompt and choose{" "}
+                    <strong>Install</strong>. Setup installs Moon in Program Files.
                   </p>
                 </li>
                 <li>
@@ -147,28 +146,24 @@ export default function Home() {
                   </p>
                 </li>
               </ol>
-              <p>
-                <a href={`${docs}/installation.md`}>
-                  Update an existing installation or install without administrator approval
-                </a>.
-              </p>
-              <p>
-                The standard installer is also available as an{" "}
-                <a href="/download?format=zip">x64 ZIP</a> or{" "}
-                <a href="/download?arch=arm64&format=zip">Arm64 ZIP</a>.
-              </p>
-            </div>
-            <div className="install-stage">
-              <div className="stage-pattern" aria-hidden="true" />
-              <div className="install-screen">
-                <ScreenPreview
-                  name="Moon Settings"
-                  file="/screens/appearance.webp"
-                  width={1680}
-                  height={1140}
-                  alt="Moon Settings showing the window border and theme controls."
-                />
-              </div>
+              <aside
+                className="setup-options"
+                aria-labelledby="setup-options-title"
+              >
+                <h3 id="setup-options-title">Updates and other installers</h3>
+                <a href={`${docs}/installation.md#existing-installations`}>
+                  Update Moon
+                </a>
+                <a href={`${docs}/installation.md#per-user-installation`}>
+                  Install without administrator approval
+                </a>
+                <p>
+                  The standard installer also comes as an{" "}
+                  <a href="/download?format=zip">x64 ZIP</a> or{" "}
+                  <a href="/download?arch=arm64&format=zip">Arm64 ZIP</a>.
+                  Extract the ZIP before opening the installer.
+                </p>
+              </aside>
             </div>
           </div>
         </section>
@@ -185,8 +180,8 @@ export default function Home() {
               </p>
               <h2 id="navigation-title">Getting around</h2>
               <p className="section-lead">
-                The orange border shows which window gets your keystrokes. Click
-                a shortcut in the demo to see what changes.
+                The orange border shows which window gets your keystrokes. Use
+                the demo buttons to focus or move a window, or switch workspaces.
               </p>
               <div className="shortcut-notes">
                 <div>
@@ -209,8 +204,9 @@ export default function Home() {
               <details className="exit-note">
                 <summary>How do I stop Moon?</summary>
                 <p>
-                  Press <strong>Ctrl + Alt + Shift + F12</strong> to close Moon
-                  and restore your windows.
+                  Choose <strong>Quit moon</strong> from the Moon tray menu to
+                  stop Moon and restore your windows. The default emergency
+                  shortcut is <strong>Ctrl + Alt + Shift + F12</strong>.
                 </p>
               </details>
             </div>
