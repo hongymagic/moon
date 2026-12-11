@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 moon-core.workspace = true
 anyhow = "=1.0.105"
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 
 [features]
