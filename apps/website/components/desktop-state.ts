@@ -9,6 +9,7 @@ export type Workspace = {
   focused: Tile;
   swapped: boolean;
   floating: [boolean, boolean];
+  guideOnRight: boolean;
 };
 
 export type Desktop = {
@@ -19,13 +20,13 @@ export type Desktop = {
 
 export type DesktopAction =
   | { type: "workspace"; workspace: WorkspaceNumber }
-  | { type: "open-notes" }
+  | { type: "open-notes" | "move-guide" }
   | { type: "select"; tile: Tile }
   | { type: "focus" | "move"; direction: Direction }
   | { type: "float" };
 
 function workspace(secondOpen: boolean): Workspace {
-  return { secondOpen, focused: 0, swapped: false, floating: [false, false] };
+  return { secondOpen, focused: 0, swapped: false, floating: [false, false], guideOnRight: false };
 }
 
 export const initialDesktop: Desktop = {
@@ -87,6 +88,8 @@ function updateWorkspace(
   action: Exclude<DesktopAction, { type: "workspace" }>,
 ): Workspace {
   switch (action.type) {
+    case "move-guide":
+      return { ...space, guideOnRight: !space.guideOnRight };
     case "open-notes":
       return space.secondOpen
         ? { ...space, secondOpen: false, focused: 0, floating: [space.floating[0], false] }

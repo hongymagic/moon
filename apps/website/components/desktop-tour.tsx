@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowDownToLine, ArrowRight, Moon, X } from "lucide-react";
+import { ArrowDownToLine, ArrowLeft, ArrowRight, Moon, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -24,6 +24,18 @@ import { referenceTitles, repository } from "./reference-panels";
 import type { ReferencePanel } from "./reference-panels";
 import styles from "./desktop-tour.module.css";
 
+const referenceLayout = "(min-width: 68rem)";
+
+function readReferenceLayout() {
+  return window.matchMedia(referenceLayout).matches;
+}
+
+function subscribeToReferenceLayout(listener: () => void) {
+  const media = window.matchMedia(referenceLayout);
+  media.addEventListener("change", listener);
+  return () => media.removeEventListener("change", listener);
+}
+
 function readReference(): ReferencePanel | null {
   const hash = window.location.hash.slice(1);
   return Object.hasOwn(referenceTitles, hash) ? (hash as ReferencePanel) : null;
@@ -34,7 +46,7 @@ function subscribeToHash(listener: () => void) {
   return () => window.removeEventListener("hashchange", listener);
 }
 
-function dismissReference() {
+function clearReferenceHash() {
   const { pathname, search } = window.location;
   window.history.replaceState(window.history.state, "", pathname + search);
   window.dispatchEvent(new Event("hashchange"));
@@ -62,7 +74,7 @@ function lessonFor(workspace: WorkspaceNumber, space: Workspace) {
       return {
         title: "Tile two windows",
         detail: space.secondOpen
-          ? "Both windows are tiled. Close Field notes to give the editor the full workspace."
+          ? "Both apps are tiled. Close Field notes to give the editor more room."
           : "Open Field notes. Moon will make room beside the editor.",
         button: space.secondOpen ? "Close Field notes" : "Open Field notes",
         action: { type: "open-notes" } as const,
@@ -114,13 +126,24 @@ function TourGuide({
 }) {
   const lesson = lessonFor(workspace, space);
   const next = adjacentWorkspace(workspace, 1);
+  const MoveArrow = space.guideOnRight ? ArrowLeft : ArrowRight;
+  const moveLabel = space.guideOnRight ? "Move Moon tour left" : "Move Moon tour right";
 
   return (
-    <div className={styles.guide}>
-      <div className={styles.guideBar}>
+    <article className={styles.windowFrame + " " + styles.guide} aria-labelledby={"lesson-" + workspace}>
+      <div className={styles.windowBar + " " + styles.guideBar}>
         <Moon size={15} aria-hidden="true" />
         <span>Moon tour</span>
         <span className={styles.step}>{workspace} / {workspaceNumbers.length}</span>
+        <button
+          className={styles.windowControl + " " + styles.moveGuide}
+          type="button"
+          aria-label={moveLabel}
+          title={moveLabel}
+          onClick={() => onAction({ type: "move-guide" })}
+        >
+          <MoveArrow size={17} aria-hidden="true" />
+        </button>
       </div>
       <div className={styles.guideBody}>
         <h2 id={"lesson-" + workspace}>{lesson.title}</h2>
@@ -147,18 +170,110 @@ function TourGuide({
         <Keys keys={["Alt", String(next)]} />
         <ArrowRight size={16} aria-hidden="true" />
       </button>
-    </div>
+    </article>
   );
 }
 
-function SiteDock() {
+function ReferenceWindow({
+  id,
+  panel,
+  inline,
+  onDismiss,
+  children,
+}: {
+  id: string;
+  panel: ReferencePanel | null;
+  inline: boolean;
+  onDismiss: () => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const title = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+
+    if (!panel) {
+      if (dialog.open) dialog.close();
+      return;
+    }
+
+    const modal = !inline;
+    if (dialog.open && dialog.matches(":modal") === modal) {
+      title.current?.focus({ preventScroll: true });
+      return;
+    }
+
+    const focused = document.activeElement;
+    if (dialog.open) dialog.close();
+    if (modal) dialog.showModal();
+    else dialog.show();
+
+    const focusTarget =
+      focused instanceof HTMLElement && dialog.contains(focused) ? focused : title.current;
+    focusTarget?.focus({ preventScroll: true });
+  }, [inline, panel]);
+
+  return (
+    <dialog
+      id={id}
+      ref={ref}
+      className={styles.windowFrame + " " + styles.reference}
+      aria-labelledby={id + "-title"}
+      onCancel={(event) => {
+        event.preventDefault();
+        onDismiss();
+      }}
+    >
+      {panel && (
+        <>
+          <div className={styles.windowBar + " " + styles.referenceBar}>
+            <h2 id={id + "-title"} ref={title} tabIndex={-1}>{referenceTitles[panel]}</h2>
+            <button type="button" className={styles.windowControl} aria-label="Close window" onClick={onDismiss}>
+              <X size={18} aria-hidden="true" />
+            </button>
+          </div>
+          <div key={panel} className={styles.referenceBody} role="region" aria-label={referenceTitles[panel]} tabIndex={0}>
+            {children}
+          </div>
+        </>
+      )}
+    </dialog>
+  );
+}
+
+const referenceLinks = [
+  ["quick-start", "Quick start"],
+  ["shortcuts", "Shortcuts"],
+  ["settings", "Settings"],
+] as const;
+
+function SiteDock({
+  reference,
+  referenceId,
+  onReferenceLink,
+}: {
+  reference: ReferencePanel | null;
+  referenceId: string;
+  onReferenceLink: (key: ReferencePanel, link: HTMLAnchorElement | null) => void;
+}) {
   return (
     <nav className={styles.dock} aria-label="Moon website">
       <div className={styles.siteLinks}>
         <a href="#navigation">Desktop</a>
-        <a href="#quick-start" aria-haspopup="dialog">Quick start</a>
-        <a href="#shortcuts" aria-haspopup="dialog">Shortcuts</a>
-        <a href="#settings" aria-haspopup="dialog">Settings</a>
+        {referenceLinks.map(([key, label]) => (
+          <a
+            key={key}
+            href={"#" + key}
+            ref={(link) => { onReferenceLink(key, link); }}
+            aria-haspopup="dialog"
+            aria-controls={referenceId}
+            aria-expanded={reference === key}
+          >
+            {label}
+          </a>
+        ))}
       </div>
       <div className={styles.downloads} aria-label="Windows installers" role="group">
         <a href="/download"><ArrowDownToLine size={16} aria-hidden="true" /> Download x64</a>
@@ -177,10 +292,23 @@ export default function DesktopTour({
 }) {
   const [desktop, dispatch] = useReducer(updateDesktop, initialDesktop);
   const reference = useSyncExternalStore(subscribeToHash, readReference, () => null);
+  const inlineReference = useSyncExternalStore(subscribeToReferenceLayout, readReferenceLayout, () => false);
   const workspaceButtons = useRef<Partial<Record<WorkspaceNumber, HTMLButtonElement | null>>>({});
   const viewport = useRef<HTMLDivElement>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
+  const referenceTriggers = useRef<Partial<Record<ReferencePanel, HTMLAnchorElement | null>>>({});
   const touchStart = useRef<{ id: number; x: number; y: number } | null>(null);
+
+  const dismissReference = useCallback(() => {
+    const panel = readReference();
+    if (!panel) return;
+
+    const dialog = viewport.current?.querySelector<HTMLDialogElement>("dialog[open]");
+    const restoreFocus = dialog?.matches(":modal") || dialog?.contains(document.activeElement);
+    dialog?.close();
+    clearReferenceHash();
+
+    if (restoreFocus) referenceTriggers.current[panel]?.focus({ preventScroll: true });
+  }, []);
 
   const goTo = useCallback((workspace: WorkspaceNumber) => {
     if (viewport.current?.contains(document.activeElement)) {
@@ -190,20 +318,20 @@ export default function DesktopTour({
   }, []);
 
   useEffect(() => {
-    const node = dialog.current;
-    if (reference && node && !node.open) node.showModal();
-    if (!reference && node?.open) node.close();
-  }, [reference]);
-
-  useEffect(() => {
     function onShortcut(event: KeyboardEvent) {
       if (
         event.defaultPrevented ||
         event.isComposing ||
-        dialog.current?.open ||
+        (reference && !inlineReference) ||
         (event.target instanceof Element &&
           event.target.closest("input, textarea, select, [contenteditable]"))
       ) {
+        return;
+      }
+
+      if (reference && event.key === "Escape") {
+        event.preventDefault();
+        dismissReference();
         return;
       }
 
@@ -221,7 +349,7 @@ export default function DesktopTour({
 
     window.addEventListener("keydown", onShortcut);
     return () => window.removeEventListener("keydown", onShortcut);
-  }, [desktop.active, goTo]);
+  }, [desktop.active, dismissReference, goTo, inlineReference, reference]);
 
   useEffect(() => {
     const node = viewport.current;
@@ -253,7 +381,7 @@ export default function DesktopTour({
       event.pointerType === "touch" &&
       event.isPrimary &&
       event.target instanceof Element &&
-      !event.target.closest("a, button")
+      !event.target.closest("a, button, dialog")
     ) {
       touchStart.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
     }
@@ -313,31 +441,55 @@ export default function DesktopTour({
               className={styles.barrel}
               style={{ "--turn": -90 * desktop.turn + "deg" } as CSSProperties}
             >
-              {workspaceNumbers.map((workspace) => (
-                <section
-                  id={"workspace-" + workspace}
-                  key={workspace}
-                  aria-labelledby={"lesson-" + workspace}
-                  inert={workspace !== desktop.active}
-                  aria-hidden={workspace !== desktop.active || undefined}
-                  className={styles.face}
-                  style={{ "--face": (workspace - 1) * 90 + "deg" } as CSSProperties}
-                >
-                  <div className={styles.desk}>
-                    <TourGuide
-                      workspace={workspace}
-                      space={desktop.spaces[workspace]}
-                      onAction={dispatch}
-                      onSwitch={goTo}
-                    />
-                    <DesktopWindows
-                      workspace={workspace}
-                      space={desktop.spaces[workspace]}
-                      onSelect={(tile) => dispatch({ type: "select", tile })}
-                    />
-                  </div>
-                </section>
-              ))}
+              {workspaceNumbers.map((workspace) => {
+                const active = workspace === desktop.active;
+                const panel = active ? reference : null;
+                const space = desktop.spaces[workspace];
+                return (
+                  <section
+                    id={"workspace-" + workspace}
+                    key={workspace}
+                    aria-labelledby={"workspace-name-" + workspace}
+                    inert={!active}
+                    aria-hidden={!active || undefined}
+                    className={styles.face}
+                    style={{ "--face": (workspace - 1) * 90 + "deg" } as CSSProperties}
+                  >
+                    <div className={styles.desk}>
+                      <div className={styles.workspaceLabel} id={"workspace-name-" + workspace}>
+                        <span>Workspace {workspace}</span>
+                        <span>{scenes[workspace].name}</span>
+                        <span className={styles.mobileFocus}>{windowName(workspace, space.focused)} focused</span>
+                      </div>
+                      <div
+                        className={styles.deskTiles}
+                        data-guide-right={space.guideOnRight}
+                        data-reference={Boolean(inlineReference && panel)}
+                      >
+                        <TourGuide
+                          workspace={workspace}
+                          space={space}
+                          onAction={dispatch}
+                          onSwitch={goTo}
+                        />
+                        <DesktopWindows
+                          workspace={workspace}
+                          space={space}
+                          onSelect={(tile) => dispatch({ type: "select", tile })}
+                        />
+                        <ReferenceWindow
+                          id={"workspace-reference-" + workspace}
+                          panel={panel}
+                          inline={inlineReference}
+                          onDismiss={dismissReference}
+                        >
+                          {panel && referencePanels[panel]}
+                        </ReferenceWindow>
+                      </div>
+                    </div>
+                  </section>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -345,7 +497,7 @@ export default function DesktopTour({
           Workspace {desktop.active}, {scenes[desktop.active].name}.{" "}
           {windowName(desktop.active, activeSpace.focused)}{" "}
           {activeSpace.floating[activeSpace.focused] ? "is floating and has focus." : "has focus."}{" "}
-          {activeSpace.secondOpen ? "Two windows are open." : "One window is open."}{" "}
+          {activeSpace.secondOpen ? "Two app windows are open." : "One app window is open."}{" "}
           {activeSpace.secondOpen && !activeSpace.floating.some(Boolean)
             ? "The focused window is on the " +
               (directionFromFocus(activeSpace) === "right" ? "left." : "right.")
@@ -353,7 +505,11 @@ export default function DesktopTour({
         </p>
       </main>
 
-      <SiteDock />
+      <SiteDock
+        reference={reference}
+        referenceId={"workspace-reference-" + desktop.active}
+        onReferenceLink={(key, link) => { referenceTriggers.current[key] = link; }}
+      />
 
       <footer className={styles.footer}>
         <div>
@@ -363,28 +519,6 @@ export default function DesktopTour({
         </div>
         <a href="https://science.nasa.gov/photojournal/nearside-spectacular/">Lunar image · NASA/GSFC/ASU</a>
       </footer>
-
-      <dialog
-        ref={dialog}
-        className={styles.reference}
-        aria-labelledby="reference-title"
-        onCancel={(event) => {
-          event.preventDefault();
-          dismissReference();
-        }}
-      >
-        {reference && (
-          <>
-            <div className={styles.referenceBar}>
-              <h2 id="reference-title">{referenceTitles[reference]}</h2>
-              <button type="button" aria-label="Close window" onClick={dismissReference}>
-                <X size={20} aria-hidden="true" />
-              </button>
-            </div>
-            <div className={styles.referenceBody}>{referencePanels[reference]}</div>
-          </>
-        )}
-      </dialog>
     </div>
   );
 }

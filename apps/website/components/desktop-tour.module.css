@@ -198,42 +198,93 @@
 }
 
 .desk {
-  display: grid;
-  grid-template-columns: minmax(17.75rem, 0.37fr) minmax(0, 1fr);
-  align-items: center;
-  gap: clamp(1.5rem, 4.2vw, 4.75rem);
-  width: min(86rem, calc(100% - clamp(3.25rem, 9vw, 10.5rem)));
+  --tile-gap: clamp(0.5rem, 1.2vw, 1.125rem);
+  width: min(86rem, calc(100% - clamp(3.25rem, 8vw, 10rem)));
   margin-inline: auto;
   padding-block: clamp(2rem, 6.5vh, 6rem);
 }
 
-.guide {
-  align-self: center;
-  overflow: clip;
-  border: 1px solid #55463a;
-  border-radius: 12px;
-  background: #211e1b;
-  box-shadow: 0 22px 60px #07060480;
+.deskTiles {
+  --guide-column: minmax(16rem, 0.38fr);
+  --sample-column: minmax(0, 1fr);
+  --reference-column: minmax(20rem, 0.95fr);
+  display: grid;
+  grid-template-areas: "guide sample";
+  grid-template-columns: var(--guide-column) var(--sample-column);
+  gap: var(--tile-gap);
 }
 
-.guideBar,
-.workspaceLabel {
+.deskTiles[data-guide-right="true"] {
+  grid-template-areas: "sample guide";
+  grid-template-columns: var(--sample-column) var(--guide-column);
+}
+
+.deskTiles[data-reference="true"] {
+  --guide-column: minmax(14.25rem, 0.68fr);
+  --sample-column: minmax(0, 1.4fr);
+  grid-template-areas: "guide sample reference";
+  grid-template-columns: var(--guide-column) var(--sample-column) var(--reference-column);
+}
+
+.deskTiles[data-reference="true"][data-guide-right="true"] {
+  grid-template-areas: "sample reference guide";
+  grid-template-columns: var(--sample-column) var(--reference-column) var(--guide-column);
+}
+
+.windowFrame {
+  min-inline-size: 0;
+  border: 2px solid #52473e;
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--foreground);
+  box-shadow: 0 12px 40px #08070680;
+}
+
+.windowBar {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 0.625rem;
-  min-block-size: 2.625rem;
-  color: var(--subtle);
-  font-size: 0.8125rem;
-  font-weight: 600;
+  min-block-size: 44px;
+  padding-inline: clamp(0.5rem, 1.8vw, 1rem);
+  border-bottom: 1px solid #42372f;
+  border-radius: 7px 7px 0 0;
+  background: #26221e;
+  font-size: 0.875rem;
+  font-weight: 580;
+  line-height: 1.25;
 }
 
-.guideBar {
-  padding-inline: clamp(0.9375rem, 1.75vw, 1.625rem);
-  border-bottom: 1px solid #40362e;
-  background: #28231e;
+.windowControl {
+  display: grid;
+  flex: none;
+  place-items: center;
+  inline-size: 44px;
+  block-size: 44px;
+  margin-inline-end: -0.375rem;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+}
+
+.windowControl:hover {
+  background: #41332a;
+}
+
+.windowControl:focus-visible {
+  outline-offset: -3px;
+}
+
+.guide {
+  display: flex;
+  flex-direction: column;
+  grid-area: guide;
+  overflow: clip;
+  background: #211e1b;
 }
 
 .guideBar svg {
+  flex: none;
   color: var(--accent);
 }
 
@@ -245,13 +296,14 @@
 }
 
 .guideBody {
+  flex: 1;
   padding: clamp(1.05rem, 2vw, 1.75rem) clamp(0.9375rem, 1.75vw, 1.625rem);
 }
 
 .guideBody h2 {
   margin-block-end: 0.675rem;
   max-inline-size: 11ch;
-  font-size: clamp(2.125rem, 3.3vw, 3.6rem);
+  font-size: clamp(1.95rem, 3vw, 3.35rem);
   font-weight: 605;
   line-height: 0.99;
   letter-spacing: -0.065em;
@@ -345,14 +397,15 @@
   outline-offset: -4px;
 }
 
-.windows {
-  min-inline-size: 0;
-}
-
 .workspaceLabel {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
   min-block-size: 1.5rem;
   margin-block-end: 0.625rem;
   color: var(--foreground);
+  font-size: 0.8125rem;
+  font-weight: 600;
   line-height: 1.25;
 }
 
@@ -369,10 +422,11 @@
 }
 
 .tiles {
-  --tile-gap: clamp(0.5rem, 1.2vw, 1.125rem);
   display: grid;
+  grid-area: sample;
   grid-template-columns: minmax(0, 1fr);
   min-block-size: clamp(21rem, 53vh, 33rem);
+  min-inline-size: 0;
   isolation: isolate;
 }
 
@@ -383,13 +437,7 @@
   flex-direction: column;
   grid-area: 1 / 1;
   justify-self: start;
-  min-inline-size: 0;
   inline-size: var(--width);
-  border: 2px solid #52473e;
-  border-radius: 9px;
-  background: var(--surface);
-  color: var(--foreground);
-  box-shadow: 0 12px 40px #08070680;
   transform: translateX(var(--slide));
   transition:
     inline-size 360ms cubic-bezier(0.23, 0.65, 0.25, 1),
@@ -444,20 +492,10 @@
 }
 
 .titlebar {
-  display: flex;
-  align-items: center;
-  gap: 0.625rem;
   width: 100%;
-  min-block-size: 44px;
-  padding: 0.5rem clamp(0.5rem, 1.8vw, 1rem);
-  border: 0;
-  border-bottom: 1px solid #42372f;
-  border-radius: 7px 7px 0 0;
-  background: #26221e;
+  padding-block: 0.5rem;
+  border-width: 0 0 1px;
   text-align: start;
-  font-size: 0.875rem;
-  font-weight: 580;
-  line-height: 1.25;
 }
 
 .titlebar > span {
@@ -626,7 +664,8 @@
   text-align: center;
 }
 
-.siteLinks a:hover {
+.siteLinks a:hover,
+.siteLinks a[aria-expanded="true"] {
   background: #41332a;
 }
 
@@ -679,15 +718,31 @@
 }
 
 .reference {
-  width: min(42rem, calc(100% - 2rem));
-  max-height: min(44rem, calc(100dvh - 2rem));
   padding: 0;
-  border: 1px solid #7c6552;
-  border-radius: 12px;
-  background: var(--surface);
-  color: var(--foreground);
+}
+
+.reference[open] {
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+}
+
+.reference[open]:not(:modal) {
+  position: static;
+  grid-area: reference;
+  inline-size: auto;
+  block-size: auto;
+  align-self: stretch;
+  max-inline-size: none;
+  margin: 0;
+  contain: size;
+}
+
+.reference:modal {
+  inline-size: min(42rem, calc(100% - 2rem));
+  max-block-size: min(44rem, calc(100dvh - 2rem));
+  border-color: #7c6552;
   box-shadow: 0 20px 60px #080706b3;
-  overscroll-behavior: contain;
 }
 
 .reference::backdrop {
@@ -695,39 +750,29 @@
 }
 
 .referenceBar {
-  display: flex;
-  align-items: center;
   justify-content: space-between;
-  gap: 1rem;
-  padding: 0.6rem 0.875rem 0.6rem clamp(1rem, 3vw, 1.625rem);
-  border-bottom: 1px solid var(--edge);
-  background: var(--raised);
 }
 
 .referenceBar h2 {
-  font-size: clamp(1.15rem, 4vw, 1.625rem);
-  font-weight: 625;
-  letter-spacing: -0.035em;
+  font: inherit;
 }
 
-.referenceBar button {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 44px;
-  height: 44px;
-  border: 1px solid var(--edge);
-  border-radius: 6px;
-  background: var(--surface);
-}
-
-.referenceBar button:hover {
-  background: #4b3529;
+.reference:modal .referenceBar h2 {
+  font-size: clamp(1rem, 4vw, 1.25rem);
 }
 
 .referenceBody {
-  padding: clamp(1rem, 4vw, 1.625rem);
+  min-block-size: 0;
+  padding: clamp(0.875rem, 1.8vw, 1.4rem);
+  overflow: auto;
   overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #836955 var(--surface);
+}
+
+.referenceBody:focus-visible {
+  outline-offset: -4px;
 }
 
 .referenceBody :is(p, li, dd) {
@@ -825,9 +870,11 @@
 
 @media (max-width: 900px) {
   .desk {
-    grid-template-columns: minmax(14.25rem, 0.52fr) minmax(0, 1fr);
-    gap: 1.125rem;
     width: calc(100% - 2rem);
+  }
+
+  .deskTiles {
+    --guide-column: minmax(14.25rem, 0.52fr);
   }
 
   .workspaceName {
@@ -906,11 +953,19 @@
   }
 
   .desk {
-    grid-template-columns: minmax(0, 1fr);
-    align-content: start;
-    gap: 1.125rem;
     width: min(30rem, calc(100% - 1.5rem));
     padding-block: 1rem 1.5rem;
+  }
+
+  .deskTiles,
+  .deskTiles[data-guide-right="true"] {
+    grid-template-areas: "guide" "sample";
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
+  }
+
+  .moveGuide {
+    display: none;
   }
 
   .wallpaper img {

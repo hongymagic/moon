@@ -57,3 +57,15 @@ test("browser shortcuts use Moon’s Alt bindings and leave other chords alone",
   assert.equal(shortcutAction({ ...event, ctrlKey: true, code: "KeyL", key: "l" }), undefined);
   assert.equal(shortcutAction({ ...event, code: "Tab", key: "Tab" }), undefined);
 });
+
+test("the guide moves with its workspace while the demo window keeps focus", () => {
+  const moved = updateDesktop(initialDesktop, { type: "move-guide" });
+  assert.equal(moved.spaces[1].guideOnRight, true);
+  assert.equal(moved.spaces[1].focused, initialDesktop.spaces[1].focused);
+
+  const away = updateDesktop(moved, { type: "workspace", workspace: 2 });
+  assert.equal(away.spaces[2].guideOnRight, false);
+  const back = updateDesktop(away, { type: "workspace", workspace: 1 });
+  assert.equal(back.spaces[1].guideOnRight, true);
+  assert.equal(updateDesktop(back, { type: "move-guide" }).spaces[1].guideOnRight, false);
+});

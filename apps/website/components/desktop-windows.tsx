@@ -115,44 +115,37 @@ export function DesktopWindows({
   const split = space.secondOpen && !space.floating.some(Boolean);
 
   return (
-    <div className={styles.windows}>
-      <div className={styles.workspaceLabel}>
-        <span>Workspace {workspace}</span>
-        <span>{scenes[workspace].name}</span>
-        <span className={styles.mobileFocus}>{windowName(workspace, space.focused)} focused</span>
-      </div>
-      <div className={styles.tiles} data-split={split}>
-        {([0, 1] as const).map((tile) => {
-          const file = scenes[workspace].files[tile];
-          const { name, icon: Icon } = windowFiles[file];
-          const closed = tile === 1 && !space.secondOpen;
-          const focused = tile === space.focused;
-          return (
-            <article
-              key={tile}
-              className={styles.tile}
-              inert={closed}
-              data-tile={tile}
-              data-side={(tile === 1) !== space.swapped ? "right" : "left"}
-              data-floating={space.floating[tile]}
-              data-focused={focused}
-              data-closed={closed}
+    <div className={styles.tiles} data-split={split}>
+      {([0, 1] as const).map((tile) => {
+        const file = scenes[workspace].files[tile];
+        const { name, icon: Icon } = windowFiles[file];
+        const closed = tile === 1 && !space.secondOpen;
+        const focused = tile === space.focused;
+        return (
+          <article
+            key={tile}
+            className={styles.windowFrame + " " + styles.tile}
+            inert={closed}
+            data-tile={tile}
+            data-side={(tile === 1) !== space.swapped ? "right" : "left"}
+            data-floating={space.floating[tile]}
+            data-focused={focused}
+            data-closed={closed}
+          >
+            <button
+              type="button"
+              className={styles.windowBar + " " + styles.titlebar}
+              aria-pressed={focused}
+              onClick={() => onSelect(tile)}
             >
-              <button
-                type="button"
-                className={styles.titlebar}
-                aria-pressed={focused}
-                onClick={() => onSelect(tile)}
-              >
-                <Icon size={17} aria-hidden="true" />
-                <span>{name}</span>
-                {focused && <span className={styles.activeMark} aria-hidden="true">Focused</span>}
-              </button>
-              <WindowContents file={file} />
-            </article>
-          );
-        })}
-      </div>
+              <Icon size={17} aria-hidden="true" />
+              <span>{name}</span>
+              {focused && <span className={styles.activeMark} aria-hidden="true">Focused</span>}
+            </button>
+            <WindowContents file={file} />
+          </article>
+        );
+      })}
     </div>
   );
 }
