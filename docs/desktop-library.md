@@ -21,6 +21,11 @@ Personal app rules run after the built-in assignments. If you rename or remove
 a destination workspace, Moon skips its built-in assignment. Personal rules
 that refer to that workspace need a new destination.
 
+When Windows activates a reopened app, Moon switches to its workspace and
+highlights it in the bar. For example, opening ChatGPT from workspace 1 takes
+you to 10. If ChatGPT reopens in the background, you stay on 1 and its window
+stays hidden until you visit 10.
+
 Open **Appearance → Theme gallery** to try **Linen**, **Slate** or **Forest**, or
 save the appearance in your current draft with **Save your theme**. Each built-in
 theme includes light and dark palettes and follows the Windows colour setting.

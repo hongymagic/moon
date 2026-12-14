@@ -958,10 +958,19 @@ impl Daemon {
     }
     fn commit_transition(
         &mut self,
-        transition: world::Transition,
+        mut transition: world::Transition,
         kind: &str,
         started: Instant,
     ) -> Result<()> {
+        // Activation can be the first (and only) event that admits a window.
+        // Sample again after classification, before journaling or hiding it.
+        if matches!(kind, "create" | "discover" | "visibility")
+            && let Some(id) = platform::foreground()
+            && let Some(window) = transition.world.windows.get(&id)
+            && platform::process_id(id) == window.info.process_id
+        {
+            transition.observe_opening_foreground(&self.world, id);
+        }
         let reduce_us = started.elapsed().as_micros();
         if transition.world.games != self.world.games {
             self.input_changed = Instant::now();
@@ -2082,6 +2091,18 @@ impl Daemon {
         if self.world.windows.contains_key(&id) {
             self.sync_suspension(id)?;
         }
+        // SHOW and UNCLOAKED can arrive without a matching HIDE. An app
+        // can also move its parked frame back after our async move settles.
+        if let Some(placement) = self.applied.get(&id).filter(|p| !p.visible)
+            && (matches!(kind, 0x8002 | 0x8018)
+                || kind == 0x800b
+                    && self
+                        .placement_started
+                        .get(&id)
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(100)))
+        {
+            self.reconcile_hidden_placement(placement.clone())?;
+        }
         if kind == 3 && self.world.windows.contains_key(&id) {
             if self.handoff_pending()
                 && self.handoff_foreground == Some(id)
@@ -2253,10 +2274,20 @@ impl Daemon {
                 return Ok(());
             }
             for placement in self.world.plan().placements {
-                if !placement.visible
-                    || self.handoff.pending.as_ref().is_some_and(|targets| {
-                        targets.iter().any(|t| t.placement.id == placement.id)
-                    })
+                if !placement.visible {
+                    let revision = self.world.revision;
+                    self.reconcile_hidden_placement(placement)?;
+                    if self.world.revision != revision {
+                        // Following an activation replaced this entire plan.
+                        break;
+                    }
+                    continue;
+                }
+                if self
+                    .handoff
+                    .pending
+                    .as_ref()
+                    .is_some_and(|targets| targets.iter().any(|t| t.placement.id == placement.id))
                     || (placement.floating && !self.automatic_dialog(&placement))
                     || self.app_owns_frame(placement.id)
                     || !self.owns_native_window(placement.id)
@@ -2299,6 +2330,32 @@ impl Daemon {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+    fn reconcile_hidden_placement(&mut self, placement: Placement) -> Result<()> {
+        let id = placement.id;
+        // The last applied placement can outlive a failed reveal. Only
+        // repair a currently hidden workspace after the handoff finishes.
+        if self.world.paused
+            || self.handoff_pending()
+            || self.handoff_retry
+            || self
+                .world
+                .windows
+                .get(&id)
+                .is_none_or(|w| w.suspended || self.world.workspace_visible(w.workspace))
+            || self.app_owns_frame(id)
+            || !self.owns_native_window(id)
+            || !platform::visible_on_screen(id, &self.world.monitors)
+        {
+            return Ok(());
+        }
+        if platform::foreground() == Some(id) {
+            self.commit(Event::WindowFocused(id), "foreground")?;
+        } else {
+            self.applied.remove(&id);
+            self.place_immediately(vec![placement]);
         }
         Ok(())
     }

@@ -152,10 +152,10 @@ jobs:
       - name: Verify password panels and native broker workspace behavior
         shell: pwsh
         run: ./scripts/prompt-integration.ps1 -BuildDirectory "$PWD/target/$env:WINDOWS_TARGET/release" -ReportPath "$PWD/target/prompt-integration-results.json" -AllowBackgroundDesktop:($env:WINDOWS_TARGET -eq 'aarch64-pc-windows-msvc')
-      - name: Pre-existing window workspace assignments
+      - name: Workspace assignments at startup and on reopen
         if: ${{ !cancelled() && steps.release_apps.outcome == 'success' }}
         shell: powershell
-        run: ./scripts/integration.ps1 -BuildDirectory "$PWD/target/$env:WINDOWS_TARGET/release" -StartupAssignmentOnly -ReportPath "$PWD/target/startup-assignment-results.json"
+        run: ./scripts/integration.ps1 -BuildDirectory "$PWD/target/$env:WINDOWS_TARGET/release" -StartupAssignmentOnly -ReportPath "$PWD/target/startup-assignment-results.json" -AllowBackgroundDesktop:($env:WINDOWS_TARGET -eq 'aarch64-pc-windows-msvc')
       - name: Workspace carousel integration
         if: ${{ !cancelled() && steps.release_apps.outcome == 'success' }}
         shell: powershell

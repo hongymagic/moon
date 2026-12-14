@@ -222,6 +222,47 @@ function Test-EffectFrame($Actual,$Expected) {
     foreach ($edge in @('Left','Top','Right','Bottom')) { if ([Math]::Abs($Actual.$edge-$Expected.$edge) -gt 1) { return $false } }
     return $true
 }
+function Test-AssignedReopen([hashtable]$HandlesByTitle, [hashtable]$Assignments) {
+    $app = $HandlesByTitle['moon test window 1']
+    $source = $HandlesByTitle['moon test window 3']
+    $members = @{}
+    foreach ($title in $Assignments.Keys) { $members[[string]$HandlesByTitle[$title]] = $Assignments[$title] }
+    foreach ($activate in @($false, $true)) {
+        $null = Invoke-Moon workspace 10
+        Assert-Placements
+        Assert-HelperIdentity $app
+        if (![MoonTestForeground]::Request($app, $helper.Id, 0x8064, 0)) { throw 'Could not hide the assigned helper.' }
+        Wait-Until -Description 'assigned window closes to the tray' -Condition {
+            (Invoke-Moon query world).windows."$app".suspended -and ![MoonIntegrationNative]::IsWindowVisible([IntPtr]$app)
+        }
+        $null = Invoke-Moon workspace 1
+        Assert-Placements
+        Assert-HelperIdentity $source
+        $skipForeground = $activate -and !(Try-Set-MoonTestForeground $source $helper.Id)
+        if ($skipForeground) {
+            if (!$AllowBackgroundDesktop) { throw 'Windows refused to activate the helper on workspace 1.' }
+            $results.Add([pscustomobject]@{ name='foreground assigned reopen'; skipped=$true; reason='Windows refused foreground for the source window.' })
+            Write-Host 'SKIP foreground assigned reopen'
+        }
+        Assert-HelperIdentity $app
+        $show = if ($activate -and !$skipForeground) { 5 } else { 4 } # SW_SHOW or SW_SHOWNOACTIVATE
+        if (![MoonIntegrationNative]::ShowWindowAsync([IntPtr]$app, $show)) { throw 'Could not reopen the assigned helper.' }
+        if ($activate -and !$skipForeground) {
+            Assert-EffectWorkspace '10' $members $app
+            Record-Pass 'foreground reopen selects workspace 10 and reveals both assigned tiles'
+        } else {
+            Wait-Until -Description 'background reopen stays hidden on workspace 10' -Condition {
+                $world = Invoke-Moon query world
+                $active = $world.active.PSObject.Properties[[string]$world.active_monitor].Value
+                $window = $world.windows."$app"
+                !$window.suspended -and $world.workspaces[$window.workspace].name -eq '10' -and
+                    $world.workspaces[$active].name -eq '1' -and [long]$world.focused -eq $source
+            }
+            Assert-Placements
+            if (!$skipForeground) { Record-Pass 'background reopen preserves workspace 1 and its tile' }
+        }
+    }
+}
 function Test-ShutdownVisibility([hashtable]$HandlesByTitle) {
     $hidden = $HandlesByTitle['moon test window 1']
     $minimized = $HandlesByTitle['moon test window 2']
@@ -494,6 +535,7 @@ try {
             }
         }
         Record-Pass 'assigned workspaces reveal exact native tiles and hide inactive tiles'
+        Test-AssignedReopen $seen $expected
         $null = Invoke-Moon exit
         Wait-Until -Description 'startup assignment fixture restores all original windows' -Condition { Test-OriginalsRestored }
         Record-Pass 'startup assignment fixture restores original frames on exit'

@@ -1415,6 +1415,15 @@ pub fn visible_uncloaked(id: WindowId) -> bool {
     (unsafe { IsWindowVisible(hwnd(id)).as_bool() }) && cloaked(id).is_ok_and(|flags| flags == 0)
 }
 
+/// Windows still reports a parked window as visible and uncloaked.
+pub fn visible_on_screen(id: WindowId, monitors: &[Monitor]) -> bool {
+    visible_uncloaked(id)
+        && !is_minimized(id)
+        && window_rect(id).is_ok_and(|frame| {
+            !frame.is_empty() && monitors.iter().any(|m| frame.intersects(&m.bounds))
+        })
+}
+
 pub fn cloaked(id: WindowId) -> Result<u32> {
     let mut value = 0u32;
     unsafe {

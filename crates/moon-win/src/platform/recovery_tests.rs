@@ -217,6 +217,47 @@ fn releasing_an_owned_dialog_preserves_show_state_and_application_resizes() -> R
 }
 
 #[test]
+fn detects_a_parked_window_returning_on_screen_without_disturbing_its_peer() -> Result<()> {
+    std::thread::spawn(|| -> Result<()> {
+        let _desktop = TestDesktop::new()?;
+        let monitors = monitors()?;
+        let peer = TestWindow::new()?;
+        let app = TestWindow::new()?;
+        let id = window_id(app.0);
+        let other = window_id(peer.0);
+        unsafe {
+            let _ = ShowWindow(peer.0, SW_SHOWNORMAL);
+            let _ = ShowWindow(app.0, SW_SHOWNOACTIVATE);
+        }
+        let original = capture_placement(id)?;
+        let frame = window_rect(id)?;
+        let peer_frame = window_rect(other)?;
+        let active = unsafe { GetActiveWindow() };
+        assert!(visible_on_screen(id, &monitors));
+        fallback_visibility(id, true)?;
+        assert!(!visible_on_screen(id, &monitors));
+        unsafe {
+            let _ = ShowWindow(app.0, SW_HIDE);
+            assert!(!visible_on_screen(id, &monitors));
+            let _ = ShowWindow(app.0, SW_SHOWNOACTIVATE);
+        }
+        place_frame_if(id, frame, || true)?;
+        assert!(visible_on_screen(id, &monitors));
+        fallback_visibility(id, true)?;
+        assert!(!visible_on_screen(id, &monitors));
+        assert_eq!(unsafe { GetActiveWindow() }, active);
+        assert_eq!(window_rect(other)?, peer_frame);
+        restore_placement(id, &original)?;
+        assert!(visible_on_screen(id, &monitors));
+        assert_eq!(window_rect(id)?, frame);
+        assert_eq!(window_rect(other)?, peer_frame);
+        Ok(())
+    })
+    .join()
+    .expect("private desktop workspace visibility test")
+}
+
+#[test]
 fn recovery_leaves_an_application_cloak_in_place() -> Result<()> {
     std::thread::spawn(|| -> Result<()> {
         let _desktop = TestDesktop::new()?;

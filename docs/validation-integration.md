@@ -96,6 +96,13 @@ foreground choices; the complete core suite passes 71 tests.
 ./scripts/integration.ps1 -BuildDirectory <normal-build-directory> -StartupAssignmentOnly
 ```
 
+The fixture now also hides a workspace 10 window, selects workspace 1 and
+reopens the same window. A background show should leave only the workspace 1
+tile visible. An activated show should select 10, reveal both tiles there and
+focus the reopened window. The fixture checks native frames and visibility
+before exiting Moon and checking restoration. With `-AllowBackgroundDesktop`,
+it records a skip if Windows denies the initial foreground request.
+
 The personal desktop was checked independently: Arc appeared on workspace 1,
 Windows Terminal on 2, and ChatGPT/Claude on 10, with exact native frames on each
 visit. These results verify the current startup behavior. The earlier observation

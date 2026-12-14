@@ -196,6 +196,28 @@ pub struct Transition {
     pub plan: Plan,
 }
 
+impl Transition {
+    /// Fold an activation observed during admission or restore into the same
+    /// placement plan. Never hide the foreground window first or replay focus.
+    pub fn observe_opening_foreground(&mut self, previous: &World, id: WindowId) {
+        // An unrelated discovery must not follow the old foreground window
+        // back to a workspace the user just left.
+        if previous.windows.get(&id).is_some_and(|w| !w.suspended)
+            || self.world.paused
+            || self.world.games.foreground.is_some()
+            || self.world.game_protected(id)
+        {
+            return;
+        }
+        if self.world.focused != Some(id) && self.world.focus_window(id) {
+            self.plan.placements = self.world.plan().placements;
+        }
+        if self.world.focused == Some(id) {
+            self.plan.focus = None;
+        }
+    }
+}
+
 impl World {
     pub fn new(config: Config, monitors: Vec<Monitor>) -> Result<Self, String> {
         Self::with_previous(config, monitors, None)
@@ -644,6 +666,16 @@ impl World {
             self.active_monitor = workspace.monitor;
         }
     }
+    fn focus_window(&mut self, id: WindowId) -> bool {
+        let Some(window) = self.windows.get(&id).filter(|w| !w.suspended) else {
+            return false;
+        };
+        if !self.workspace_visible(window.workspace) {
+            self.switch_workspace(window.workspace);
+        }
+        self.set_focus(Some(id));
+        true
+    }
     fn fallback_focus(&self, workspace: WorkspaceId) -> Option<WindowId> {
         self.workspaces[workspace.index()]
             .focused
@@ -1011,15 +1043,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
         }
         Event::WindowRemoved(id) => next.remove_window(id),
         Event::WindowFocused(id) => {
-            if let Some(window) = next.windows.get(&id)
-                && !window.suspended
-            {
-                let workspace = window.workspace;
-                if !next.workspace_visible(workspace) {
-                    next.switch_workspace(workspace);
-                }
-                next.set_focus(Some(id));
-            }
+            next.focus_window(id);
         }
         Event::WindowChanged(mut info) | Event::VisibleDialogChanged(mut info) => {
             let update_rect = next.windows.get(&info.id).is_some_and(|window| {
@@ -1097,11 +1121,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             }
             match action {
                 WindowAction::Focus => {
-                    let workspace = window.workspace;
-                    if !next.workspace_visible(workspace) {
-                        next.switch_workspace(workspace);
-                    }
-                    next.set_focus(Some(id));
+                    next.focus_window(id);
                 }
                 WindowAction::MoveToWorkspace { workspace, follow } => next.command(
                     Command::MoveToWorkspace { workspace, follow },
@@ -1569,6 +1589,78 @@ matches=[{title={equals='Export'}}]
         assert_eq!(resumed.windows[&id].floating_rect, dialog.rect);
         assert_eq!(resumed.windows[&id].explicit_floating, Some(true));
         resumed.check().unwrap();
+    }
+
+    #[test]
+    fn foreground_reopen_selects_the_assigned_workspace_before_placement() {
+        for reuse_window in [false, true] {
+            let mut w = world();
+            apply(&mut w, Event::WindowAdded(window(1)));
+            let mut chat = window(2);
+            chat.process = "ChatGPT".into();
+            apply(&mut w, Event::WindowAdded(chat.clone()));
+            let mut peer = window(3);
+            peer.process = "claude".into();
+            apply(&mut w, Event::WindowAdded(peer));
+            apply(&mut w, Event::WindowFocused(chat.id));
+            let reopen = if reuse_window {
+                apply(&mut w, Event::WindowSuspended { id: chat.id, suspended: true });
+                Event::WindowSuspended { id: chat.id, suspended: false }
+            } else {
+                apply(&mut w, Event::WindowRemoved(chat.id));
+                chat.id = WindowId(4);
+                chat.process_id = 4;
+                Event::WindowAdded(chat.clone())
+            };
+            apply(&mut w, Event::Command(Command::Workspace("1".into())));
+            let before = w.plan().placements.into_iter().find(|p| p.visible).unwrap();
+            let mut opened = reduce(&w, reopen).unwrap();
+            opened.observe_opening_foreground(&w, chat.id);
+            opened.world.check().unwrap();
+            assert_eq!(opened.world.focused, Some(chat.id));
+            assert_eq!(opened.world.current_workspace(), w.workspace_named("10").unwrap());
+            assert_eq!(opened.plan.focus, None);
+            assert_eq!(opened.plan.placements.len(), 3);
+            for placement in &opened.plan.placements {
+                assert_eq!(placement.visible, placement.id != before.id);
+            }
+            let scene = crate::scene::derive(&opened.world, &BTreeMap::new(), None);
+            let selected: Vec<_> = scene.bars[0]
+                .items
+                .iter()
+                .filter(|item| item.selected)
+                .map(|item| item.command.as_deref())
+                .collect();
+            assert_eq!(selected, [Some("workspace 10")]);
+            let back =
+                reduce(&opened.world, Event::Command(Command::Workspace("1".into()))).unwrap();
+            assert_eq!(back.world.focused, Some(before.id));
+            assert_eq!(
+                back.plan.placements.into_iter().filter(|p| p.visible).collect::<Vec<_>>(),
+                [before]
+            );
+        }
+    }
+
+    #[test]
+    fn background_discovery_does_not_follow_an_old_foreground_window() {
+        let mut w = world();
+        apply(&mut w, Event::WindowAdded(window(1)));
+        let mut chat = window(2);
+        chat.process = "ChatGPT".into();
+        let mut background = reduce(&w, Event::WindowAdded(chat.clone())).unwrap();
+        background.observe_opening_foreground(&w, WindowId(1));
+        assert_eq!(background.world.focused, Some(WindowId(1)));
+        assert_eq!(background.world.current_workspace(), w.workspace_named("1").unwrap());
+        assert!(background.plan.placements.iter().any(|p| p.id == chat.id && !p.visible));
+
+        w = background.world;
+        apply(&mut w, Event::WindowFocused(chat.id));
+        apply(&mut w, Event::Command(Command::Workspace("1".into())));
+        let mut discovery = reduce(&w, Event::WindowAdded(window(3))).unwrap();
+        discovery.observe_opening_foreground(&w, chat.id);
+        assert_eq!(discovery.world.active, w.active);
+        assert!(discovery.plan.placements.iter().any(|p| p.id == chat.id && !p.visible));
     }
 
     #[test]
