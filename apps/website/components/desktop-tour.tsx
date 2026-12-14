@@ -177,12 +177,14 @@ function TourGuide({
 function ReferenceWindow({
   id,
   panel,
+  open,
   inline,
   onDismiss,
   children,
 }: {
   id: string;
   panel: ReferencePanel | null;
+  open: boolean;
   inline: boolean;
   onDismiss: () => void;
   children: ReactNode;
@@ -194,7 +196,7 @@ function ReferenceWindow({
     const dialog = ref.current;
     if (!dialog) return;
 
-    if (!panel) {
+    if (!open) {
       if (dialog.open) dialog.close();
       return;
     }
@@ -213,7 +215,7 @@ function ReferenceWindow({
     const focusTarget =
       focused instanceof HTMLElement && dialog.contains(focused) ? focused : title.current;
     focusTarget?.focus({ preventScroll: true });
-  }, [inline, panel]);
+  }, [inline, open, panel]);
 
   return (
     <dialog
@@ -443,7 +445,9 @@ export default function DesktopTour({
             >
               {workspaceNumbers.map((workspace) => {
                 const active = workspace === desktop.active;
-                const panel = active ? reference : null;
+                // Keep the install links in the initial HTML for release verification.
+                const panel = active ? reference ?? "quick-start" : null;
+                const open = active && reference !== null;
                 const space = desktop.spaces[workspace];
                 return (
                   <section
@@ -464,7 +468,7 @@ export default function DesktopTour({
                       <div
                         className={styles.deskTiles}
                         data-guide-right={space.guideOnRight}
-                        data-reference={Boolean(inlineReference && panel)}
+                        data-reference={inlineReference && open}
                       >
                         <TourGuide
                           workspace={workspace}
@@ -480,6 +484,7 @@ export default function DesktopTour({
                         <ReferenceWindow
                           id={"workspace-reference-" + workspace}
                           panel={panel}
+                          open={open}
                           inline={inlineReference}
                           onDismiss={dismissReference}
                         >
