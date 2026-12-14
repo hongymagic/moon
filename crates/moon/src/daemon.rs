@@ -968,6 +968,7 @@ impl Daemon {
             && let Some(id) = platform::foreground()
             && let Some(window) = transition.world.windows.get(&id)
             && platform::process_id(id) == window.info.process_id
+            && (!window.suspended || platform::visible_on_screen(id, &transition.world.monitors))
         {
             transition.observe_opening_foreground(&self.world, id);
         }

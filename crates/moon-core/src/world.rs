@@ -200,6 +200,14 @@ impl Transition {
     /// Fold an activation observed during admission or restore into the same
     /// placement plan. Never hide the foreground window first or replay focus.
     pub fn observe_opening_foreground(&mut self, previous: &World, id: WindowId) {
+        // The shell can report a visible foreground window off the current
+        // desktop briefly after it opens. Retain the logical fallback without
+        // activating it while the application still has native focus.
+        if previous.focused == Some(id) && self.world.windows.get(&id).is_some_and(|w| w.suspended)
+        {
+            self.plan.focus = None;
+            return;
+        }
         // An unrelated discovery must not follow the old foreground window
         // back to a workspace the user just left.
         if previous.windows.get(&id).is_some_and(|w| !w.suspended)
@@ -1383,6 +1391,30 @@ mod tests {
         apply(&mut w, Event::Command(Command::Workspace("1".into())));
         assert_eq!(w.plan().placements[0].rect, opening);
         assert_eq!(w.windows[&id].requested_dialog_frame(opening, area), Some(opening));
+    }
+
+    #[test]
+    fn a_foreground_dialog_keeps_native_focus_while_desktop_membership_settles() {
+        let mut w = world();
+        apply(&mut w, Event::WindowAdded(window(1)));
+        let dialog = window(2);
+        let id = dialog.id;
+        let frame = dialog.rect;
+        apply(&mut w, Event::DialogAdded { info: dialog, monitor: MonitorId(1), activate: true });
+        assert_eq!(w.focused, Some(id));
+
+        let mut pending = reduce(&w, Event::WindowSuspended { id, suspended: true }).unwrap();
+        assert_eq!(pending.plan.focus, Some(WindowId(1)));
+        pending.observe_opening_foreground(&w, id);
+        assert_eq!(pending.plan.focus, None);
+        assert_eq!(pending.world.focused, Some(WindowId(1)));
+        assert!(pending.plan.placements.iter().all(|p| p.id != id));
+
+        let mut resumed = reduce(&pending.world, Event::DialogResumed { id, frame }).unwrap();
+        resumed.observe_opening_foreground(&pending.world, id);
+        assert_eq!(resumed.plan.focus, None);
+        assert_eq!(resumed.world.focused, Some(id));
+        assert_eq!(resumed.plan.placements, w.plan().placements);
     }
 
     #[test]
