@@ -480,7 +480,11 @@ fn start_window_manager(config: Option<&std::path::Path>) -> Result<(), String> 
     if running()? {
         return Ok(());
     }
-    Err(format!("Moon could not start. Close any other window manager and check %LOCALAPPDATA%\\moon\\moon.log. {detail}").trim_end().into())
+    Err(format!(
+        "Moon could not start. Check %LOCALAPPDATA%\\moon\\moon.log for the latest error. {detail}"
+    )
+    .trim_end()
+    .into())
 }
 
 pub fn run() -> Result<(), String> {

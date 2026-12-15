@@ -1712,8 +1712,11 @@ pub fn release_recovery_cloak(id: WindowId) -> Result<u32> {
     // release Moon's workspace cloak on a confirmed current native desktop.
     let mut cloak = cloaked(id)?;
     if cloak & DWM_CLOAKED_SHELL != 0 && window_on_current_virtual_desktop(id)? {
-        WorkspaceCloak::default()
-            .request_if(id, false, || window_on_current_virtual_desktop(id).unwrap_or(false))?;
+        if let Err(error) = WorkspaceCloak::default()
+            .request_if(id, false, || window_on_current_virtual_desktop(id).unwrap_or(false))
+        {
+            return recovery_cloak_error(id, error);
+        }
         for _ in 0..10 {
             cloak = cloaked(id)?;
             if cloak & DWM_CLOAKED_SHELL == 0 {
@@ -1729,6 +1732,21 @@ pub fn release_recovery_cloak(id: WindowId) -> Result<u32> {
         }
     }
     Ok(cloak)
+}
+
+fn recovery_cloak_error(id: WindowId, error: windows::core::Error) -> Result<u32> {
+    // An app can hide its HWND while Moon has it cloaked. Explorer then drops
+    // the view even though DWM still reports a shell cloak. Restore the saved
+    // placement with SW_HIDE. A visible window still needs its view released.
+    if error.code() != TYPE_E_ELEMENTNOTFOUND {
+        return Err(error);
+    }
+    let mut info = WINDOWINFO { cbSize: size_of::<WINDOWINFO>() as u32, ..Default::default() };
+    unsafe { GetWindowInfo(hwnd(id), &mut info)? };
+    if info.dwStyle.0 & WS_VISIBLE.0 != 0 {
+        return Err(error);
+    }
+    cloaked(id)
 }
 
 fn restore_show_state(id: WindowId, mut placement: WINDOWPLACEMENT) -> Result<()> {

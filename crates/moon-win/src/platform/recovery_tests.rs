@@ -258,6 +258,42 @@ fn detects_a_parked_window_returning_on_screen_without_disturbing_its_peer() -> 
 }
 
 #[test]
+fn only_a_hidden_window_can_recover_without_its_shell_view() -> Result<()> {
+    std::thread::spawn(|| -> Result<()> {
+        let _desktop = TestDesktop::new()?;
+        let peer = TestWindow::new()?;
+        let window = TestWindow::new()?;
+        let id = window_id(window.0);
+        let missing = || windows::core::Error::from_hresult(TYPE_E_ELEMENTNOTFOUND);
+        unsafe {
+            let _ = ShowWindow(peer.0, SW_SHOWNORMAL);
+            let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+            let active = GetActiveWindow();
+            let peer_frame = window_rect(window_id(peer.0))?;
+            let saved = capture_placement(id)?;
+            SetWindowPos(window.0, None, 155, 185, 400, 300, SWP_NOZORDER | SWP_NOACTIVATE)?;
+            let _ = ShowWindow(window.0, SW_HIDE);
+            assert_eq!(recovery_cloak_error(id, missing())?, cloaked(id)?);
+            let denied = windows::core::Error::from_hresult(E_ACCESSDENIED);
+            assert_eq!(recovery_cloak_error(id, denied).unwrap_err().code(), E_ACCESSDENIED);
+            restore_placement(id, &saved)?;
+            assert!(!IsWindowVisible(window.0).as_bool());
+            assert_eq!(capture_placement(id)?.normal, saved.normal);
+            assert_eq!(GetActiveWindow(), active);
+            assert_eq!(window_rect(window_id(peer.0))?, peer_frame);
+            let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+            assert_eq!(
+                recovery_cloak_error(id, missing()).unwrap_err().code(),
+                TYPE_E_ELEMENTNOTFOUND
+            );
+        }
+        Ok(())
+    })
+    .join()
+    .expect("hidden window recovery test thread")
+}
+
+#[test]
 fn recovery_leaves_an_application_cloak_in_place() -> Result<()> {
     std::thread::spawn(|| -> Result<()> {
         let _desktop = TestDesktop::new()?;
