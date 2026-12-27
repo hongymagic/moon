@@ -209,9 +209,11 @@ jobs:
           .\scripts\validate-setup-exe.ps1 -InstallerPath $package.installer -ArchivePath $package.archive `
             -Version $package.version -Target $package.target -ReportPath "$PWD/target/setup-exe-checks.json"
           .\scripts\validate-package.ps1 @inputs -ReportPath "$PWD/target/package-checks.json"
-      - name: Exercise the bundled Settings UI and native picker setup on a private desktop
+      - name: Exercise the bundled Settings UI and native picker setup in a hidden window
         if: ${{ !cancelled() && steps.release_apps.outcome == 'success' }}
-        run: cargo test --locked --target $env:WINDOWS_TARGET -p moon-settings --bin moon-settings native::webview_test::private_desktop_loads_bundled_settings_and_validates_draft -- --ignored --exact
+        env:
+          MOON_WEBVIEW_TEST_DESKTOP: ${{ matrix.runner == 'windows-2025' && 'inherited' || 'private' }}
+        run: cargo test --locked --target $env:WINDOWS_TARGET -p moon-settings --bin moon-settings native::webview_test::loads_bundled_settings_and_validates_draft -- --ignored --exact
       - name: Save the installers tested on this runner
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

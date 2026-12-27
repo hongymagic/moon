@@ -12,25 +12,33 @@ use windows::{
     core::{Owned, PWSTR},
 };
 
-const TEST: &str =
-    "native::webview_test::private_desktop_loads_bundled_settings_and_validates_draft";
+const TEST: &str = "native::webview_test::loads_bundled_settings_and_validates_draft";
 
 #[test]
 #[ignore = "requires Windows with WebView2 and desktop creation rights"]
-fn private_desktop_loads_bundled_settings_and_validates_draft() {
+fn loads_bundled_settings_and_validates_draft() {
+    // The Server 2025 runner's WebView2 rejects a parent HWND on a second
+    // desktop. On that disposable VM keep the controller on the runner desktop.
+    let private = match std::env::var("MOON_WEBVIEW_TEST_DESKTOP").as_deref() {
+        Ok("inherited") => false,
+        Ok("private") | Err(std::env::VarError::NotPresent) => true,
+        _ => panic!("unknown WebView2 test desktop"),
+    };
     let directory = std::env::current_dir().unwrap();
     if directory.join("webview-fixture").is_file() {
-        let mut inherited = STARTUPINFOW::default();
-        unsafe { GetStartupInfoW(&mut inherited) };
-        assert!(!inherited.lpDesktop.is_null());
-        let desktop = unsafe { inherited.lpDesktop.to_string() }.unwrap();
-        assert!(desktop.starts_with("Moon.Settings."));
-        assert_eq!(directory.file_name().unwrap(), desktop.as_str());
+        let name = directory.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("Moon.Settings."));
         assert_eq!(
             directory.parent().unwrap().canonicalize().unwrap(),
             std::env::temp_dir().canonicalize().unwrap()
         );
-        assert!(!moon_win::platform::input_desktop_available().unwrap());
+        if private {
+            let mut startup = STARTUPINFOW::default();
+            unsafe { GetStartupInfoW(&mut startup) };
+            assert!(!startup.lpDesktop.is_null());
+            assert_eq!(unsafe { startup.lpDesktop.to_string() }.unwrap(), name);
+            assert!(!moon_win::platform::input_desktop_available().unwrap());
+        }
         assert!(std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none());
         let result = exercise_page(&directory);
         let mut file = fs::File::create_new(directory.join("result.json")).unwrap();
@@ -42,7 +50,7 @@ fn private_desktop_loads_bundled_settings_and_validates_draft() {
     let name = format!("Moon.Settings.{}.{}", std::process::id(), unsafe { GetCurrentThreadId() });
     let directory = std::env::temp_dir().join(&name);
     fs::create_dir(&directory).unwrap();
-    let result = run_child(&name, &directory);
+    let result = run_child(&name, &directory, private);
     // The browser process releases its profile after the controller exits.
     let deadline = Instant::now() + Duration::from_secs(10);
     while let Err(error) = fs::remove_dir_all(&directory) {
@@ -53,28 +61,34 @@ fn private_desktop_loads_bundled_settings_and_validates_draft() {
     serde_json::from_slice::<Result<(), String>>(&bytes).unwrap().unwrap();
 }
 
-fn run_child(name: &str, directory: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn run_child(
+    name: &str,
+    directory: &Path,
+    private: bool,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     fs::File::create_new(directory.join("webview-fixture"))?;
     let mut name = wide(name);
     let exe = std::env::current_exe()?;
     let entry = wide(exe.to_str().unwrap());
     let workdir = wide(directory.to_str().unwrap());
     let mut command = wide(&format!(r#""{}" --ignored --exact {TEST}"#, exe.display()));
-    let startup = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        lpDesktop: PWSTR(name.as_mut_ptr()),
-        ..Default::default()
-    };
+    let mut startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
     let mut child = PROCESS_INFORMATION::default();
     unsafe {
-        let _desktop = Owned::new(CreateDesktopW(
-            PCWSTR(name.as_ptr()),
-            None,
-            None,
-            DESKTOP_CONTROL_FLAGS(0),
-            DESKTOP_CREATEWINDOW.0 | DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0,
-            None,
-        )?);
+        let _desktop = if private {
+            let desktop = Owned::new(CreateDesktopW(
+                PCWSTR(name.as_ptr()),
+                None,
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                DESKTOP_CREATEWINDOW.0 | DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0,
+                None,
+            )?);
+            startup.lpDesktop = PWSTR(name.as_mut_ptr());
+            Some(desktop)
+        } else {
+            None
+        };
         CreateProcessW(
             PCWSTR(entry.as_ptr()),
             Some(PWSTR(command.as_mut_ptr())),

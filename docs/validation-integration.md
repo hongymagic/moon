@@ -7,7 +7,7 @@ Use an explicit report path to keep the ordinary desktop suite's evidence.
 
 ```powershell
 ./scripts/integration.ps1 -BuildDirectory ./target/x86_64-pc-windows-msvc/release -WorkspaceToolsOnly -ReportPath "$PWD/target/workspace-tools-results.json"
-cargo test --locked -p moon-settings --bin moon-settings native::webview_test::private_desktop_loads_bundled_settings_and_validates_draft -- --ignored --exact
+cargo test --locked -p moon-settings --bin moon-settings native::webview_test::loads_bundled_settings_and_validates_draft -- --ignored --exact
 ```
 
 The daemon manages four owned test windows. The script checks cycling,
@@ -18,12 +18,26 @@ recovery journal. Only the GitHub-hosted Windows jobs send pointer input for
 the title-bar drag. Inspect the drag result in `workspace-tools-results.json`
 separately from the [game keyboard result](gaming-mode.md#verification).
 
-The Settings test creates a private desktop and runs the embedded frontend
-in WebView2 with a temporary profile. It checks native file dialog options,
+The Settings test runs the embedded frontend in a hidden WebView2 window
+with a temporary profile. Local runs and Windows 11 Arm64 use a private
+desktop. The disposable Windows Server 2025 runner uses its existing desktop
+because WebView2 rejected the parent window handle on a second desktop in
+[the x64 run](https://github.com/hongymagic/moon/actions/runs/52037629594/job/160898689943).
+The test checks native file dialog options,
 supplies a synthetic file selection, then validates the edited draft. It
 doesn't open an interactive file picker. The scoped daemon disables app
 launching, so use the private launch and reservation tests below for that
 path.
+
+### First hosted run
+
+At [`76c22b4`](https://github.com/hongymagic/moon/actions/runs/52037629594)
+both native runners restored all four original frames, including the pinned
+and stashed windows. Both verified restart, forced termination recovery and
+the app-hidden and minimized siblings at shutdown. x64 recorded the desktop
+drag and the two separate Alt+Tab presses. Arm64 lacked foreground activation,
+so its desktop drag and keyboard checks were skipped. The private WebView2
+test passed on Arm64 and failed on Server 2025 x64 as described above.
 
 ### Earlier local run
 
