@@ -125,14 +125,14 @@ impl OriginalWindow {
     }
 }
 
-/// A live transfer has two recovery watchers until the successor is ready.
-/// Use process creation times as well as IDs so a recycled PID cannot take over.
+/// The previous manager remains available for recovery until the successor
+/// is ready. Process creation times protect against recycled IDs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateHandoff {
     pub version: String,
     pub successor_birth: u64,
-    pub watcher: u32,
-    pub watcher_birth: u64,
+    pub previous: u32,
+    pub previous_birth: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -184,7 +184,10 @@ impl Journal {
             && self.owner_birth == birth
             && self.successor == Some(child)
             && self.adopting_update.as_ref().is_some_and(|handoff| {
-                handoff.version == version && handoff.successor_birth == child_birth
+                handoff.version == version
+                    && handoff.successor_birth == child_birth
+                    && handoff.previous == parent
+                    && handoff.previous_birth == birth
             })
     }
 
@@ -826,8 +829,8 @@ mod tests {
         UpdateHandoff {
             version: "new".to_owned(),
             successor_birth: 777,
-            watcher: 34,
-            watcher_birth: 123,
+            previous: std::process::id(),
+            previous_birth: 123,
         }
     }
 
@@ -851,6 +854,9 @@ mod tests {
         assert!(!restored.is_update_successor(pid.wrapping_add(1), 123, 55, 777, "new"));
         assert!(!restored.is_update_successor(pid, 123, 55, 777, "old"));
         assert!(restored.restart_world().is_err());
+        let mut wrong_owner = restored;
+        wrong_owner.adopting_update.as_mut().unwrap().previous_birth += 1;
+        assert!(!wrong_owner.is_update_successor(pid, 123, 55, 777, "new"));
     }
 
     #[test]

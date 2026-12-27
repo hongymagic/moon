@@ -297,10 +297,10 @@ enum Start {
     Recovery,
 }
 
-pub fn run(options: Options) -> Result<()> {
+pub fn run(mut options: Options) -> Result<()> {
     let _com = platform::Apartment::new()?;
     let _ = platform::enable_dpi_awareness(); // Manifest may already establish PMv2.
-    let start = match (options.wait_parent, options.update_ready) {
+    let mut start = match (options.wait_parent, options.update_ready) {
         (Some(pid), Some(ready)) => {
             Start::Update { parent: pid, birth: update::preflight(&options, pid, ready)? }
         }
@@ -312,11 +312,29 @@ pub fn run(options: Options) -> Result<()> {
         }
         _ => Start::Ordinary,
     };
-    let instance = runtime::Instance::acquire()?;
-    run_session(options, start, instance)
+    let mut instance = update::acquire(start)?;
+    let mut watchdog = None;
+    // Each scope owns its hooks, surfaces, IPC listeners and the instance
+    // lock. Drop all of them before waiting for the successor to take over.
+    while let Some(standby) = run_session(options.clone(), start, instance, watchdog)? {
+        let Some((reacquired, original)) = standby.supervise()? else {
+            return Ok(());
+        };
+        instance = reacquired;
+        watchdog = Some(original);
+        start = Start::Recovery;
+        options.resume = true;
+        options.takeover = false;
+    }
+    Ok(())
 }
 
-fn run_session(options: Options, start: Start, _instance: runtime::Instance) -> Result<()> {
+fn run_session(
+    options: Options,
+    start: Start,
+    _instance: runtime::Instance,
+    retained: Option<runtime::InternalChild>,
+) -> Result<Option<update::Standby>> {
     let started = Instant::now();
     let path = journal::default_path();
     let mut adoption = update::Adoption::begin(start, &path)?;
@@ -419,21 +437,25 @@ fn run_session(options: Options, start: Start, _instance: runtime::Instance) -> 
     record.app_workspaces = world.app_workspaces.clone();
     record.saved_layouts = world.saved_layouts.clone();
     // A successor may publish ownership only once its replacement watcher exists.
-    let mut watchdog_command = runtime::internal_command()?;
-    watchdog_command
-        .args(["watchdog", &process::id().to_string(), &birth.to_string()])
-        .arg(&path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // The already-loaded watcher is also our fallback manager during adoption.
-    add_options(&mut watchdog_command, &options);
-    let mut watchdog = runtime::spawn_internal(&mut watchdog_command, runtime::InternalStdio::Null)
-        .context("start recovery watchdog")?;
+    let mut watchdog = if let Some(child) = retained {
+        child
+    } else {
+        let mut watchdog_command = runtime::internal_command()?;
+        watchdog_command
+            .args(["watchdog", &process::id().to_string(), &birth.to_string()])
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        runtime::spawn_internal(&mut watchdog_command, runtime::InternalStdio::Null)
+            .context("start recovery watchdog")?
+    };
     record.save(&path)?;
     let journal_writer = journal::JournalWriter::start(path.clone(), Some(history))?;
     let main = runtime::message_thread();
-    runtime::install_shutdown_handler(main)?;
+    if start != Start::Recovery {
+        runtime::install_shutdown_handler(main)?;
+    }
     let (tx, rx) = mpsc::channel();
     let (hook_tx, hook_rx) = mpsc::channel();
     let hook = Hooks::with_input(
@@ -520,7 +542,7 @@ fn run_session(options: Options, start: Start, _instance: runtime::Instance) -> 
         undo: moon_core::desktop::LayoutUndo::default(),
         undo_births: BTreeMap::new(),
     };
-    let mut updates = update::Monitor::new(watchdog.id(), start);
+    let mut updates = update::Monitor::new(start);
     let mut transferred = false;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
         daemon.sync_native_fullscreen()?;
@@ -686,7 +708,7 @@ fn run_session(options: Options, start: Start, _instance: runtime::Instance) -> 
             // committing, even when a provider wakes us on every timer tick.
             if check_update && pending.is_none() && !daemon.quit {
                 check_update = false;
-                if updates.poll(&mut daemon) {
+                if updates.poll(&mut daemon, &mut watchdog) {
                     transferred = true;
                     break;
                 }
@@ -694,7 +716,6 @@ fn run_session(options: Options, start: Start, _instance: runtime::Instance) -> 
         }
         Ok(())
     }));
-    drop(updates);
     daemon.launches = Default::default();
     daemon.drag.cancel();
     daemon.carousel.cancel();
@@ -707,21 +728,24 @@ fn run_session(options: Options, start: Start, _instance: runtime::Instance) -> 
     }
     if transferred {
         startup_recovery.armed = false;
-        return Ok(());
+        return Ok(Some(updates.standby(watchdog)));
     }
+    drop(updates);
     if adoption.pending {
-        // StartupRecovery leaves the journal for the previous watcher if
-        // available, or restores the desktop if the watcher is gone.
-        return outcome.unwrap_or_else(|_| {
-            Err(anyhow::anyhow!("the new Moon process panicked during adoption"))
-        });
+        // The previous manager can resume its journal without restoring
+        // windows. StartupRecovery remains armed if that manager is gone.
+        return outcome
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!("the new Moon process panicked during adoption"))
+            })
+            .map(|_| None);
     }
     if daemon.restart && matches!(&outcome, Ok(Ok(()))) {
         match daemon.spawn_restart(None) {
             Ok(mut child) => match daemon.commit_successor(child.id(), None) {
                 Ok(()) => {
                     startup_recovery.armed = false;
-                    return Ok(());
+                    return Ok(None);
                 }
                 Err(error) => {
                     let _ = child.kill();
@@ -749,7 +773,7 @@ fn run_session(options: Options, start: Start, _instance: runtime::Instance) -> 
     recovery?;
     startup_recovery.armed = false;
     match outcome {
-        Ok(result) => result,
+        Ok(result) => result.map(|_| None),
         Err(_) => bail!("window manager panicked; original windows restored"),
     }
 }
@@ -3249,7 +3273,7 @@ pub fn client(words: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn watchdog(options: Options, words: &[String]) -> Result<()> {
+pub fn watchdog(words: &[String]) -> Result<()> {
     if words.len() != 3 {
         bail!("watchdog requires PID, creation time and journal path");
     }
@@ -3262,13 +3286,21 @@ pub fn watchdog(options: Options, words: &[String]) -> Result<()> {
         parent.wait();
     }
     let _com = platform::Apartment::new()?;
-    if update::recover_handoff(&path, options)? || !path.exists() {
-        return Ok(());
-    }
-    let record = Journal::read(&path)?;
-    if record.owner != pid || record.owner_birth != birth {
-        return Ok(());
-    }
+    let record = loop {
+        if !path.exists() {
+            return Ok(());
+        }
+        let record = Journal::read(&path)?;
+        if record.owner != pid || record.owner_birth != birth {
+            return Ok(());
+        }
+        if !update::guarded_elsewhere(&record) {
+            break record;
+        }
+        // An unsuccessful successor's watcher gives the still-running
+        // previous manager first chance to reclaim the same windows.
+        thread::sleep(Duration::from_millis(100));
+    };
     if let Some(successor) = record.successor {
         for _ in 0..50 {
             thread::sleep(Duration::from_millis(100));

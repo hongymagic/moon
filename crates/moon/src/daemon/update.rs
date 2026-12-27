@@ -6,11 +6,10 @@ use moon_win::installation;
 
 const VERSION: &str = env!("MOON_VERSION");
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
-const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const RETRY_INTERVAL: Duration = Duration::from_mins(30);
 
 pub(super) struct Monitor {
-    watcher: u32,
     next: Instant,
     trial: Option<Trial>,
 }
@@ -55,15 +54,23 @@ fn safe_to_switch(daemon: &Daemon) -> bool {
 }
 
 impl Monitor {
-    pub(super) fn new(watcher: u32, start: Start) -> Self {
+    pub(super) fn new(start: Start) -> Self {
         let now = Instant::now();
         let next = if start == Start::Recovery { now + RETRY_INTERVAL } else { now };
-        Self { watcher, next, trial: None }
+        Self { next, trial: None }
+    }
+
+    pub(super) fn standby(self, watchdog: runtime::InternalChild) -> Standby {
+        Standby { trial: self.trial.expect("committed update trial"), watchdog }
     }
 
     /// Called at maintenance cadence, once all pending user actions (in
     /// particular Exit and emergency restore) have been dispatched.
-    pub(super) fn poll(&mut self, daemon: &mut Daemon) -> bool {
+    pub(super) fn poll(
+        &mut self,
+        daemon: &mut Daemon,
+        watchdog: &mut runtime::InternalChild,
+    ) -> bool {
         let now = Instant::now();
         if self.trial.is_none() && now < self.next {
             return false;
@@ -77,7 +84,7 @@ impl Monitor {
             self.trial = None;
             return false;
         }
-        match self.advance(daemon, &version) {
+        match self.advance(daemon, &version, watchdog) {
             Ok(committed) => committed,
             Err(error) => {
                 self.trial = None;
@@ -92,7 +99,12 @@ impl Monitor {
         }
     }
 
-    fn advance(&mut self, daemon: &mut Daemon, version: &str) -> Result<bool> {
+    fn advance(
+        &mut self,
+        daemon: &mut Daemon,
+        version: &str,
+        watchdog: &mut runtime::InternalChild,
+    ) -> Result<bool> {
         let Some(trial) = &mut self.trial else {
             daemon.journal_writer.as_ref().expect("live journal writer").flush()?;
             let ready = runtime::UpdateReady::create()?;
@@ -101,7 +113,7 @@ impl Monitor {
                 version: version.to_owned(),
                 ready,
                 child,
-                expires: Instant::now() + PREFLIGHT_TIMEOUT,
+                expires: Instant::now() + STARTUP_TIMEOUT,
                 committed: false,
             });
             return Ok(false);
@@ -122,10 +134,10 @@ impl Monitor {
         let handoff = UpdateHandoff {
             version: version.to_owned(),
             successor_birth: runtime::process_birth(trial.child.id())?,
-            watcher: self.watcher,
-            watcher_birth: runtime::process_birth(self.watcher)?,
+            previous: daemon.journal.owner,
+            previous_birth: daemon.journal.owner_birth,
         };
-        if !runtime::process_matches(handoff.watcher, handoff.watcher_birth)? {
+        if watchdog.try_wait()?.is_some() {
             bail!("The recovery watchdog exited before handoff");
         }
         daemon.commit_successor(trial.child.id(), Some(handoff))?;
@@ -141,8 +153,8 @@ pub(super) fn reject(version: &str) {
 }
 
 /// Preflight must have no desktop side effects. Only the old owner handles
-/// restoration until it writes our PID and exits. Re-read that final checkpoint
-/// under the session lock: the user may have rearranged windows in the meantime.
+/// restoration until it writes our PID and releases the session. Re-read the
+/// final checkpoint under the lock to include any intervening window changes.
 pub(super) fn preflight(options: &Options, parent_id: u32, ready: u128) -> Result<u64> {
     let parent = runtime::Process::open(parent_id)?;
     let birth = parent.birth()?;
@@ -176,12 +188,11 @@ pub(super) fn preflight(options: &Options, parent_id: u32, ready: u128) -> Resul
         }
     }
     runtime::UpdateReady::signal(ready)?;
-    parent.wait();
     Ok(birth)
 }
 
-/// Rejection on unwind or startup error. A process crash is covered by the
-/// watchdog using the corresponding field in the durable checkpoint.
+/// Report startup errors on unwind. The previous manager supervises crashes
+/// using the corresponding field in the durable checkpoint.
 pub(super) struct Adoption {
     pub(super) pending: bool,
 }
@@ -227,59 +238,82 @@ impl Drop for Adoption {
 }
 
 /// Startup errors normally restore every window. During a transfer the
-/// previous watcher gets first chance to resume the unchanged live session.
+/// previous manager gets first chance to resume the unchanged live session.
 pub(super) fn guarded_elsewhere(record: &Journal) -> bool {
     record.adopting_update.as_ref().is_some_and(|handoff| {
-        handoff.watcher != process::id()
-            && runtime::process_matches(handoff.watcher, handoff.watcher_birth).unwrap_or(false)
+        handoff.previous != process::id()
+            && runtime::process_matches(handoff.previous, handoff.previous_birth).unwrap_or(false)
     })
 }
 
-/// Both watchers may observe a failed launch. Only the named, already-running
-/// old watcher may become the manager. Never launch a backup executable.
-/// A missing watcher leaves normal crash recovery to the new watchdog.
-pub(super) fn recover_handoff(path: &std::path::Path, mut options: Options) -> Result<bool> {
-    if path != journal::default_path() {
-        return Ok(false);
-    }
-    while path.exists() {
-        let record = Journal::read(path)?;
-        let Some(handoff) = record.adopting_update.as_ref() else {
-            return Ok(false);
-        };
-        if handoff.watcher != process::id() {
-            if !guarded_elsewhere(&record) {
-                return Ok(false);
+/// A successor may enter only after the previous manager has dropped
+/// everything owned by the old session, including its instance lock.
+pub(super) fn acquire(start: Start) -> Result<runtime::Instance> {
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        match runtime::Instance::acquire() {
+            Ok(instance) => return Ok(instance),
+            Err(error)
+                if matches!(start, Start::Update { .. })
+                    && runtime::instance_is_running(&error)
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(25))
             }
-        } else {
-            if runtime::process_birth(process::id())? != handoff.watcher_birth {
-                return Ok(false);
-            }
-            let successor = record.successor.unwrap_or(record.owner);
-            if !runtime::process_matches(successor, handoff.successor_birth)? {
-                let instance = match runtime::Instance::acquire() {
-                    Ok(instance) => instance,
-                    Err(error) if runtime::instance_is_running(&error) => return Ok(true),
-                    Err(error) => return Err(error.into()),
-                };
-                if !path.exists() || Journal::read(path)?.adopting_update != record.adopting_update
-                {
-                    return Ok(true);
-                }
-                reject(&handoff.version);
-                if VERSION == handoff.version {
-                    // A watchdog launched during an earlier rollback can
-                    // itself be the failed build. Restore instead of spinning.
-                    journal::restore(path, false)?;
-                } else {
-                    let _ = platform::enable_dpi_awareness();
-                    options.resume = true;
-                    run_session(options, Start::Recovery, instance)?;
-                }
-                return Ok(true);
-            }
+            Err(error) => return Err(error.into()),
         }
-        thread::sleep(Duration::from_millis(100));
     }
-    Ok(true)
+}
+
+/// Both previous-image processes stay mapped until adoption. If the trial
+/// fails, they can resume without launching another copy of the failed build,
+/// leaving the installation free to roll it back.
+pub(super) struct Standby {
+    trial: Trial,
+    watchdog: runtime::InternalChild,
+}
+
+impl Standby {
+    pub(super) fn supervise(
+        mut self,
+    ) -> Result<Option<(runtime::Instance, runtime::InternalChild)>> {
+        let path = journal::default_path();
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            if !path.exists() || Journal::read(&path)?.adopting_update.is_none() {
+                return Ok(None);
+            }
+            if self.trial.child.try_wait()?.is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                // Kill only the child we launched and still hold a handle to.
+                // A stalled startup must not strand all hidden workspaces.
+                self.trial.child.kill()?;
+                let stop = Instant::now() + Duration::from_secs(5);
+                while self.trial.child.try_wait()?.is_none() {
+                    if Instant::now() >= stop {
+                        bail!("Windows could not terminate a stalled update");
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let instance = match runtime::Instance::acquire() {
+            Ok(instance) => instance,
+            Err(error) if runtime::instance_is_running(&error) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if !path.exists()
+            || !Journal::read(&path)?.adopting_update.as_ref().is_some_and(|transfer| {
+                transfer.previous == process::id() && transfer.version == self.trial.version
+            })
+        {
+            return Ok(None);
+        }
+        reject(&self.trial.version);
+        Ok(Some((instance, self.watchdog)))
+    }
 }
