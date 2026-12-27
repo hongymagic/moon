@@ -123,6 +123,7 @@ try {
         } finally { $display.Dispose() }
     }
 } catch {
+    Write-Host "Mixed-DPI failure: $($_.Exception.Message)"
     if (!(Test-Path -LiteralPath $ReportPath)) {
         ConvertTo-Json -AsArray -InputObject @{
             name='display setup'; passed=$false; error=$_.Exception.Message
@@ -131,14 +132,19 @@ try {
     }
     throw
 } finally {
-    if ($inf) {
-        & $pnp /delete-driver $inf
-        if ($LASTEXITCODE -ne 0) { throw "Failed to remove temporary display package $inf." }
+    try {
+        if ($inf) {
+            # A disconnected software device can retain a driver association.
+            # Uninstall only the package staged on this clean VM, without force.
+            & $pnp /delete-driver $inf /uninstall
+            if ($LASTEXITCODE -ne 0) { throw "Failed to remove temporary display package $inf." }
+        }
+    } finally {
+        foreach ($file in 'vdd_settings.xml','user_edid.bin') {
+            $path = Join-Path $root $file
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
+        }
+        [IO.Directory]::Delete($root, $false)
     }
-    foreach ($file in 'vdd_settings.xml','user_edid.bin') {
-        $path = Join-Path $root $file
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
-    }
-    [IO.Directory]::Delete($root, $false)
 }
 Write-Host 'Restored the original single-display topology and removed the driver package.'

@@ -529,21 +529,6 @@ try {
     Record-Pass 'background launcher exits with a ready independent daemon'
     Wait-Until -Description 'daemon adopts four test windows' -Condition { (Invoke-Moon query stats).managed_windows -eq 4 }
     if ($BindingEffectsOnly) { Invoke-BindingEffects;return }
-    if ($MixedDpiOnly) {
-        Test-MixedDpi
-        $null = Invoke-Moon exit
-        Wait-Until -Description 'original DPI, frames and visibility after exiting across displays' -Condition {
-            if (!$daemon.HasExited -or @([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -ne 4 -or
-                !(Test-OriginalsRestored)) { return $false }
-            foreach ($id in $originalDpi.Keys) {
-                if ([MoonIntegrationNative]::GetDpiForWindow([IntPtr]$id) -ne $originalDpi[$id]) { return $false }
-            }
-            return $true
-        }
-        $ownedDaemon = $null
-        Record-Pass 'exit restores all four original frames, DPI and visibility and clears the journal'
-        return
-    }
     if ($StartupAssignmentOnly) {
         $state = Invoke-Moon query world
         $stats = Invoke-Moon query stats
@@ -616,14 +601,24 @@ try {
     if (@([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -ne 4) { throw 'Rejected close changed the native helper window set' }
     Record-Pass 'standalone public IPC extension and guarded close rejection'
     if ($GuardOnly) { return }
-    if ($WorkspaceToolsOnly) {
-        Test-WorkspaceTools
+    if ($WorkspaceToolsOnly -or $MixedDpiOnly) {
+        # Both fixtures send guarded drop requests using the extension identity loaded above.
+        if ($MixedDpiOnly) { Test-MixedDpi } else { Test-WorkspaceTools }
         $null = Invoke-Moon exit
         Wait-Until -Description 'workspace tools release every original helper frame' -Condition {
-            $daemon.HasExited -and @([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -eq 4 -and (Test-OriginalsRestored)
+            if (!$daemon.HasExited -or @([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -ne 4 -or
+                !(Test-OriginalsRestored)) { return $false }
+            foreach ($id in $originalDpi.Keys) {
+                if ([MoonIntegrationNative]::GetDpiForWindow([IntPtr]$id) -ne $originalDpi[$id]) { return $false }
+            }
+            return $true
         }
         $ownedDaemon = $null
-        Record-Pass 'workspace tools restore the pinned, stashed and tiled helpers on exit'
+        if ($MixedDpiOnly) {
+            Record-Pass 'exit restores all four original frames, DPI and visibility and clears the journal'
+        } else {
+            Record-Pass 'workspace tools restore the pinned, stashed and tiled helpers on exit'
+        }
         return
     }
     $beforeMinimize = (Invoke-Moon query world).workspaces[0].tree | ConvertTo-Json -Depth 64 -Compress
