@@ -73,6 +73,84 @@ fn migrated_config(key: &str) -> Result<Option<std::path::PathBuf>, String> {
     Ok(Some(path))
 }
 
+const USER_INSTALL: &str = r"Software\MoonWM\UserInstall";
+const UPDATE_HEALTH: &str = r"Software\MoonWM\UpdateHealth";
+
+/// A live upgrade keeps the old image mapped until every desktop has switched.
+/// Require the transaction marker and installed version to agree.
+fn pending(key: &windows_registry::Key) -> Option<String> {
+    let version = key.get_string("PendingUpdate").ok()?;
+    if version.len() > 16
+        || version.is_empty()
+        || version != key.get_string("UpdateVersion").ok()?
+    {
+        return None;
+    }
+    Some(version)
+}
+
+fn registered_update() -> Option<(&'static str, String)> {
+    use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+
+    for (root, registration, name) in
+        [(LOCAL_MACHINE, MACHINE_INSTALL, "Machine"), (CURRENT_USER, USER_INSTALL, "User")]
+    {
+        let Some(version) = root.open(registration).ok().as_ref().and_then(pending) else {
+            continue;
+        };
+        if registered_image(root, registration, "moon.exe").ok().flatten().is_some() {
+            return Some((name, version));
+        }
+    }
+    None
+}
+
+/// Only the installed daemon can initiate a handoff. The version is data, never
+/// part of a path or command. Settings may have an unsaved local draft.
+pub fn pending_update(running_version: &str) -> Option<String> {
+    let (_, version) = registered_update()?;
+    if version == running_version {
+        return None;
+    }
+    let session = crate::runtime::session_id().ok()?;
+    if crate::platform::running_processes().ok()?.into_iter().any(|(pid, name)| {
+        name.eq_ignore_ascii_case("moon-settings.exe")
+            && crate::platform::process_session(pid).ok() == Some(session)
+    }) {
+        return None;
+    }
+    Some(version)
+}
+
+fn report_health(version: &str, result: &str) -> Result<(), String> {
+    let Some((edition, pending)) = registered_update() else { return Ok(()) };
+    if version == pending {
+        windows_registry::CURRENT_USER
+            .create(UPDATE_HEALTH)
+            .and_then(|key| key.set_string(edition, format!("{version}:{result}")))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn confirm_update(version: &str) -> Result<(), String> {
+    report_health(version, "confirmed")
+}
+
+pub fn reject_update(version: &str) -> Result<(), String> {
+    report_health(version, "rejected")
+}
+
+pub(crate) fn previous_daemon(image: &std::path::Path, machine: bool) -> bool {
+    use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+    let (root, name) =
+        if machine { (LOCAL_MACHINE, MACHINE_INSTALL) } else { (CURRENT_USER, USER_INSTALL) };
+    let Ok(key) = root.open(name) else { return false };
+    let Ok(dir) = key.get_string("Directory") else { return false };
+    crate::ipc::same_path(&std::path::PathBuf::from(dir).join("moon.exe"), image)
+        && pending(&key).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

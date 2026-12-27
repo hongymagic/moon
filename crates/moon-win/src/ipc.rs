@@ -391,7 +391,7 @@ fn installed_executable() -> Result<PathBuf> {
     }
 }
 
-fn same_path(first: &Path, second: &Path) -> bool {
+pub(crate) fn same_path(first: &Path, second: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
     let first: Vec<_> = first.as_os_str().encode_wide().collect();
@@ -437,7 +437,21 @@ fn verify_server(
             &mut length,
         )?;
         let path = PathBuf::from(std::ffi::OsString::from_wide(&path[..length as usize]));
-        let matches_image = same_path(&path, executable);
+        // QueryFullProcessImageName follows the rename of a running image.
+        // Keep the same logon, PID, session and token checks during the switch.
+        let installed_path = installed_executable()?;
+        let previous = |current: &Path, machine| {
+            current.file_name().is_some_and(|name| name.eq_ignore_ascii_case("moon.exe"))
+                && same_path(&path, &current.with_file_name(".moon-previous").join("moon.exe"))
+                && crate::installation::previous_daemon(current, machine)
+        };
+        let previous_machine = previous(&installed_path, true);
+        let matches_image = same_path(&path, executable)
+            || if same_path(executable, &installed_path) {
+                previous_machine
+            } else {
+                previous(executable, false)
+            };
         if exact_image && !matches_image {
             return Err(failure("The pipe server is not the expected Moon executable"));
         }
@@ -460,7 +474,7 @@ fn verify_server(
             )?;
             Ok(value != 0)
         };
-        let installed = same_path(&path, &installed_executable()?);
+        let installed = same_path(&path, &installed_path) || previous_machine;
         if token_flag(token.0, TokenIsAppContainer)? {
             return Err(failure("The pipe server is running in an AppContainer"));
         }
