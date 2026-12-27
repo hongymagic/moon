@@ -7,6 +7,8 @@ using System.Runtime.InteropServices;
 
 #if First
 [assembly: AssemblyInformationalVersion("2026.01.01-1")]
+#elif Third
+[assembly: AssemblyInformationalVersion("2026.01.03-1")]
 #else
 [assembly: AssemblyInformationalVersion("2026.01.02-1")]
 #endif
@@ -15,9 +17,9 @@ internal static class UpdateBuild
 {
     internal static readonly bool Protected = false;
     internal static readonly string Architecture = "x64";
-    internal static readonly string Version = "2026.01.02-1";
-    internal static readonly string Sequence = "2";
-    internal static readonly string Commit = new string('b', 40);
+    internal static string Version = "2026.01.02-1";
+    internal static string Sequence = "2";
+    internal static string Commit = new string('b', 40);
 }
 
 internal static class LiveUpgradeTests
@@ -111,8 +113,10 @@ internal static class LiveUpgradeTests
         key.SetValue("UpdateFailures", 2);
         Run("check");
         Run("prepare");
-        WhileMapped(Settings, delegate { Refuse("activate"); });
-        Run("recover");
+        WhileMapped(Settings, delegate {
+            Run("activate");
+            Run("recover");
+        });
         AssertInstalled(key, FirstVersion, "1", "1");
         WhileMapped(Daemon, delegate {
             // Simulate power loss between renaming the first image and moving its replacement.
@@ -139,13 +143,36 @@ internal static class LiveUpgradeTests
         });
         // Model another installation accepting a successful handoff.
         key.SetValue("UpdateFloor", "1");
-        Trial(key);
-        Run("finalize");
-        AssertInstalled(key, UpdateBuild.Version, "2", "2");
+        WhileMapped(Settings, delegate {
+            Trial(key);
+            Refuse("uninstall");
+            Run("finalize");
+            AssertInstalled(key, UpdateBuild.Version, "2", "2");
+            Run("recover");
+            Assert(Directory.GetFiles(Install, ".moon-settings-*.previous").Length == 1, "Retired Settings lost.");
+            Refuse("manual");
+            Refuse("uninstall");
+            WhileMapped(Settings, delegate {
+                foreach (string name in new[] { "moon.exe", "moon-settings.exe" })
+                    File.Copy(Path.Combine(Images, "Third.exe"), Path.Combine(Images, name), true);
+                UpdateBuild.Version = "2026.01.03-1";
+                UpdateBuild.Sequence = "3";
+                UpdateBuild.Commit = new string('c', 40);
+                Trial(key);
+                Run("finalize");
+                AssertInstalled(key, UpdateBuild.Version, "3", "3");
+                Assert(Directory.GetFiles(Install, ".moon-settings-*.previous").Length == 2, "Lost a mapped generation.");
+            });
+            Run("recover");
+            Assert(Directory.GetFiles(Install, ".moon-settings-*.previous").Length == 1, "Collected the wrong generation.");
+        });
+        Run("recover");
+        Assert(Directory.GetFiles(Install, ".moon-settings-*.previous").Length == 0, "Retired Settings not collected.");
+        Run("uninstall");
         Refuse("prepare");
         Run("manual");
         Run("reset");
-        AssertInstalled(key, UpdateBuild.Version, "2", "2");
+        AssertInstalled(key, UpdateBuild.Version, "3", "3");
         Run("remove");
         Assert(key.ValueCount == 1 && key.SubKeyCount == 0, "Removal left update state.");
     }
@@ -166,7 +193,7 @@ internal static class LiveUpgradeTests
                 }
                 finally { Assert(RegOverridePredefKey(hkcu, IntPtr.Zero) == 0, "Registry cleanup failed."); }
             }
-            Console.WriteLine("Verified live activation, mapped-image rollback, interrupted moves, replay and cleanup.");
+            Console.WriteLine("Verified live activation, mapped-image rollback, interrupted moves, replay and three Settings generations.");
             return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }

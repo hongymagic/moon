@@ -277,7 +277,8 @@ begin
      ImageInUse(ExpandConstant('{app}\moon.exe')) or
      ImageInUse(ExpandConstant('{app}\.moon-previous\moon.exe'))) then
     Result := 'Choose Exit from the Moon tray menu so Moon can restore your windows, then retry.'
-  else if ImageInUse(ExpandConstant('{app}\moon-settings.exe')) then
+  else if not LiveInstall and (ImageInUse(ExpandConstant('{app}\moon-settings.exe')) or
+     ImageInUse(ExpandConstant('{app}\.moon-previous\moon-settings.exe'))) then
     Result := 'Close Moon Settings, then retry.';
 end;
 
@@ -646,10 +647,9 @@ begin
     Abort;
   end;
 #endif
+  Value := UpdateOperation('live-uninstall');
 #ifdef UpdatesEnabled
-  Value := UpdateOperation('unregister');
-#else
-  Value := '';
+  if Value = '' then Value := UpdateOperation('unregister');
 #endif
   if Value = '' then Value := UpdateOperation('live-remove');
   if Value <> '' then begin

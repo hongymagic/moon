@@ -14,6 +14,7 @@ internal static class LiveUpgrade
 {
     const string Backup = ".moon-previous";
     const string Journal = "LiveUpgrade";
+    const string Retired = "RetiredSettings";
     static readonly string[] Applications = { "moon-settings.exe", "moon.exe" };
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -127,7 +128,6 @@ internal static class LiveUpgrade
         if (state == null || Required(state, "Phase") != "prepared" || Required(state, "Target") != UpdateBuild.Commit)
             throw new InvalidDataException("Moon update staging did not complete.");
         CheckUpgrade(key);
-        if (InUse(Path.Combine(dir, "moon-settings.exe"))) throw new IOException("Moon Settings is open.");
         Phase(state, "moving");
         foreach (string name in Applications)
         {
@@ -193,6 +193,53 @@ internal static class LiveUpgrade
             if (uninstall != null) uninstall.SetValue("DisplayVersion", Required(state, "UpdateVersion"));
     }
 
+    // A Settings window may contain unsaved edits and can outlive multiple
+    // releases. Keep the mapped file, separately from the next rollback slot.
+    static string RetiredPath(string dir, string id)
+    {
+        return Path.Combine(dir, ".moon-settings-" + Guid.ParseExact(id, "N").ToString("N") + ".previous");
+    }
+
+    static void RetireSettings(RegistryKey key, RegistryKey state, string dir)
+    {
+        string old = Path.Combine(dir, Backup, "moon-settings.exe");
+        if (!InUse(old)) return;
+        string digest = Required(state, "moon-settings.exe");
+        if (Hash(old) != digest) throw new InvalidDataException("Moon Settings backup was modified.");
+        string id = Guid.NewGuid().ToString("N");
+        using (var records = key.CreateSubKey(Retired))
+        {
+            records.SetValue(id, digest);
+            records.Flush();
+            Move(old, RetiredPath(dir, id));
+        }
+    }
+
+    static void CollectSettings(RegistryKey key, string dir, bool requireClosed)
+    {
+        using (var records = key.OpenSubKey(Retired, true))
+        {
+            if (records == null) return;
+            foreach (string id in records.GetValueNames())
+            {
+                string path = RetiredPath(dir, id);
+                if (InUse(path))
+                {
+                    if (requireClosed) throw new IOException("Close Moon Settings, then retry.");
+                    continue;
+                }
+                if (File.Exists(path))
+                {
+                    if (Hash(path) != Required(records, id)) throw new InvalidDataException("Retired Moon Settings was modified.");
+                    File.Delete(path);
+                }
+                records.DeleteValue(id);
+            }
+            if (records.ValueCount != 0) return;
+        }
+        key.DeleteSubKey(Retired);
+    }
+
     static void Cleanup(RegistryKey key, RegistryKey state, string dir)
     {
         Phase(state, "cleaning");
@@ -202,6 +249,7 @@ internal static class LiveUpgrade
         string backup = Path.Combine(dir, Backup);
         if (Directory.Exists(backup))
         {
+            RetireSettings(key, state, dir);
             foreach (string name in Applications)
             {
                 File.Delete(Path.Combine(backup, name + ".next"));
@@ -227,8 +275,12 @@ internal static class LiveUpgrade
         {
             if (action == "live-recover")
             {
-                key.SetValue("PendingUpdate", Required(key, "UpdateVersion"));
-                key.Flush();
+                string version = Required(key, "UpdateVersion");
+                if (key.GetValue("PendingUpdate") as string != version)
+                {
+                    key.SetValue("PendingUpdate", version);
+                    key.Flush();
+                }
                 return;
             }
             if (action == "live-reject")
@@ -269,6 +321,14 @@ internal static class LiveUpgrade
         {
             if (key == null || !String.Equals(Required(key, "Directory"), directory, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("This Moon installation is no longer registered.");
+            if (action == "live-recover") CollectSettings(key, directory, false);
+            if (action == "live-manual" || action == "live-uninstall" || action == "live-remove")
+            {
+                CollectSettings(key, directory, true);
+                if (InUse(Path.Combine(directory, Backup, "moon-settings.exe")))
+                    throw new IOException("Close Moon Settings, then retry.");
+                if (action == "live-uninstall") return;
+            }
             using (var state = key.OpenSubKey(Journal, true))
             {
                 switch (action)
