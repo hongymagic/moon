@@ -426,7 +426,7 @@ internal static class LegacyMigration
         using (var existing = Registry.LocalMachine.OpenSubKey(Transaction, operation != "legacy-check"))
         {
             if (!exists && existing == null) return;
-            MoonTrust.CheckInstallationPath();
+            InstallationSecurity.CheckInstallationPath();
             var recorded = existing == null ? null : existing.GetValue("Receipt") as byte[];
             string phase = existing == null ? null : existing.GetValue("Phase") as string;
             byte[] current = exists ? ReadReceipt() : null;
