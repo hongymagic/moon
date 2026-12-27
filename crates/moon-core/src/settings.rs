@@ -409,9 +409,9 @@ fn assign(item: &mut Item, value: &Json) -> Result<(), SettingsError> {
                     "Keep one object per row.",
                 ));
             }
-            // Workspace/monitor names and widget ids identify rows across UI
-            // reordering, so their comments travel with the corresponding row.
-            let stable_key = ["id", "name"].into_iter().find(|key| {
+            // Widget IDs, workspace/monitor names and workspace launch
+            // destinations identify rows across reordering and removals.
+            let stable_key = ["id", "name", "workspace"].into_iter().find(|key| {
                 !values.is_empty()
                     && values.iter().all(|v| v.get(*key).is_some_and(Json::is_string))
                     && (0..length).all(|i| {
@@ -628,6 +628,24 @@ mod tests {
         assert_eq!(serde_json::to_value(reloaded.workspace_launch).unwrap(), rows);
         let invalid = json!([{"workspace":"2","apps":["calc.exe"]}]);
         assert!(prepare_update(None, None, &[edit(json!(["workspace-launch"]), invalid)]).is_err());
+    }
+
+    #[test]
+    fn removing_a_workspace_launch_list_preserves_the_remaining_apps_comments() {
+        let source = r#"[[workspace-launch]]
+workspace = "1"
+apps = ['C:\Editor.exe'] # removed editor
+[[workspace-launch]]
+workspace = "2"
+apps = ['D:\Mail.exe'] # keep this mail entry
+"#;
+        let rows = json!([{"workspace":"2","apps":[r"D:\Mail.exe"]}]);
+        let update =
+            prepare_update(Some(source), Some(source), &[edit(json!(["workspace-launch"]), rows)])
+                .unwrap();
+        assert!(update.source.contains("# keep this mail entry"));
+        assert!(!update.source.contains("# removed editor"));
+        assert_eq!(update.config.workspace_launch[0].workspace, "2");
     }
 
     #[test]
