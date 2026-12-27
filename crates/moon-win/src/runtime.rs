@@ -664,7 +664,7 @@ pub fn input_idle_for(duration: std::time::Duration) -> bool {
 
 /// One attempt, one session-local signal. This is an acknowledgement, never
 /// permission to replace files or select an executable. The successor also
-/// needs a committed journal naming its PID after its parent has exited.
+/// needs a committed journal naming its PID and the session instance lock.
 pub struct UpdateReady {
     handle: HANDLE,
     id: u128,

@@ -83,6 +83,7 @@ fn pending(key: &windows_registry::Key) -> Option<String> {
     if version.len() > 16
         || version.is_empty()
         || version != key.get_string("UpdateVersion").ok()?
+        || key.open("LiveUpgrade").ok()?.get_string("Phase").ok()? != "pending"
     {
         return None;
     }
@@ -144,6 +145,30 @@ pub(crate) fn previous_daemon(image: &std::path::Path, machine: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_marker_requires_an_activated_pair_and_pending_transaction() {
+        use windows_registry::CURRENT_USER;
+        let key =
+            format!(r"Software\MoonWM-Test-{}", windows::core::GUID::new().unwrap().to_u128());
+        {
+            let installation = CURRENT_USER.create(&key).unwrap();
+            let version = "2026.12.06-65535";
+            installation.set_string("PendingUpdate", version).unwrap();
+            installation.set_string("UpdateVersion", version).unwrap();
+            assert_eq!(pending(&installation), None);
+            let state = installation.create("LiveUpgrade").unwrap();
+            for phase in ["staging", "moving", "activated", "reverting", "cleaning"] {
+                state.set_string("Phase", phase).unwrap();
+                assert_eq!(pending(&installation), None);
+            }
+            state.set_string("Phase", "pending").unwrap();
+            assert_eq!(pending(&installation).as_deref(), Some(version));
+            installation.set_string("UpdateVersion", "2026.12.05-0").unwrap();
+            assert_eq!(pending(&installation), None);
+        }
+        CURRENT_USER.remove_tree(key).unwrap();
+    }
+
     #[test]
     fn registration_matches_the_running_image_not_just_a_known_directory() {
         use windows_registry::CURRENT_USER;
