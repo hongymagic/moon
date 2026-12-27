@@ -159,7 +159,7 @@ internal static class MoonUpdate
         return null;
     }
 
-    static void Check()
+    internal static void Check()
     {
         if (Machine && !WindowsIdentity.GetCurrent().IsSystem) throw new UnauthorizedAccessException();
         bool created;
