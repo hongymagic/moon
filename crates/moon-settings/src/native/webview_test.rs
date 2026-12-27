@@ -17,8 +17,8 @@ const TEST: &str = "native::webview_test::loads_bundled_settings_and_validates_d
 #[test]
 #[ignore = "requires Windows with WebView2 and desktop creation rights"]
 fn loads_bundled_settings_and_validates_draft() {
-    // The Server 2025 runner's WebView2 rejects a parent HWND on a second
-    // desktop. On that disposable VM keep the controller on the runner desktop.
+    // Hosted WebView2 can reject a parent HWND on a second desktop. Both
+    // disposable runners inherit their desktop. Local tests stay isolated.
     let private = match std::env::var("MOON_WEBVIEW_TEST_DESKTOP").as_deref() {
         Ok("inherited") => false,
         Ok("private") | Err(std::env::VarError::NotPresent) => true,

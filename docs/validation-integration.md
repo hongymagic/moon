@@ -19,10 +19,11 @@ the title-bar drag. Inspect the drag result in `workspace-tools-results.json`
 separately from the [game keyboard result](gaming-mode.md#verification).
 
 The Settings test runs the embedded frontend in a hidden WebView2 window
-with a temporary profile. Local runs and Windows 11 Arm64 use a private
-desktop. The disposable Windows Server 2025 runner uses its existing desktop
-because WebView2 rejected the parent window handle on a second desktop in
-[the x64 run](https://github.com/hongymagic/moon/actions/runs/52037629594/job/160898689943).
+with a temporary profile. Local runs default to a private desktop. Both
+disposable Windows runners use their existing desktop because WebView2
+rejected the parent window handle on a second desktop on
+[Server 2025 x64](https://github.com/hongymagic/moon/actions/runs/52037629594/job/160898689943)
+and [Windows 11 Arm64](https://github.com/hongymagic/moon/actions/runs/52051930054/job/160944782699).
 The test checks native file dialog options,
 supplies a synthetic file selection, then validates the edited draft. It
 doesn't open an interactive file picker. The scoped daemon disables app
