@@ -114,7 +114,7 @@ internal static class MoonUpdate
     {
         using (var bytes = new MemoryStream())
         {
-            UpdateFeed.Download(UpdateFeed.Latest, bytes, UpdateFeed.MaxMetadata);
+            UpdateTransport.Download(UpdateFeed.Latest, bytes, UpdateFeed.MaxMetadata);
             return UpdateFeed.Verify(bytes.ToArray(), DateTime.UtcNow);
         }
     }
@@ -205,7 +205,7 @@ internal static class MoonUpdate
                     }
                     using (var bytes = new MemoryStream((int)feed.Selected().bytes))
                     {
-                        UpdateFeed.Download(feed.AssetUrl(), bytes, feed.Selected().bytes);
+                        UpdateTransport.Download(feed.AssetUrl(), bytes, feed.Selected().bytes);
                         var current = Latest();
                         if (current.sequence != feed.sequence || current.commit != feed.commit ||
                             current.version != feed.version || current.Selected().sha256 != feed.Selected().sha256)

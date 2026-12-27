@@ -5,6 +5,7 @@ param(
     [string]$MoonPath = (Join-Path $env:LOCALAPPDATA 'moon-dev\moon.exe'),
     [string]$TestwinPath = (Join-Path $env:LOCALAPPDATA 'moon-dev\testwin.exe'),
     [string]$ReportPath = (Join-Path $env:LOCALAPPDATA 'moon-dev\integration-results.json'),
+    [string]$LiveUpdateVersion,
     [switch]$GuardOnly,
     [switch]$StartupAssignmentOnly,
     [switch]$BindingEffectsOnly,
@@ -15,7 +16,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'test-window-foreground.ps1')
-if (@($GuardOnly,$StartupAssignmentOnly,$BindingEffectsOnly,$WorkspaceToolsOnly,$MixedDpiOnly | Where-Object { $_ }).Count -gt 1) { throw 'Choose only one focused integration mode.' }
+if (@($GuardOnly,$StartupAssignmentOnly,$BindingEffectsOnly,$WorkspaceToolsOnly,$MixedDpiOnly,$LiveUpdateVersion | Where-Object { $_ }).Count -gt 1) { throw 'Choose only one focused integration mode.' }
 if ($MixedDpiOnly) {
     . (Join-Path $PSScriptRoot 'ci/require-hosted-desktop.ps1')
     if ($AllowBackgroundDesktop) { throw 'Mixed-DPI tests require a foreground desktop.' }
@@ -528,6 +529,39 @@ try {
     [IO.File]::WriteAllText((Join-Path $testDirectory 'background-start.json'), ($background | ConvertTo-Json), $utf8)
     Record-Pass 'background launcher exits with a ready independent daemon'
     Wait-Until -Description 'daemon adopts four test windows' -Condition { (Invoke-Moon query stats).managed_windows -eq 4 }
+    if ($LiveUpdateVersion) {
+        $null = Invoke-Moon -Words @('move-to-workspace','2','--follow')
+        $null = Invoke-Moon workspace 1
+        Assert-Placements
+        if (@(Invoke-Moon query windows | Where-Object visible).Count -ne 3) { throw 'Expected one hidden window on workspace 2.' }
+        $before = State-Signature
+        [IO.File]::WriteAllText((Join-Path $testDirectory 'before-update.json'), $before, $utf8)
+        $oldOwner = (Read-Recovery).owner
+        if ($oldOwner -ne $ownedDaemon -or (Invoke-Moon query stats).version -eq $LiveUpdateVersion) {
+            throw 'Unexpected original daemon identity.'
+        }
+        $task = 'MoonWM.Update.' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        Start-ScheduledTask -TaskName $task
+        Wait-Until -Seconds 120 -Description 'newly installed release adopts all four windows' -Condition {
+            $record = Read-Recovery
+            if ($record.owner -eq $oldOwner) { return $false }
+            $script:ownedDaemon = $record.owner
+            $stats = Invoke-Moon query stats
+            $stats.version -ceq $LiveUpdateVersion -and $stats.managed_windows -eq 4 -and $stats.config_path -eq $configFile
+        }
+        $after = State-Signature
+        [IO.File]::WriteAllText((Join-Path $testDirectory 'after-update.json'), $after, $utf8)
+        if ($before -cne $after) { throw 'Update changed workspace trees, focus or placements.' }
+        Assert-Placements
+        Record-Pass "scheduled update to $LiveUpdateVersion preserves workspace trees, focus, hidden windows and native frames"
+        $null = Invoke-Moon exit
+        Wait-Until -Description 'all four original windows regain their frames after updating' -Condition {
+            @([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -eq 4 -and
+                (Test-OriginalsRestored) -and !(Get-Process -Name moon -ErrorAction SilentlyContinue)
+        }
+        Record-Pass 'updated daemon restores the original windows on exit'
+        return
+    }
     if ($BindingEffectsOnly) { Invoke-BindingEffects;return }
     if ($StartupAssignmentOnly) {
         $state = Invoke-Moon query world

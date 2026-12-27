@@ -36,7 +36,7 @@ internal static class UpdateBuild {
 }
 "@)
     $sources = @('native-signing\InstallationSecurity.cs','native-signing\LiveUpgrade.cs',
-                 'update\Feed.cs','update\MoonUpdate.cs','update\Schedule.cs') |
+                 'update\Feed.cs','update\MoonUpdate.cs','update\Schedule.cs','update\Transport.cs') |
         ForEach-Object { Join-Path $PSScriptRoot $_ }
     & $compiler /nologo /warnaserror+ /optimize+ /platform:anycpu /target:winexe /reference:Microsoft.CSharp.dll /reference:System.Runtime.Serialization.dll "/out:$Output" @sources $pin
     if ($LASTEXITCODE) { throw "MoonUpdate compilation failed ($LASTEXITCODE)." }

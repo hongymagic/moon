@@ -1,9 +1,7 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Net;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
@@ -132,45 +130,5 @@ internal sealed class UpdateFeed
         return uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort && uri.UserInfo.Length == 0 &&
             (uri.Host == "github.com" || uri.Host == "release-assets.githubusercontent.com" ||
              uri.Host == "objects.githubusercontent.com");
-    }
-
-    internal static void Download(string source, Stream output, long limit)
-    {
-        ServicePointManager.CheckCertificateRevocationList = true;
-        var url = new Uri(source);
-        var elapsed = Stopwatch.StartNew();
-        for (int hop = 0; hop < 6 && Allowed(url); ++hop)
-        {
-            var request = (HttpWebRequest)WebRequest.Create(url);
-            request.AllowAutoRedirect = false;
-            request.UserAgent = "Moon-Updater/1";
-            request.UseDefaultCredentials = false;
-            request.Timeout = 20000;
-            request.ReadWriteTimeout = 20000;
-            using (var response = (HttpWebResponse)request.GetResponse())
-            {
-                int code = (int)response.StatusCode;
-                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
-                {
-                    url = new Uri(url, response.Headers["Location"]);
-                    continue;
-                }
-                if (code != 200 || response.ContentLength > limit) throw new InvalidDataException("Download response");
-                using (Stream input = response.GetResponseStream())
-                {
-                    var buffer = new byte[65536];
-                    int count;
-                    while ((count = input.Read(buffer, 0, buffer.Length)) != 0)
-                    {
-                        limit -= count;
-                        if (limit < 0 || elapsed.Elapsed > TimeSpan.FromMinutes(5))
-                            throw new InvalidDataException("Download limit");
-                        output.Write(buffer, 0, count);
-                    }
-                    return;
-                }
-            }
-        }
-        throw new InvalidDataException("Unexpected redirect");
     }
 }
