@@ -15,6 +15,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -811,8 +812,12 @@ impl World {
         let gaps = self.config.gaps_for(workspace.id.index(), &monitor.name);
         let gap = (f64::from(gaps.inner) * monitor.scale).round() as i32;
         let area = self.tiling_area(workspace.id);
-        let mut tree = self.layout_tree(workspace);
+        // Compose the same complete tree that will receive arriving windows.
+        // Removing a minimized sibling first can collapse a nested split and
+        // change how much room is reserved for the rest of that group.
+        let mut tree = Cow::Borrowed(&workspace.tree);
         let pending = self.project_reservations(workspace.id, &mut tree);
+        self.exclude_unavailable(workspace.id, &mut tree);
         let cap = self.config.single_window_max_width;
         let area = if cap > 0 && tree.len() == 1 {
             area.centered(Size {
@@ -868,27 +873,17 @@ impl World {
                     && !self.games.covers(self.workspaces[window.workspace.index()].monitor)
             })
     }
-    fn layout_tree<'a>(&self, workspace: &'a Workspace) -> std::borrow::Cow<'a, Tree> {
+    fn exclude_unavailable(&self, workspace: WorkspaceId, tree: &mut Cow<'_, Tree>) {
         // Keep the saved slot, but give desktop siblings its space and skip it
         // during directional navigation while the game owns its window.
-        let excluded: Vec<_> = self
-            .windows
-            .iter()
-            .filter(|(id, w)| {
-                w.workspace == workspace.id
-                    && !w.floating
-                    && (w.suspended || self.games.sessions.contains_key(id))
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        if excluded.is_empty() {
-            return std::borrow::Cow::Borrowed(&workspace.tree);
+        for (&id, window) in &self.windows {
+            if window.workspace == workspace
+                && !window.floating
+                && (window.suspended || self.games.sessions.contains_key(&id))
+            {
+                tree.to_mut().remove(id);
+            }
         }
-        let mut tree = workspace.tree.clone();
-        for id in excluded {
-            tree.remove(id);
-        }
-        std::borrow::Cow::Owned(tree)
     }
     pub fn check(&self) -> Result<(), String> {
         validate_monitors(&self.monitors)?;
@@ -1216,7 +1211,8 @@ impl World {
             Command::Focus(direction) => {
                 let neighbor = focused.and_then(|id| {
                     let window = &self.windows[&id];
-                    let tree = self.layout_tree(&self.workspaces[window.workspace.index()]);
+                    let mut tree = Cow::Borrowed(&self.workspaces[window.workspace.index()].tree);
+                    self.exclude_unavailable(window.workspace, &mut tree);
                     tree.neighbor(id, direction, &|id| self.windows[&id].last_focus)
                 });
                 if let Some(next) = neighbor {

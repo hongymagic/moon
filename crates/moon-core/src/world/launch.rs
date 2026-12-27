@@ -607,6 +607,35 @@ mod tests {
     }
 
     #[test]
+    fn launch_outlines_account_for_suspended_windows_in_an_unrelated_split() {
+        let mut w = fixture(&["alpha", "beta"]);
+        apply(&mut w, Event::Command(Command::Workspace("2".into())));
+        apply(&mut w, Event::Command(Command::Direction(Axis::Vertical)));
+        apply(&mut w, Event::WindowAdded(app(7, "extra1")));
+        apply(&mut w, Event::WindowAdded(app(8, "extra2")));
+        apply(&mut w, Event::WindowSuspended { id: WindowId(8), suspended: true });
+        let mut template = Tree::new(Axis::Horizontal);
+        template.insert(WindowId(1), None);
+        template.insert(WindowId(2), None);
+        Arc::make_mut(&mut w.saved_layouts).insert(
+            "2".into(),
+            SavedLayout { apps: vec!["alpha".into(), "beta".into()], tree: template.snapshot() },
+        );
+        apply(&mut w, launch());
+        let outlines = w.launch_previews();
+        let extra = rect(&w, 7);
+        apply(&mut w, Event::WindowAdded(app(2, "beta")));
+        assert_eq!(rect(&w, 2), outlines[1]);
+        apply(&mut w, Event::WindowAdded(app(1, "alpha")));
+        assert_eq!(rect(&w, 1), outlines[0]);
+        assert_eq!(rect(&w, 2), outlines[1]);
+        assert_eq!(rect(&w, 7), extra);
+        apply(&mut w, Event::WindowSuspended { id: WindowId(8), suspended: false });
+        assert_eq!(rect(&w, 7).x, rect(&w, 8).x);
+        assert!(rect(&w, 7).y < rect(&w, 8).y);
+    }
+
+    #[test]
     fn launch_arrivals_match_their_outlines_after_an_edit_and_a_second_edit_is_undoable() {
         let mut w = fixture(&["alpha", "beta", "gamma", "delta"]);
         apply(&mut w, Event::WindowAdded(app(1, "alpha")));
