@@ -149,6 +149,12 @@ jobs:
         if: ${{ !cancelled() && steps.release_apps.outcome == 'success' }}
         shell: powershell
         run: ./scripts/game-mode-integration.ps1 -BuildDirectory "$PWD/target/$env:WINDOWS_TARGET/release" -ReportPath "$PWD/target/game-mode-results.json" -AllowBackgroundDesktop:($env:WINDOWS_TARGET -eq 'aarch64-pc-windows-msvc')
+      - name: Workspace commands, placement previews, drag and restoration
+        if: ${{ !cancelled() && steps.release_apps.outcome == 'success' }}
+        env:
+          MOON_TEST_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: pwsh
+        run: ./scripts/integration.ps1 -BuildDirectory "$PWD/target/$env:WINDOWS_TARGET/release" -WorkspaceToolsOnly -ReportPath "$PWD/target/workspace-tools-results.json" -AllowBackgroundDesktop:($env:WINDOWS_TARGET -eq 'aarch64-pc-windows-msvc')
       - name: Verify password panels and native broker workspace behavior
         shell: pwsh
         run: ./scripts/prompt-integration.ps1 -BuildDirectory "$PWD/target/$env:WINDOWS_TARGET/release" -ReportPath "$PWD/target/prompt-integration-results.json" -AllowBackgroundDesktop:($env:WINDOWS_TARGET -eq 'aarch64-pc-windows-msvc')
@@ -217,6 +223,7 @@ jobs:
             target/integration-results.json
             target/startup-assignment-results.json
             target/game-mode-results.json
+            target/workspace-tools-results.json
             target/prompt-integration-results.json
             target/carousel-integration-results.json
             target/carousel-integration-results.json.failure.json

@@ -8,12 +8,13 @@ param(
     [switch]$GuardOnly,
     [switch]$StartupAssignmentOnly,
     [switch]$BindingEffectsOnly,
+    [switch]$WorkspaceToolsOnly,
     [switch]$AllowBackgroundDesktop
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'test-window-foreground.ps1')
-if (@($GuardOnly,$StartupAssignmentOnly,$BindingEffectsOnly | Where-Object { $_ }).Count -gt 1) { throw 'Choose only one focused integration mode.' }
+if (@($GuardOnly,$StartupAssignmentOnly,$BindingEffectsOnly,$WorkspaceToolsOnly | Where-Object { $_ }).Count -gt 1) { throw 'Choose only one focused integration mode.' }
 if (!$ExtensionPath) { $ExtensionPath = Join-Path $PSScriptRoot '..\examples\workspace-state.ps1' }
 if ($BuildDirectory) {
     $MoonPath = Join-Path $BuildDirectory 'moon.exe'
@@ -27,6 +28,20 @@ $testDirectory = Join-Path ([IO.Path]::GetTempPath()) ('moon-integration-' + [gu
 $configFile = Join-Path $testDirectory 'config with spaces.toml'
 $utf8 = New-Object Text.UTF8Encoding($false)
 [IO.File]::WriteAllText($configFile, "config-version = 1`n", $utf8)
+if ($WorkspaceToolsOnly) {
+    . (Join-Path $PSScriptRoot 'test-workspace-tools.ps1')
+    . (Join-Path $PSScriptRoot 'test-workspace-drag.ps1')
+    [IO.File]::WriteAllText($configFile, @'
+config-version = 1
+workspace-animation = false
+single-window-max-width = 400
+tile-drag = true
+[bar]
+enabled = false
+[borders]
+enabled = false
+'@, $utf8)
+}
 if ($StartupAssignmentOnly) {
     [IO.File]::WriteAllText($configFile, @'
 config-version = 1
@@ -196,7 +211,7 @@ function Invoke-PublicRequest([hashtable]$Request) {
         try {
             $writer.NewLine = "`n"
             $writer.AutoFlush = $true
-            $writer.WriteLine(($Request | ConvertTo-Json -Compress))
+            $writer.WriteLine(($Request | ConvertTo-Json -Depth 8 -Compress))
             $response = $reader.ReadLineAsync()
             if (!$response.Wait(5000)) { throw 'Public IPC request timed out' }
             if ($null -eq $response.Result) { throw 'Public IPC response ended before a complete frame' }
@@ -493,7 +508,9 @@ try {
     $helper = [Diagnostics.Process]::Start($helperStart)
     Wait-Until -Description 'four helper windows open' -Condition { @([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -eq 4 }
     foreach ($handle in [MoonIntegrationNative]::Windows([uint32]$helper.Id)) { $originals[[string]$handle] = [MoonIntegrationNative]::Frame($handle) }
-    $background = Invoke-Moon -TimeoutSeconds 20 start --background --only testwin --no-hook --config $configFile
+    $startOptions = @('start','--background','--only','testwin','--no-hook','--config',$configFile)
+    if ($WorkspaceToolsOnly) { $startOptions += '--surfaces' }
+    $background = Invoke-Moon -TimeoutSeconds 20 @startOptions
     $ownedDaemon = [int]$background.process_id
     $daemon = [Diagnostics.Process]::GetProcessById($ownedDaemon)
     if (!$background.ready -or $daemon.HasExited) { throw 'Background launcher returned before its daemon was ready' }
@@ -573,6 +590,16 @@ try {
     if (@([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -ne 4) { throw 'Rejected close changed the native helper window set' }
     Record-Pass 'standalone public IPC extension and guarded close rejection'
     if ($GuardOnly) { return }
+    if ($WorkspaceToolsOnly) {
+        Test-WorkspaceTools
+        $null = Invoke-Moon exit
+        Wait-Until -Description 'workspace tools release every original helper frame' -Condition {
+            $daemon.HasExited -and @([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -eq 4 -and (Test-OriginalsRestored)
+        }
+        $ownedDaemon = $null
+        Record-Pass 'workspace tools restore the pinned, stashed and tiled helpers on exit'
+        return
+    }
     $beforeMinimize = (Invoke-Moon query world).workspaces[0].tree | ConvertTo-Json -Depth 64 -Compress
     $minimizeId = (Invoke-Moon query world).focused
     [void][MoonIntegrationNative]::ShowWindowAsync([IntPtr][long]$minimizeId, 6)
