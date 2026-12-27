@@ -85,12 +85,16 @@ function Test-MixedDpi {
     })
     Test-WorkspaceDrop $ids[3] $ids[0] 'bottom'
     Record-Pass 'cross-display split preview, native frames, stale edit rejection and Undo'
+    # Establish owned foreground through the monitor commands before
+    # testing pointer input. The drag path itself never clicks to activate.
+    Initialize-WorkspaceDrag
+    Test-MonitorTransfer $ids[2] $low $high
+    Test-MonitorTransfer $ids[2] $high $low
+    Assert-SwappedDpi $ids[1] $ids[2] $highDpi $lowDpi
     # A title-bar grab is near the left edge of the source. Aim at the
     # leftmost low-DPI tile so the high-DPI frame can cross the seam.
     $left = Invoke-Moon query windows | Where-Object { $_.id -in $ids[2..3] } |
         Sort-Object { $_.rect.x } | Select-Object -First 1
     Test-WorkspaceDrag $left.id $ids[1]
     Test-WorkspaceDrag $ids[1] $left.id
-    Test-MonitorTransfer $left.id $low $high
-    Test-MonitorTransfer $left.id $high $low
 }

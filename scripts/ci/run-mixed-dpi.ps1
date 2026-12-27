@@ -110,6 +110,8 @@ try {
             & $pnp /enum-devices /class Display /drivers
             throw 'The temporary display did not become ready.'
         }
+        # Display arrival can move a first-sign-in window back over the fixture.
+        if ($architecture -eq 'Arm64') { & (Join-Path $PSScriptRoot 'prepare-arm-desktop.ps1') }
         & (Join-Path $PSScriptRoot '..\integration.ps1') -BuildDirectory $BuildDirectory -MixedDpiOnly -ReportPath $ReportPath
     } finally {
         try {

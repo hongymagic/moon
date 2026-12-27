@@ -25,26 +25,29 @@ Add-Type -Namespace MoonCI -Name Desktop -MemberDefinition @'
     struct Point { public int x,y; }
     [DllImport("user32.dll")]
     static extern IntPtr WindowFromPoint(Point point);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
-    static extern IntPtr FindWindow(string cls,string title);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);
+    [DllImport("user32.dll")]
+    static extern bool ShowWindowAsync(IntPtr hwnd,int command);
     [DllImport("user32.dll")]
     static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
-    [DllImport("dwmapi.dll")]
-    static extern int DwmGetWindowAttribute(IntPtr hwnd,uint attribute,out uint value,int size);
     [DllImport("user32.dll")]
     static extern bool PostMessageW(IntPtr hwnd,uint message,IntPtr wp,IntPtr lp);
-    public static uint Owner(bool center) {
+    static IntPtr Probe(bool center) {
         var point=new Point { x=GetSystemMetrics(0)/2, y=GetSystemMetrics(1)/2 };
-        var hwnd=center ? WindowFromPoint(point) : GetForegroundWindow();
+        return center ? GetAncestor(WindowFromPoint(point),2) : GetForegroundWindow(); // GA_ROOT
+    }
+    public static uint Owner(bool center) {
+        var hwnd=Probe(center);
         uint pid;
         return hwnd!=IntPtr.Zero && GetWindowThreadProcessId(hwnd,out pid)!=0 ? pid : 0;
     }
-    public static void Dismiss(uint owner) {
-        IntPtr window = FindWindow("Windows.UI.Core.CoreWindow","Start");
-        uint pid,cloak;
-        if (window!=IntPtr.Zero && GetWindowThreadProcessId(window,out pid)!=0 &&
-            pid==owner && DwmGetWindowAttribute(window,14,out cloak,4)==0 && cloak==0)
-            PostMessageW(window,0x0010,IntPtr.Zero,IntPtr.Zero);
+    public static void Dismiss(bool center,uint owner,bool minimize) {
+        var hwnd=Probe(center);
+        uint pid;
+        if(hwnd==IntPtr.Zero || GetWindowThreadProcessId(hwnd,out pid)==0 || pid!=owner) return;
+        if(minimize) ShowWindowAsync(hwnd,6); // SW_MINIMIZE
+        else PostMessageW(hwnd,0x0010,IntPtr.Zero,IntPtr.Zero); // WM_CLOSE
     }
 '@
 function Write-DesktopOwners {
@@ -76,10 +79,22 @@ foreach ($name in 'SystemPropertiesPerformance','SystemPropertiesAdvanced') {
         }
     }
 }
-# A visible Start menu can intercept hit tests even after the broker exits.
-# Address its own window, never the process that happens to be foreground.
-foreach ($item in (Get-Process -Name StartMenuExperienceHost -ErrorAction SilentlyContinue)) {
-    if ($item.SessionId -eq $session) { [MoonCI.Desktop]::Dismiss($item.Id) }
+# Removing the privacy host can reveal Start, Search or the image's WSL
+# update console. Let the shell settle before starting testwin. Never send
+# global keys or stop an update. Recheck ownership at the native call.
+$quiet = 0
+for ($attempt=0; $attempt -lt 20 -and $quiet -lt 3; $attempt++) {
+    Start-Sleep -Milliseconds 200
+    $quiet++
+    foreach ($center in $false,$true) {
+        $owner = [MoonCI.Desktop]::Owner($center)
+        if (!$owner) { continue }
+        $item = Get-Process -Id $owner -ErrorAction SilentlyContinue
+        if (!$item -or $item.SessionId -ne $session -or $item.ProcessName -notin @('wsl','StartMenuExperienceHost','SearchHost')) { continue }
+        if ($quiet) { Write-Host "Clearing $($item.ProcessName) from the runner desktop." }
+        $quiet = 0
+        [MoonCI.Desktop]::Dismiss($center,$owner,($item.ProcessName -eq 'wsl'))
+    }
 }
 Write-DesktopOwners
 Write-Host "Prepared the hosted Arm64 desktop in session $session."

@@ -1,46 +1,5 @@
 # Dot-sourced by integration.ps1. No input or window changes outside a disposable hosted runner.
-function Test-WorkspaceDrag([long]$Source, [long]$Target) {
-    $check = 'desktop title-bar drag, native outline, center swap and Undo'
-    if ((!$WorkspaceToolsOnly -and !$MixedDpiOnly) -or $env:GITHUB_ACTIONS -ne 'true' -or
-        $env:MOON_TEST_RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
-        $reason = 'Pointer input is restricted to the GitHub-hosted Windows workspace fixture.'
-        $results.Add([pscustomobject]@{name=$check;skipped=$true;reason=$reason})
-        Write-Host "SKIP $check. $reason"
-        return
-    }
-    Wait-WorkspaceLayout
-    $tiles = @(Invoke-Moon query windows | Sort-Object { $_.rect.x })
-    if ($tiles.Count -ne 4 -or $daemon.HasExited -or $daemon.Id -ne $ownedDaemon) {
-        throw 'The pointer fixture requires four owned tiles and its own running daemon.'
-    }
-    foreach ($tile in $tiles) {
-        Assert-HelperIdentity $tile.id
-        if (!$tile.visible -or $tile.floating -or $tile.fullscreen) { throw 'Expected ordinary visible tiles.' }
-    }
-    if (!$MixedDpiOnly) {
-        $source = [long]$tiles[1].id
-        $target = [long]$tiles[2].id
-    }
-    if ($source -eq $target -or $tiles.id -notcontains $source -or $tiles.id -notcontains $target) {
-        throw 'Expected two distinct owned drag endpoints.'
-    }
-    # Pass 1 to testwin's activation message to disable its fallback click.
-    # A refusal must end this check before any pointer movement or button input.
-    $granted = [MoonTestForeground]::Request($source, $helper.Id, 0x8060, 1)
-    $deadline = [DateTime]::UtcNow.AddSeconds(5)
-    while ($granted -and [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $source -and
-        [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
-    if (!$granted -or [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $source) {
-        $reason = 'Windows did not grant foreground activation to the owned drag source.'
-        if (!$AllowBackgroundDesktop) { throw $reason }
-        $results.Add([pscustomobject]@{name=$check;skipped=$true;reason=$reason})
-        Write-Host "SKIP $check. $reason"
-        return
-    }
-    Wait-Until -Description 'owned drag source receives logical focus' -Condition {
-        [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -eq $source -and
-            (Invoke-Moon query world).focused -eq $source
-    }
+function Initialize-WorkspaceDrag {
     if (!('MoonWorkspaceDrag' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -114,6 +73,51 @@ public static class MoonWorkspaceDrag {
 }
 '@
     }
+}
+
+function Test-WorkspaceDrag([long]$Source, [long]$Target) {
+    $check = 'desktop title-bar drag, native outline, center swap and Undo'
+    if ((!$WorkspaceToolsOnly -and !$MixedDpiOnly) -or $env:GITHUB_ACTIONS -ne 'true' -or
+        $env:MOON_TEST_RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+        $reason = 'Pointer input is restricted to the GitHub-hosted Windows workspace fixture.'
+        $results.Add([pscustomobject]@{name=$check;skipped=$true;reason=$reason})
+        Write-Host "SKIP $check. $reason"
+        return
+    }
+    Wait-WorkspaceLayout
+    $tiles = @(Invoke-Moon query windows | Sort-Object { $_.rect.x })
+    if ($tiles.Count -ne 4 -or $daemon.HasExited -or $daemon.Id -ne $ownedDaemon) {
+        throw 'The pointer fixture requires four owned tiles and its own running daemon.'
+    }
+    foreach ($tile in $tiles) {
+        Assert-HelperIdentity $tile.id
+        if (!$tile.visible -or $tile.floating -or $tile.fullscreen) { throw 'Expected ordinary visible tiles.' }
+    }
+    if (!$MixedDpiOnly) {
+        $source = [long]$tiles[1].id
+        $target = [long]$tiles[2].id
+    }
+    if ($source -eq $target -or $tiles.id -notcontains $source -or $tiles.id -notcontains $target) {
+        throw 'Expected two distinct owned drag endpoints.'
+    }
+    # Pass 1 to testwin's activation message to disable its fallback click.
+    # A refusal must end this check before any pointer movement or button input.
+    $granted = [MoonTestForeground]::Request($source, $helper.Id, 0x8060, 1)
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ($granted -and [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $source -and
+        [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+    if (!$granted -or [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $source) {
+        $reason = 'Windows did not grant foreground activation to the owned drag source.'
+        if (!$AllowBackgroundDesktop) { throw $reason }
+        $results.Add([pscustomobject]@{name=$check;skipped=$true;reason=$reason})
+        Write-Host "SKIP $check. $reason"
+        return
+    }
+    Wait-Until -Description 'owned drag source receives logical focus' -Condition {
+        [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -eq $source -and
+            (Invoke-Moon query world).focused -eq $source
+    }
+    Initialize-WorkspaceDrag
     $original = @{}
     foreach ($tile in $tiles) { $original[[long]$tile.id] = [MoonIntegrationNative]::Frame([long]$tile.id) }
     $before = @($tiles | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
