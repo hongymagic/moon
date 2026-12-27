@@ -300,7 +300,7 @@ internal static class LiveUpgrade
                         // Signing precedes file staging. A power loss in that gap
                         // may have left a new local certificate with no journal.
                         if (state == null && UpdateBuild.Protected)
-                            InstallationSecurity.RetirePreviousSigners();
+                            InstallationSecurity.RetirePreviousSigners(true);
                         goto case "live-finalize";
                     case "live-finalize":
                     case "live-reject":

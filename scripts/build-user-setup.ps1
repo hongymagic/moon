@@ -50,7 +50,11 @@ try {
     if ($parts.Count -eq 3) { $parts += 0 }
     $architecture = if ($platform.arch -eq 'arm64') { 'arm64' } else { 'x64compatible' }
     $signing = @()
-    $defines = @()
+    $updater = Join-Path $payload 'MoonUpdate.exe'
+    & (Join-Path $PSScriptRoot 'build-update-helper.ps1') -Output $updater -Architecture $platform.arch -Version $Version -Protected:$Protected | Out-Host
+    if ($Sign) { & (Join-Path $PSScriptRoot 'sign-release-file.ps1') -Path $updater | Out-Host }
+    $defines = @("/DUpdaterSHA256=$((Get-FileHash -LiteralPath $updater -Algorithm SHA256).Hash)")
+    if ($env:MOON_UPDATE_SEQUENCE) { $defines += '/DUpdatesEnabled' }
     if ($Protected) {
         $helper = Join-Path $payload 'MoonTrust.exe'
         & (Join-Path $PSScriptRoot 'build-trust-helper.ps1') -Output $helper -Binary (Join-Path $payload 'moon.exe') | Out-Host

@@ -77,13 +77,15 @@ internal static class InstallationSecurity
 
     // Once a live update is accepted or reverted, retain only the signer of
     // the active daemon. Only certificates with a matching Moon receipt qualify.
-    internal static void RetirePreviousSigners()
+    internal static void RetirePreviousSigners(bool pendingOnly = false)
     {
         using (var receipts = Registry.LocalMachine.OpenSubKey(RegistryPath, true))
         {
-            if (receipts == null) return;
+            if (receipts == null || (pendingOnly && receipts.GetValue("Pending") == null)) return;
+            string daemon = Path.Combine(InstallDirectory, "moon.exe");
+            if (pendingOnly && !File.Exists(daemon)) return;
             string keep;
-            using (var signer = new X509Certificate2(X509Certificate.CreateFromSignedFile(Path.Combine(InstallDirectory, "moon.exe"))))
+            using (var signer = new X509Certificate2(X509Certificate.CreateFromSignedFile(daemon)))
                 keep = signer.Thumbprint;
             using (var roots = new X509Store(StoreName.Root, StoreLocation.LocalMachine))
             {

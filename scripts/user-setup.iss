@@ -61,28 +61,29 @@ ReadyLabel1=Setup installs a local signing certificate so Moon can manage elevat
 #endif
 
 [Files]
+Source: "{#Payload}\MoonUpdate.exe"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef ProtectedInstall
 Source: "{#Payload}\MoonTrust.exe"; DestDir: "{app}"; Flags: ignoreversion
 #ifndef PublishSigned
 Source: "{#Payload}\moon.exe"; Flags: dontcopy
-Source: "{tmp}\moon.exe"; DestDir: "{app}"; Flags: external ignoreversion
+Source: "{tmp}\moon.exe"; DestDir: "{app}"; Flags: external ignoreversion; Check: not LiveInstall
 #else
-Source: "{#Payload}\moon.exe"; DestDir: "{app}"; Flags: ignoreversion {#SignFiles}
+Source: "{#Payload}\moon.exe"; DestDir: "{app}"; Flags: ignoreversion {#SignFiles}; Check: not LiveInstall
 #endif
 #else
-Source: "{#Payload}\moon.exe"; DestDir: "{app}"; Flags: ignoreversion {#SignFiles}
+Source: "{#Payload}\moon.exe"; DestDir: "{app}"; Flags: ignoreversion {#SignFiles}; Check: not LiveInstall
 #endif
-Source: "{#Payload}\moon-settings.exe"; DestDir: "{app}"; Flags: ignoreversion {#SignFiles}
+Source: "{#Payload}\moon-settings.exe"; DestDir: "{app}"; Flags: ignoreversion {#SignFiles}; Check: not LiveInstall
 Source: "{#Payload}\LICENSE"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#Payload}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Moon"; Filename: "{app}\moon-settings.exe"; Parameters: "--open-moon"; WorkingDir: "{app}"
+Name: "{autoprograms}\Moon"; Filename: "{app}\moon-settings.exe"; Parameters: "--open-moon"; WorkingDir: "{app}"; Check: not LiveInstall
 
 [Registry]
-Root: HKA; Subkey: "{#InstallKeyName}"; ValueType: string; ValueName: "Directory"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "{#InstallKeyName}"; ValueType: string; ValueName: "Directory"; ValueData: "{app}"; Check: not LiveInstall; Flags: uninsdeletevalue uninsdeletekeyifempty
 #ifdef ProtectedInstall
-Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Moon Window Manager"; ValueData: """{app}\moon-settings.exe"" --startup-if-enabled"
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Moon Window Manager"; ValueData: """{app}\moon-settings.exe"" --startup-if-enabled"; Check: not LiveInstall
 #else
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Moon Window Manager"; ValueData: """{app}\moon-settings.exe"" --start-moon"; Check: FirstInstall; Flags: createvalueifdoesntexist
 #endif
@@ -103,20 +104,29 @@ const
   RunName = 'Moon Window Manager';
   WebViewKey = 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
 var
-  NewInstall, AppendPath, MissingPath: Boolean;
+  NewInstall, AppendPath, MissingPath, Staged, Committed, CleanupFailed: Boolean;
+  BackupsReady, CopyStarted: Boolean;
   OperationHandle: THandle;
 #ifdef ProtectedInstall
   LegacyHandle: THandle;
-  LegacyInstall, LegacyPrepared, BackupsReady, ProvisionAttempted, CopyStarted, Committed, CleanupFailed: Boolean;
+  LegacyInstall, LegacyPrepared, ProvisionAttempted: Boolean;
 #endif
 
 function InstallReady: Boolean;
 begin
-#ifdef ProtectedInstall
   Result := not CleanupFailed;
-#else
-  Result := True;
-#endif
+end;
+
+function LiveInstall: Boolean;
+var I: Integer;
+begin
+  Result := False;
+  if IsUninstaller then Exit;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/MOONUPDATE') = 0 then begin
+      Result := True;
+      Exit;
+    end;
 end;
 
 function HasWebView: Boolean;
@@ -227,34 +237,7 @@ begin
   end;
 end;
 
-function CloseAppsMessage: String;
-begin
-  Result := '';
-  if CheckForMutexes('Local\moon-v1-' + IntToStr(DesktopSession)) or
-     ImageInUse(ExpandConstant('{app}\moon.exe')) then
-    Result := 'Choose Exit from the Moon tray menu so Moon can restore your windows, then retry.'
-  else if ImageInUse(ExpandConstant('{app}\moon-settings.exe')) then
-    Result := 'Close Moon Settings, then retry.';
-end;
-
-#ifdef ProtectedInstall
-function LegacyStateExists: Boolean;
-begin
-  { Cleanup removes the backup and receipt before deleting the durable marker. }
-  Result := FileExists(ExpandConstant('{app}\installation.json')) or
-            RegKeyExists(HKLM, 'Software\MoonWM\LegacyMigration');
-end;
-
-function ManagedBinary(Index: Integer): String;
-begin
-  case Index of
-    0: Result := 'MoonTrust.exe';
-    1: Result := 'moon.exe';
-    2: Result := 'moon-settings.exe';
-  end;
-end;
-
-function TrustOperation(const Helper, Operation: String): String;
+function HelperOperation(const Helper, Operation: String): String;
 var Code: Integer; Output: TExecOutput;
 begin
   Result := '';
@@ -272,19 +255,53 @@ begin
   if Result <> '' then Log(Result);
 end;
 
-function PrepareProtectedFiles: String;
-var I: Integer; Source, Backup, Helper: String;
+function UpdateOperation(const Operation: String): String;
 begin
-  Helper := ExpandConstant('{tmp}\MoonTrust.exe');
-  if not FileExists(Helper) then ExtractTemporaryFile('MoonTrust.exe');
-  Result := TrustOperation(Helper, 'check');
-  if Result <> '' then Exit;
-  if LegacyInstall then begin
-    Result := TrustOperation(Helper, 'legacy-check');
-    if Result <> '' then Exit;
+  Result := HelperOperation(ExpandConstant('{tmp}\MoonUpdate.exe'), Operation);
+end;
+
+function CloseAppsMessage: String;
+var I: Integer;
+begin
+  Result := '';
+  { A scheduled check exits immediately after starting Setup. }
+  for I := 1 to 20 do begin
+    if not ImageInUse(ExpandConstant('{app}\MoonUpdate.exe')) then Break;
+    Sleep(50);
   end;
+  if ImageInUse(ExpandConstant('{app}\MoonUpdate.exe')) then begin
+    Result := 'An update check is still running. Retry in a few moments.';
+    Exit;
+  end;
+  if not LiveInstall and (CheckForMutexes('Local\moon-v1-' + IntToStr(DesktopSession)) or
+     ImageInUse(ExpandConstant('{app}\moon.exe')) or
+     ImageInUse(ExpandConstant('{app}\.moon-previous\moon.exe'))) then
+    Result := 'Choose Exit from the Moon tray menu so Moon can restore your windows, then retry.'
+  else if ImageInUse(ExpandConstant('{app}\moon-settings.exe')) then
+    Result := 'Close Moon Settings, then retry.';
+end;
+
+function ManagedBinary(Index: Integer): String;
+begin
+  Result := '';
+  case Index of
+    0: Result := 'MoonUpdate.exe';
+#ifdef ProtectedInstall
+    1: Result := 'MoonTrust.exe';
+#endif
+    { Live upgrades have a separate durable transaction for the applications. }
+    2: if not LiveInstall then Result := 'moon.exe';
+    3: if not LiveInstall then Result := 'moon-settings.exe';
+  end;
+end;
+
+function BackUpBinaries: String;
+var I: Integer; Source, Backup: String;
+begin
+  Result := '';
   if not NewInstall and not BackupsReady then begin
-    for I := 0 to 2 do begin
+    for I := 0 to 3 do begin
+      if ManagedBinary(I) = '' then Continue;
       Source := AddBackslash(ExpandConstant('{app}')) + ManagedBinary(I);
       Backup := AddBackslash(ExpandConstant('{tmp}')) + ManagedBinary(I) + '.previous';
       if FileExists(Source) and not CopyFile(Source, Backup, False) then begin
@@ -294,14 +311,35 @@ begin
     end;
     BackupsReady := True;
   end;
+end;
+
+#ifdef ProtectedInstall
+function LegacyStateExists: Boolean;
+begin
+  { Cleanup removes the backup and receipt before deleting the durable marker. }
+  Result := FileExists(ExpandConstant('{app}\installation.json')) or
+            RegKeyExists(HKLM, 'Software\MoonWM\LegacyMigration');
+end;
+
+function PrepareProtectedFiles: String;
+var Helper: String;
+begin
+  Helper := ExpandConstant('{tmp}\MoonTrust.exe');
+  if not FileExists(Helper) then ExtractTemporaryFile('MoonTrust.exe');
+  Result := HelperOperation(Helper, 'check');
+  if Result <> '' then Exit;
+  if LegacyInstall then begin
+    Result := HelperOperation(Helper, 'legacy-check');
+    if Result <> '' then Exit;
+  end;
   { Check Windows trust before replacing a working installation. A retry always
     starts from the original bundle even if local signing was interrupted. }
   ExtractTemporaryFile('moon.exe');
 #ifdef PublishSigned
-  Result := TrustOperation(Helper, 'verify-publisher');
+  Result := HelperOperation(Helper, 'verify-publisher');
 #else
   ProvisionAttempted := True;
-  Result := TrustOperation(Helper, 'stage');
+  Result := HelperOperation(Helper, 'stage');
 #endif
 end;
 
@@ -353,7 +391,11 @@ begin
     Exit;
   end;
   LegacyInstall := LegacyStateExists;
-  if ConflictingUserInstall then begin
+  if LegacyInstall and LiveInstall then begin
+    Result := 'Upgrade the legacy installation interactively first.';
+    Exit;
+  end;
+  if not LiveInstall and ConflictingUserInstall then begin
     Result := 'Moon is already installed for an individual account. Uninstall that edition from its account in Settings > Apps > Installed apps before installing for this PC.';
     Exit;
   end;
@@ -363,13 +405,25 @@ begin
     Exit;
   end;
 #endif
-  Result := CloseAppsMessage;
-  if Result <> '' then Exit;
   NewInstall := not RegQueryStringValue(HKA, InstallKey, 'Directory', PreviousDir);
   if not NewInstall and (CompareText(PreviousDir, ExpandConstant('{app}')) <> 0) then begin
     Result := 'Use the existing Moon installation directory to update Moon.';
     Exit;
   end;
+  if LiveInstall and (NewInstall or not WizardSilent) then begin
+    Result := 'An automatic update requires a registered installation and silent setup.';
+    Exit;
+  end;
+  if not FileExists(ExpandConstant('{tmp}\MoonUpdate.exe')) then ExtractTemporaryFile('MoonUpdate.exe');
+  if not NewInstall then begin
+    Result := UpdateOperation('live-recover');
+    if Result <> '' then Exit;
+    if LiveInstall then Result := UpdateOperation('live-check')
+    else Result := UpdateOperation('live-manual');
+    if Result <> '' then Exit;
+  end;
+  Result := CloseAppsMessage;
+  if Result <> '' then Exit;
 #ifdef ProtectedInstall
   if NewInstall and ((DirExists(ExpandConstant('{app}')) and not LegacyInstall) or FileExists(ExpandConstant('{autoprograms}\Moon.lnk'))) and
      not (RegQueryStringValue(HKLM, InstallKey, 'PreparingDirectory', PreparingDir) and
@@ -377,29 +431,42 @@ begin
     Result := 'The Moon folder in Program Files or the all-users Moon shortcut already exists. Check which installation owns it before retrying.';
     Exit;
   end;
-  if RegQueryStringValue(HKA, RunKey, RunName, Current) and
+  if not LiveInstall and RegQueryStringValue(HKA, RunKey, RunName, Current) and
      (CompareText(Current, '"' + ExpandConstant('{app}\moon-settings.exe') + '" --startup-if-enabled') <> 0) then begin
     Result := 'Another command already uses the Moon Window Manager sign-in entry. Resolve that entry in Windows before retrying.';
     Exit;
   end;
 #else
-  if NewInstall and (FileExists(ExpandConstant('{app}\moon.exe')) or
+  if NewInstall and (FileExists(ExpandConstant('{app}\MoonUpdate.exe')) or
+     FileExists(ExpandConstant('{app}\moon.exe')) or
      FileExists(ExpandConstant('{app}\moon-settings.exe')) or FileExists(ExpandConstant('{autoprograms}\Moon.lnk'))) then begin
     Result := 'A Moon executable or Start menu shortcut already occupies this location. Move the existing copy before installing.';
     Exit;
   end;
 #endif
-  Current := '';
-  MissingPath := not RegValueExists(HKA, EnvironmentKeyName, 'Path');
-  if not MissingPath and not RegQueryStringValue(HKA, EnvironmentKeyName, 'Path', Current) then begin
-    Result := 'Windows could not read PATH.';
-    Exit;
+  if not LiveInstall then begin
+    Current := '';
+    MissingPath := not RegValueExists(HKA, EnvironmentKeyName, 'Path');
+    if not MissingPath and not RegQueryStringValue(HKA, EnvironmentKeyName, 'Path', Current) then begin
+      Result := 'Windows could not read PATH.';
+      Exit;
+    end;
+    AppendPath := PathIndex(StringSplit(Current, [';'], stAll)) < 0;
   end;
-  AppendPath := PathIndex(StringSplit(Current, [';'], stAll)) < 0;
-  Result := '';
+  Result := BackUpBinaries;
+  if Result <> '' then Exit;
 #ifdef ProtectedInstall
   Result := PrepareProtectedFiles;
+  if Result <> '' then Exit;
 #endif
+  if LiveInstall then begin
+#ifndef ProtectedInstall
+    ExtractTemporaryFile('moon.exe');
+#endif
+    ExtractTemporaryFile('moon-settings.exe');
+    Staged := True;
+    Result := UpdateOperation('live-prepare');
+  end;
 end;
 
 function InitializeUninstall: Boolean;
@@ -416,14 +483,14 @@ begin
     SuppressibleMsgBox(Message, mbInformation, MB_OK, IDOK);
 end;
 
-#ifdef ProtectedInstall
 procedure CurStepChanged(Step: TSetupStep);
 var Error: String;
 begin
   if Step = ssInstall then begin
+#ifdef ProtectedInstall
     if LegacyInstall then begin
       LegacyPrepared := True;
-      Error := TrustOperation(ExpandConstant('{tmp}\MoonTrust.exe'), 'legacy-prepare');
+      Error := HelperOperation(ExpandConstant('{tmp}\MoonTrust.exe'), 'legacy-prepare');
       if Error = '' then Error := CloseAppsMessage;
       if Error <> '' then begin
         SuppressibleMsgBox(Error, mbError, MB_OK, IDOK);
@@ -434,16 +501,32 @@ begin
       SuppressibleMsgBox('Windows could not record the pending Moon installation. Check access to the machine registry and retry.', mbError, MB_OK, IDOK);
       Abort;
     end;
+#endif
     CopyStarted := True;
   end;
   if Step <> ssPostInstall then Exit;
-  { Inno has committed the new applications and uninstaller. Never roll them back
-    because retiring a previous certificate needs another attempt. }
+  { The pinned helpers now match Inno's committed uninstall log. Application
+    activation may still roll back independently, without losing task recovery. }
   Committed := True;
-  RegDeleteValue(HKLM, InstallKey, 'PreparingDirectory');
-  Error := TrustOperation(ExpandConstant('{tmp}\MoonTrust.exe'), 'commit');
-  if (Error = '') and LegacyInstall then
-    Error := TrustOperation(ExpandConstant('{tmp}\MoonTrust.exe'), 'legacy-commit');
+  if LiveInstall then begin
+    Error := UpdateOperation('live-activate');
+#ifdef ProtectedInstall
+    if Error = '' then Error := HelperOperation(ExpandConstant('{tmp}\MoonTrust.exe'), 'commit-live');
+#endif
+    if Error = '' then Error := UpdateOperation('live-commit');
+    if Error <> '' then UpdateOperation('live-recover');
+  end else begin
+    Error := UpdateOperation('live-reset');
+#ifdef ProtectedInstall
+    RegDeleteValue(HKLM, InstallKey, 'PreparingDirectory');
+    if Error = '' then Error := HelperOperation(ExpandConstant('{tmp}\MoonTrust.exe'), 'commit');
+    if (Error = '') and LegacyInstall then
+      Error := HelperOperation(ExpandConstant('{tmp}\MoonTrust.exe'), 'legacy-commit');
+#endif
+#ifdef UpdatesEnabled
+    if Error = '' then Error := UpdateOperation('register');
+#endif
+  end;
   CleanupFailed := Error <> '';
   if CleanupFailed then
     SuppressibleMsgBox('Moon is installed. Run Setup again to finish the upgrade.' + #13#10 + Error, mbError, MB_OK, IDOK);
@@ -454,32 +537,39 @@ begin
   if CleanupFailed then Result := 1 else Result := 0;
 end;
 
-procedure RollbackProtectedInstall;
-var I: Integer; Source, Dest, Error: String;
+procedure RollbackInstall;
+var I: Integer; Source, Dest: String;
+#ifdef ProtectedInstall
+    Error: String;
+#endif
 begin
   if Committed then Exit;
   if BackupsReady and CopyStarted then begin
-    for I := 0 to 2 do begin
+    for I := 0 to 3 do begin
+      if ManagedBinary(I) = '' then Continue;
       Source := AddBackslash(ExpandConstant('{tmp}')) + ManagedBinary(I) + '.previous';
       Dest := AddBackslash(ExpandConstant('{app}')) + ManagedBinary(I);
       if FileExists(Source) and not CopyFile(Source, Dest, False) then
         SuppressibleMsgBox('Windows could not restore ' + Dest + '. Run Moon Setup again to repair it.', mbError, MB_OK, IDOK);
     end;
   end;
+#ifdef ProtectedInstall
   if LegacyPrepared then begin
-    Error := TrustOperation(ExpandConstant('{tmp}\MoonTrust.exe'), 'legacy-rollback');
+    Error := HelperOperation(ExpandConstant('{tmp}\MoonTrust.exe'), 'legacy-rollback');
     if Error <> '' then SuppressibleMsgBox(Error, mbError, MB_OK, IDOK);
   end;
   if ProvisionAttempted then begin
-    Error := TrustOperation(ExpandConstant('{tmp}\MoonTrust.exe'), 'rollback');
+    Error := HelperOperation(ExpandConstant('{tmp}\MoonTrust.exe'), 'rollback');
     if Error <> '' then SuppressibleMsgBox(Error, mbError, MB_OK, IDOK);
   end;
   if NewInstall and CopyStarted and (LegacyInstall or not DirExists(ExpandConstant('{app}'))) and not FileExists(ExpandConstant('{autoprograms}\Moon.lnk')) then begin
     RegDeleteValue(HKLM, InstallKey, 'PreparingDirectory');
     RegDeleteKeyIfEmpty(HKLM, InstallKey);
   end;
+#endif
 end;
 
+#ifdef ProtectedInstall
 procedure ReleaseProtectedOperation;
 begin
   if LegacyHandle <> 0 then begin
@@ -493,15 +583,23 @@ begin
   end;
 end;
 
+#endif
+
 procedure DeinitializeSetup;
 begin
+  if Staged and not Committed then UpdateOperation('live-recover');
   try
-    RollbackProtectedInstall;
+    RollbackInstall;
   finally
+#ifdef ProtectedInstall
     ReleaseProtectedOperation;
+#else
+    if OperationHandle <> 0 then CloseOperationHandle(OperationHandle);
+#endif
   end;
 end;
 
+#ifdef ProtectedInstall
 procedure DeinitializeUninstall;
 begin
   ReleaseProtectedOperation;
@@ -511,32 +609,55 @@ end;
 function RegGetValue(Root: NativeInt; Key, Name: String; Flags: LongWord; var Kind: LongWord; Data, Size: NativeInt): LongInt;
   external 'RegGetValueW@advapi32.dll stdcall';
 
+function RemovalHelper(const Name, Digest: String): String;
+var Hash: String;
+begin
+  { Execute only installer-pinned bytes from the uninstaller's private directory. }
+  Result := AddBackslash(ExpandConstant('{tmp}')) + Name;
+  Hash := '';
+  try
+    if CopyFile(AddBackslash(ExpandConstant('{app}')) + Name, Result, True) then Hash := GetSHA256OfFile(Result);
+  except
+    Log(GetExceptionMessage);
+  end;
+  if CompareText(Hash, Digest) <> 0 then begin
+    SuppressibleMsgBox('The Moon removal helper is missing or has changed. Run Moon Setup to repair the installation, then uninstall again.', mbError, MB_OK, IDOK);
+    Abort;
+  end;
+end;
+
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var Value, Updated: String; Parts: TArrayOfString; Added, Created, Kind: LongWord; I, Index: Integer;
 begin
   if Step <> usUninstall then Exit;
+  RemovalHelper('MoonUpdate.exe', '{#UpdaterSHA256}');
 #ifdef ProtectedInstall
-  { Run the installer-pinned bytes from the uninstaller's private directory.
-    A damaged installation must never supply the code that runs elevated. }
-  Updated := ExpandConstant('{tmp}\MoonTrust.exe');
-  Value := '';
-  try
-    if CopyFile(ExpandConstant('{app}\MoonTrust.exe'), Updated, True) then Value := GetSHA256OfFile(Updated);
-  except
-    Log(GetExceptionMessage);
-  end;
-  if CompareText(Value, '{#HelperSHA256}') <> 0 then begin
-    SuppressibleMsgBox('The Moon removal helper is missing or has changed. Run Moon Setup to repair the installation, then uninstall again.', mbError, MB_OK, IDOK);
-    Abort;
-  end;
+  Updated := RemovalHelper('MoonTrust.exe', '{#HelperSHA256}');
   if LegacyStateExists then begin
-    Value := TrustOperation(Updated, 'legacy-commit');
+    Value := HelperOperation(Updated, 'legacy-commit');
     if Value <> '' then begin
       SuppressibleMsgBox(Value, mbError, MB_OK, IDOK);
       Abort;
     end;
   end;
-  Value := TrustOperation(Updated, 'remove');
+  Value := HelperOperation(Updated, 'check-removal');
+  if Value <> '' then begin
+    SuppressibleMsgBox(Value, mbError, MB_OK, IDOK);
+    Abort;
+  end;
+#endif
+#ifdef UpdatesEnabled
+  Value := UpdateOperation('unregister');
+#else
+  Value := '';
+#endif
+  if Value = '' then Value := UpdateOperation('live-remove');
+  if Value <> '' then begin
+    SuppressibleMsgBox(Value, mbError, MB_OK, IDOK);
+    Abort;
+  end;
+#ifdef ProtectedInstall
+  Value := HelperOperation(Updated, 'remove');
   if Value <> '' then begin
     SuppressibleMsgBox(Value, mbError, MB_OK, IDOK);
     Abort;
