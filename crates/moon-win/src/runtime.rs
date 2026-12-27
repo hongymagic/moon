@@ -627,6 +627,93 @@ pub fn session_id() -> Result<u32> {
     Ok(session)
 }
 
+/// Time since the last input on this session. The Win32 tick stored by
+/// GetLastInputInfo is 32 bits and can go backwards, including injected input.
+/// Treat ambiguous ticks and query failures as activity.
+pub fn input_idle_for(duration: std::time::Duration) -> bool {
+    use windows::Win32::{
+        System::SystemInformation::GetTickCount64,
+        UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+    };
+    let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        return false;
+    }
+    let elapsed = (unsafe { GetTickCount64() } as u32).wrapping_sub(info.dwTime);
+    elapsed <= i32::MAX as u32 && std::time::Duration::from_millis(elapsed.into()) >= duration
+}
+
+/// One attempt, one session-local signal. This is an acknowledgement, never
+/// permission to replace files or select an executable. The successor also
+/// needs a committed journal naming its PID after its parent has exited.
+pub struct UpdateReady {
+    handle: HANDLE,
+    id: u128,
+}
+
+impl UpdateReady {
+    fn name(id: u128) -> Vec<u16> {
+        wide(std::ffi::OsStr::new(&format!(r"Local\moon-ready-{id:032x}")))
+    }
+
+    pub fn create() -> Result<Self> {
+        use windows::Win32::System::Threading::CreateEventW;
+        let id = windows::core::GUID::new()?.to_u128();
+        let name = Self::name(id);
+        let handle = unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr()))? };
+        let event = Self { handle, id };
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return Err(windows::core::Error::new(
+                ERROR_ALREADY_EXISTS.to_hresult(),
+                "Moon update signal already exists",
+            ));
+        }
+        Ok(event)
+    }
+
+    pub fn id(&self) -> u128 {
+        self.id
+    }
+
+    pub fn signal(id: u128) -> Result<()> {
+        use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+        let name = Self::name(id);
+        let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr()))? };
+        let event = Self { handle, id };
+        unsafe { SetEvent(event.handle) }
+    }
+
+    pub fn signaled(&self) -> Result<bool> {
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        match unsafe { WaitForSingleObject(self.handle, 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(windows::core::Error::from_thread()),
+        }
+    }
+}
+
+impl Drop for UpdateReady {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+#[test]
+fn update_ready_signals_are_isolated_and_expire_with_the_owner() {
+    let a = UpdateReady::create().unwrap();
+    let b = UpdateReady::create().unwrap();
+    let old_id = a.id();
+    assert!(!a.signaled().unwrap());
+    UpdateReady::signal(old_id).unwrap();
+    assert!(a.signaled().unwrap());
+    assert!(!b.signaled().unwrap());
+    drop(a);
+    assert!(UpdateReady::signal(old_id).is_err());
+}
+
 pub struct Instance(HANDLE);
 impl Instance {
     pub fn acquire() -> Result<Self> {
