@@ -81,7 +81,10 @@ function Test-WorkspaceTools {
     }
     if (($report | ConvertTo-Json -Depth 16) -match 'MoonTestWindow|moon test window|testwin|config with spaces') { throw 'Report leaked helper metadata.' }
     $live = Invoke-Moon explain
-    if (@($live.windows | Where-Object { $_.app -ieq 'testwin' -and $_.placement.workspace_source -eq 'active-workspace' }).Count -ne 4) {
+    # The first admission seeds app history even within one discovery pass.
+    $sources = @($live.windows | Where-Object { $_.app -ieq 'testwin' -and $_.placement.initial_workspace -eq 1 } |
+        ForEach-Object { $_.placement.workspace_source } | Sort-Object)
+    if (($sources -join ',') -ne 'active-workspace,app-history,app-history,app-history') {
         throw 'Live explanation is missing the workspace placement source.'
     }
     Record-Pass 'redacted report and live placement explanation for all owned windows'
