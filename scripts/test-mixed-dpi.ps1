@@ -8,6 +8,25 @@ function Assert-SwappedDpi([long]$Source,[long]$Target,[int]$SourceDpi,[int]$Tar
     }
 }
 
+function Test-MonitorTransfer([long]$Window, $From, $To) {
+    $direction = if ($From.bounds.x + $From.bounds.width -le $To.bounds.x) { 'right' }
+        elseif ($To.bounds.x + $To.bounds.width -le $From.bounds.x) { 'left' }
+        elseif ($From.bounds.y -lt $To.bounds.y) { 'down' } else { 'up' }
+    Focus-EffectWindow $Window
+    $null = Invoke-Moon move-to-monitor $direction
+    Wait-WorkspaceLayout
+    $area = $To.work_area
+    $cursor = [MoonWorkspaceDrag]::Cursor()
+    $monitor = (Invoke-Moon query world).active_monitor
+    if ($monitor -ne $To.id -or [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $Window -or
+        [MoonIntegrationNative]::GetDpiForWindow([IntPtr]$Window) -ne [int]($To.scale * 96) -or
+        $cursor.X -ne $area.x + [Math]::Floor($area.width / 2) -or
+        $cursor.Y -ne $area.y + [Math]::Floor($area.height / 2)) {
+        throw "Monitor transfer $direction lost the expected display, cursor center, DPI or focus."
+    }
+    Record-Pass "move-to-monitor $direction preserves focus and centers the pointer in physical pixels"
+}
+
 function Test-MixedDpi {
     Wait-WorkspaceLayout
     $monitors = @(Invoke-Moon query monitors | Sort-Object scale)
@@ -66,6 +85,12 @@ function Test-MixedDpi {
     })
     Test-WorkspaceDrop $ids[3] $ids[0] 'bottom'
     Record-Pass 'cross-display split preview, native frames, stale edit rejection and Undo'
-    Test-WorkspaceDrag $ids[2] $ids[1]
-    Test-WorkspaceDrag $ids[1] $ids[2]
+    # A title-bar grab is near the left edge of the source. Aim at the
+    # leftmost low-DPI tile so the high-DPI frame can cross the seam.
+    $left = Invoke-Moon query windows | Where-Object { $_.id -in $ids[2..3] } |
+        Sort-Object { $_.rect.x } | Select-Object -First 1
+    Test-WorkspaceDrag $left.id $ids[1]
+    Test-WorkspaceDrag $ids[1] $left.id
+    Test-MonitorTransfer $left.id $low $high
+    Test-MonitorTransfer $left.id $high $low
 }

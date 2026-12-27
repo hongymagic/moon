@@ -63,6 +63,10 @@ public static class MoonWorkspaceDrag {
     [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr h,uint msg,IntPtr wp,IntPtr lp,uint flags,uint ms,out UIntPtr result);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,IntPtr unused);
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread,ref Gui info);
+    [DllImport("user32.dll")] static extern int GetWindowRgn(IntPtr window,IntPtr region);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int l,int t,int r,int b);
+    [DllImport("gdi32.dll")] static extern bool PtInRegion(IntPtr region,int x,int y);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string name,string title);
     [DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint action,uint arg,out int value,uint flags);
     [DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint action,uint arg,IntPtr unused,uint flags);
@@ -97,6 +101,15 @@ public static class MoonWorkspaceDrag {
         uint thread=GetWindowThreadProcessId(hwnd,IntPtr.Zero);
         var info=new Gui {size=Marshal.SizeOf(typeof(Gui))};
         return thread!=0 && GetGUIThreadInfo(thread,ref info) && (info.flags&2)!=0 && info.move==hwnd;
+    }
+    public static bool OutlineWidth(IntPtr window,int height,int dpi) {
+        var region=CreateRectRgn(0,0,0,0);
+        if(region==IntPtr.Zero) throw new Exception("Cannot allocate the region probe.");
+        try {
+            int width=(4*dpi+48)/96; // The native outline is four logical pixels.
+            return GetWindowRgn(window,region)!=0 && PtInRegion(region,width-1,height/2) &&
+                !PtInRegion(region,width,height/2);
+        } finally { DeleteObject(region); }
     }
 }
 '@
@@ -149,6 +162,8 @@ public static class MoonWorkspaceDrag {
                 $outline = [MoonWorkspaceDrag]::FindWindow('moon.drop-preview', $null)
                 $outline -ne [IntPtr]::Zero -and [MoonIntegrationNative]::Owner($outline.ToInt64()) -eq $ownedDaemon -and
                     [MoonIntegrationNative]::IsWindowVisible($outline) -and
+                    (!$MixedDpiOnly -or ([MoonIntegrationNative]::GetDpiForWindow($outline) -eq $targetDpi -and
+                        [MoonWorkspaceDrag]::OutlineWidth($outline, ($to.Bottom-$to.Top), $targetDpi))) -and
                     (Test-EffectFrame ([MoonIntegrationNative]::Frame($outline.ToInt64())) $to)
             }
             if ([MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $source -or
@@ -178,6 +193,17 @@ public static class MoonWorkspaceDrag {
         }
         if ($MixedDpiOnly) { $check = "$check ($sourceDpi to $targetDpi DPI)" }
         Record-Pass $check
+    } catch {
+        if ($MixedDpiOnly) {
+            foreach ($id in $source,$target) {
+                Assert-HelperIdentity $id
+                $native = [MoonIntegrationNative]::Frame($id)
+                $outer = [MoonIntegrationNative]::Outer($id)
+                $data = @{ before=$original[$id]; after=$native; outer=$outer; dpi=[MoonIntegrationNative]::GetDpiForWindow([IntPtr]$id) }
+                Write-Host ($data | ConvertTo-Json -Compress)
+            }
+        }
+        throw
     } finally {
         try { [MoonWorkspaceDrag]::Move($saved.X, $saved.Y) }
         finally { if (!$full) { [MoonWorkspaceDrag]::FullDrag = $false } }

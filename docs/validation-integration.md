@@ -229,8 +229,10 @@ The job removes the device and driver after the test.
 Read `mixed-dpi-results.json` in `mixed-dpi-x64-results` and
 `mixed-dpi-arm64-results`. Windows must expose two different effective scales.
 The fixture verifies the actual window DPI, centered width, split preview and
-both directions of a title-bar drag. It checks the outline before release, both
-swapped frames, the untouched siblings and Undo. On exit all four windows must
+both directions of a title-bar drag. It measures the outline thickness before
+release, both swapped frames, the untouched siblings and Undo. It also moves
+a focused window between monitors and checks the pointer position in physical
+pixels on each. On exit all four windows must
 recover their original DPI, visibility and bounds within one physical pixel,
 with no journal left behind. This exercises Windows display topology and DWM
 with a virtual second monitor. Physical panel and cable behavior requires
