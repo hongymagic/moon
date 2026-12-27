@@ -545,7 +545,9 @@ impl World {
         let mut pin = false;
         for RuleCommand { number, mut command } in commands {
             if command == Command::Pin {
-                if app_dialog {
+                // An admission rule runs only once. Pause and a game covering
+                // the display suppress effects without discarding its choice.
+                if !self.layout_eligible(&self.windows[&id]) {
                     continue;
                 }
                 pin = true;
@@ -571,9 +573,8 @@ impl World {
         }
         // Admission shares the normal move and toggle implementations. Discard
         // transient manual marks from those calls and record the actual result.
-        pin &= self.can_pin(id);
         let window = self.windows.get_mut(&id).expect("ignore rules return before admission");
-        window.pinned = pin;
+        window.pinned = pin && !window.fullscreen;
         placement.initial_workspace = Some(window.workspace.index() + 1);
         placement.initial_floating = Some(window.floating);
         window.placement = placement;
@@ -853,14 +854,18 @@ impl World {
     pub fn can_stash(&self, id: WindowId) -> bool {
         self.can_manage(id) && !self.windows[&id].pinned
     }
+    fn layout_eligible(&self, window: &WindowState) -> bool {
+        !window.app_dialog
+            && !window.fullscreen
+            && !self.is_native_presenter(window.info.id)
+            && !self.games.sessions.contains_key(&window.info.id)
+    }
     fn can_manage(&self, id: WindowId) -> bool {
         !self.paused
             && self.windows.get(&id).is_some_and(|window| {
                 !window.suspended
-                    && !window.app_dialog
-                    && !window.fullscreen
-                    && !self.is_native_presenter(id)
-                    && !self.game_protected(id)
+                    && self.layout_eligible(window)
+                    && !self.games.covers(self.workspaces[window.workspace.index()].monitor)
             })
     }
     fn layout_tree<'a>(&self, workspace: &'a Workspace) -> std::borrow::Cow<'a, Tree> {
@@ -1835,6 +1840,70 @@ mod tests {
         let reloaded: World = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
         assert_eq!(reloaded.plan(), w.plan());
         assert!(reloaded.windows[&id].pinned);
+    }
+
+    #[test]
+    fn pin_rules_survive_paused_effects_without_pinning_a_presenter_or_game() {
+        let config = Config::load(
+            r#"
+[[rules]]
+matches = [{class={equals="Test"}}]
+commands = ["pin"]
+"#,
+        )
+        .unwrap();
+        let mut w = World::new(config, vec![monitor(1, 0)]).unwrap();
+        apply(&mut w, Event::Command(Command::Pause));
+        apply(&mut w, Event::WindowAdded(window(1)));
+        assert!(w.plan().placements.is_empty());
+        assert!(!w.can_pin(WindowId(1)));
+        apply(&mut w, Event::Command(Command::Pause));
+        apply(&mut w, Event::Command(Command::Workspace("2".into())));
+        assert!(w.windows[&WindowId(1)].pinned);
+        assert!(w.plan().placements[0].visible);
+
+        let game = WindowId(3);
+        let presenter = WindowId(4);
+        let mut games = crate::gaming::Games::default();
+        games.sessions.insert(
+            game,
+            crate::gaming::Game {
+                process: "game".into(),
+                process_id: 3,
+                process_birth: 1,
+                monitor: MonitorId(1),
+                presenting: true,
+                source: crate::gaming::GameSource::Manual,
+                windows_attribution: None,
+            },
+        );
+        apply(
+            &mut w,
+            Event::NativeFullscreen {
+                foreground: Some((presenter, MonitorId(1))),
+                presenters: Default::default(),
+                games,
+            },
+        );
+        for n in [2, 3, 4] {
+            apply(&mut w, Event::WindowAdded(window(n)));
+            assert!(!w.can_pin(WindowId(n)));
+        }
+        assert!(w.plan().placements.is_empty());
+        apply(
+            &mut w,
+            Event::NativeFullscreen {
+                foreground: None,
+                presenters: Default::default(),
+                games: Default::default(),
+            },
+        );
+        assert!(w.windows[&WindowId(2)].pinned);
+        for id in [game, presenter] {
+            let window = &w.windows[&id];
+            assert!(!window.pinned && !window.floating);
+            assert_eq!(window.placement.mode_source, ModeSource::Tiled);
+        }
     }
 
     #[test]
