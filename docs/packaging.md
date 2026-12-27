@@ -16,6 +16,10 @@ A completed release is skipped on
 reruns. If CI finishes out of merge order, the newest released commit on
 `main` retains GitHub's **Latest** designation.
 
+The release also publishes a [signed automatic update feed](automatic-updates.md).
+Configure the main-only signing environment before shipping the first enabled
+release. Local packages omit the update schedule by default.
+
 ## Per-user installer
 
 `scripts/build-user-setup.ps1` builds the optional `-user-setup.exe` with Inno Setup

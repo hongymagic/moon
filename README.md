@@ -8,7 +8,7 @@ Moon is a tiling window manager for Windows 11. It arranges your windows as you 
 
 Choose the installer that matches **System type** under **Settings → System → About**. [Download x64](https://moon.hongy.dev/download) · [Download Arm64](https://moon.hongy.dev/download?arch=arm64)
 
-1. Exit any other tiling window manager. To update Moon, choose **Exit** in its tray menu and close Moon Settings. For the older Program Files edition, run the installer from the Windows account that installed Moon. [Updates and edition changes](docs/installation.md#existing-installations)
+1. Exit any other tiling window manager. For the first upgrade from a release without automatic updates, choose **Exit** in the tray menu and close Moon Settings. For the older Program Files edition, run the installer from the Windows account that installed Moon. [Updates and edition changes](docs/installation.md#existing-installations)
 2. Open the setup EXE, approve the Windows prompt and choose **Install**. The native installer places the UIAccess window manager in Program Files. Moon Settings runs with ordinary permissions.
 3. Choose **Open Moon** when setup finishes. You can also open **Moon** from Start. To start the Program Files edition automatically when you sign in, enable that option under **General** in Moon Settings.
 
@@ -130,7 +130,9 @@ inner = 12
 
 Run `moon config validate` to check the file. See the [configuration reference](docs/config-reference.md), [themes and workspace setups](docs/desktop-library.md), and [CLI and IPC example](examples/README.md).
 
-To update, run the newer setup EXE for your edition. To remove Moon, open **Settings → Apps → Installed apps → Moon → Uninstall**. Choosing **Exit** from Moon's tray menu restores managed windows to their original positions. Minimized windows stay minimized, and apps that hid their own windows keep them hidden. Removal keeps your personal configuration.
+Installed releases [update automatically](docs/installation.md#automatic-updates), even if you leave Moon running. Moon switches to the new version during a quiet moment and keeps your workspaces and window layout.
+
+To remove Moon, open **Settings → Apps → Installed apps → Moon → Uninstall**. Choosing **Exit** from Moon's tray menu restores managed windows to their original positions. Minimized windows stay minimized, and apps that hid their own windows keep them hidden. Removal keeps your personal configuration.
 
 ## Diagnose a misplaced window
 
