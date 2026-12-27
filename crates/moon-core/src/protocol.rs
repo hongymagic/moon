@@ -33,6 +33,14 @@ pub enum RequestAction {
         target: WindowTarget,
         action: crate::command::WindowAction,
     },
+    TileDrop {
+        generation: String,
+        revision: String,
+        source: WindowTarget,
+        target: WindowTarget,
+        zone: crate::world::DropZone,
+        preview: bool,
+    },
     Undo {
         generation: String,
         revision: String,
@@ -141,10 +149,11 @@ impl Request {
                 Some("window") => {
                     &["version", "id", "method", "generation", "revision", "target", "action"]
                 }
+                Some("tile-drop") => &["version", "id", "method", "generation", "revision", "source", "target", "zone", "preview"],
                 Some("undo") => &["version", "id", "method", "generation", "revision"],
                 Some("control") => &["version", "id", "method", "generation", "revision", "action"],
                 _ => return Err(
-                    "method must be query, command, subscribe, lifecycle, window, undo or control"
+                    "method must be query, command, subscribe, lifecycle, window, tile-drop, undo or control"
                         .into(),
                 ),
             };
@@ -184,6 +193,12 @@ impl Request {
             return Err("request must contain 1–128 commands".into());
         }
         match &request.action {
+            RequestAction::TileDrop { generation, revision, source, target, .. } => {
+                validate_guard(generation, revision)?;
+                if source.numbers()?.0 == target.numbers()?.0 {
+                    return Err("Choose two different tiles".into());
+                }
+            }
             RequestAction::Window { generation, revision, target, action } => {
                 validate_guard(generation, revision)?;
                 target.numbers()?;
@@ -240,6 +255,30 @@ pub fn schema() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tile_drops_require_distinct_identities_and_explicit_intent() {
+        use serde_json::json;
+        let request = json!({
+            "version":1,"id":"settings","method":"tile-drop","generation":"1:10","revision":"2",
+            "source":{"id":"21","process_id":"2","process_birth":"555"},
+            "target":{"id":"22","process_id":"2","process_birth":"555"},
+            "zone":"center","preview":true
+        });
+        assert!(Request::parse(&request.to_string()).is_ok());
+        for (field, value) in [
+            ("zone", json!("other")),
+            ("preview", json!(null)),
+            ("revision", json!("02")),
+            ("generation", json!("1:0")),
+            ("target", request["source"].clone()),
+            ("source", json!({"id":"7","process_id":"2","process_birth":"0"})),
+            ("extra", json!(true)),
+        ] {
+            let mut malformed = request.clone();
+            malformed[field] = value;
+            assert!(Request::parse(&malformed.to_string()).is_err(), "{field}");
+        }
+    }
     #[test]
     fn validates_envelope() {
         assert!(Request::parse(r#"{"version":1,"id":1,"method":"query"}"#).is_ok());

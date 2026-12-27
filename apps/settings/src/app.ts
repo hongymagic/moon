@@ -1284,6 +1284,7 @@ type DesktopWindow = {
     floating: boolean;
     fullscreen: boolean;
     suspended: boolean;
+    can_drop?: boolean;
   };
   rules: {
     index: number;
@@ -1319,7 +1320,17 @@ type Desktop = {
   }[];
   windows: DesktopWindow[];
 };
+const dropZones = [
+  ["center", "Swap with"],
+  ["left", "Left of"],
+  ["right", "Right of"],
+  ["top", "Above"],
+  ["bottom", "Below"],
+] as const;
+type DropZone = (typeof dropZones)[number][0];
+type TileDrop = { type: "tile-drop"; target: DesktopWindow; zone: DropZone };
 type WindowAction =
+  | TileDrop
   | { type: "focus" | "float" | "tile" }
   | { type: "move-to-workspace"; workspace: string; follow: boolean };
 const windowTarget = (window: DesktopWindow) => ({
@@ -1339,6 +1350,107 @@ let previewFrame = 0;
 let previewObserver: ResizeObserver | undefined;
 let previewEpoch = 0;
 let previewsRequested = false;
+function canDrop(window: DesktopWindow): boolean {
+  const { can_drop, floating, fullscreen, suspended } = window.state;
+  return !!can_drop && !floating && !fullscreen && !suspended;
+}
+function dropTile(
+  snapshot: Desktop,
+  source: DesktopWindow,
+  action: TileDrop,
+  preview: boolean,
+) {
+  return request<{ rect: DesktopWindow["rect"] }>("tile-drop", {
+    generation: snapshot.generation,
+    revision: snapshot.revision,
+    source: windowTarget(source),
+    target: windowTarget(action.target),
+    zone: action.zone,
+    preview,
+  });
+}
+function positionTile(
+  slot: HTMLElement,
+  rect: DesktopWindow["rect"],
+  bounds: DesktopWindow["rect"],
+): void {
+  const width = Math.max(1, bounds.width);
+  const height = Math.max(1, bounds.height);
+  slot.style.left = `${Math.max(0, ((rect.x - bounds.x) / width) * 100)}%`;
+  slot.style.top = `${Math.max(0, ((rect.y - bounds.y) / height) * 100)}%`;
+  slot.style.width = `${Math.min(100, (rect.width / width) * 100)}%`;
+  slot.style.height = `${Math.min(100, (rect.height / height) * 100)}%`;
+}
+// One native preview at a time. If the pointer crosses several zones before
+// the host replies, only the latest request is still useful.
+let nextPreview: (() => Promise<void>) | undefined;
+let previewBusy = false;
+async function flushTilePreviews(): Promise<void> {
+  if (previewBusy) return;
+  previewBusy = true;
+  try {
+    while (nextPreview) {
+      const run = nextPreview;
+      nextPreview = undefined;
+      await run();
+    }
+  } finally {
+    previewBusy = false;
+  }
+}
+function previewTile(
+  snapshot: Desktop,
+  source: DesktopWindow,
+  action: TileDrop,
+  canvas: HTMLElement,
+  ready: (error?: string) => void,
+): HTMLElement {
+  const outline = el("div", "tile-landing");
+  outline.setAttribute("aria-hidden", "true");
+  outline.hidden = true;
+  canvas.append(outline);
+  const bounds = snapshot.workspaces.find(
+    (w) => w.name === action.target.workspace,
+  )!.bounds;
+  nextPreview = async () => {
+    if (!outline.isConnected) return;
+    try {
+      const { rect } = await dropTile(snapshot, source, action, true);
+      if (!outline.isConnected) return;
+      positionTile(outline, rect, bounds);
+      outline.hidden = false;
+      ready();
+    } catch (error) {
+      if (outline.isConnected)
+        ready(error instanceof Error ? error.message : String(error));
+    }
+  };
+  void flushTilePreviews();
+  return outline;
+}
+function tileAtPointer(
+  drag: WindowDrag,
+  slot?: HTMLElement | null,
+): TileDrop | undefined {
+  if (!slot || !canDrop(drag.window)) return;
+  const target = drag.snapshot.windows.find(
+    (item) => item.id === slot.dataset.windowId,
+  );
+  if (!target || target.id === drag.window.id || !canDrop(target)) return;
+  const r = slot.getBoundingClientRect();
+  const x = (drag.x - r.left) / r.width;
+  const y = (drag.y - r.top) / r.height;
+  if (!(x >= 0 && x < 1 && y >= 0 && y < 1)) return;
+  const distances = [x, 1 - x, y, 1 - y];
+  const nearest = Math.min(...distances);
+  const zone =
+    nearest < 0.25
+      ? (["left", "right", "top", "bottom"] as const)[
+          distances.indexOf(nearest)
+        ]!
+      : "center";
+  return { type: "tile-drop", target, zone };
+}
 type WindowDrag = {
   snapshot: Desktop;
   window: DesktopWindow;
@@ -1351,6 +1463,9 @@ type WindowDrag = {
   active: boolean;
   workspace?: string;
   ghost?: HTMLElement;
+  drop?: TileDrop;
+  outline?: HTMLElement;
+  previewError?: string;
 };
 let dragWindow: WindowDrag | undefined;
 let dragFrame = 0;
@@ -1360,6 +1475,7 @@ function finishWindowDrag(commit = false): void {
   dragWindow = undefined;
   cancelAnimationFrame(dragFrame);
   drag.ghost?.remove();
+  drag.outline?.remove();
   document
     .querySelectorAll(".drop-target")
     .forEach((card) => card.classList.remove("drop-target"));
@@ -1367,7 +1483,12 @@ function finishWindowDrag(commit = false): void {
   if (drag.handle.hasPointerCapture(drag.pointer))
     drag.handle.releasePointerCapture(drag.pointer);
   if (drag.active) drag.handle.dataset.suppressClick = "true";
-  if (commit && drag.active && drag.workspace) {
+  if (commit && drag.active && drag.drop) {
+    if (drag.previewError) {
+      showError(drag.previewError);
+      void refreshDesktop();
+    } else void actOnWindow(drag.snapshot, drag.window, drag.drop);
+  } else if (commit && drag.active && drag.workspace) {
     void actOnWindow(drag.snapshot, drag.window, {
       type: "move-to-workspace",
       workspace: drag.workspace,
@@ -1388,10 +1509,31 @@ function updateWindowDrag(): void {
     else if (drag.y > view.bottom - edge)
       scroll.scrollTop += Math.min(14, (drag.y - view.bottom + edge) / 3);
   }
-  const hit = document
-    .elementFromPoint(drag.x, drag.y)
-    ?.closest<HTMLElement>(".workspace-card");
+  const under = document.elementFromPoint(drag.x, drag.y);
+  const hit = under?.closest<HTMLElement>(".workspace-card");
+  const slot = under?.closest<HTMLElement>(".window-preview");
+  const drop =
+    slot && desktopPanel?.contains(slot)
+      ? tileAtPointer(drag, slot)
+      : undefined;
+  if (drop?.target !== drag.drop?.target || drop?.zone !== drag.drop?.zone) {
+    drag.outline?.remove();
+    drag.drop = drop;
+    drag.previewError = undefined;
+    if (drop && slot) {
+      drag.outline = previewTile(
+        drag.snapshot,
+        drag.window,
+        drop,
+        slot.parentElement!,
+        (error) => {
+          drag.previewError = error;
+        },
+      );
+    }
+  }
   drag.workspace =
+    !drop &&
     hit &&
     desktopPanel?.contains(hit) &&
     hit.dataset.workspace !== drag.window.workspace
@@ -1400,9 +1542,13 @@ function updateWindowDrag(): void {
   document.querySelectorAll<HTMLElement>(".workspace-card").forEach((card) => {
     card.classList.toggle("drop-target", card === hit && !!drag.workspace);
   });
-  drag.ghost!.textContent = drag.workspace
-    ? `Move ${drag.window.process} to workspace ${drag.workspace}`
-    : `Move ${drag.window.process} · Esc to cancel`;
+  drag.ghost!.textContent = drag.previewError
+    ? "Cannot place here · Esc to cancel"
+    : drop
+      ? `${dropZones.find(([zone]) => zone === drop.zone)![1]} ${drop.target.process}`
+      : drag.workspace
+        ? `Move ${drag.window.process} to workspace ${drag.workspace}`
+        : `Move ${drag.window.process} · Esc to cancel`;
   drag.ghost!.style.left = `${Math.min(Math.max(8, drag.x + 14), Math.max(8, innerWidth - drag.ghost!.offsetWidth - 8))}px`;
   drag.ghost!.style.top = `${Math.min(Math.max(8, drag.y + 18), Math.max(8, innerHeight - drag.ghost!.offsetHeight - 8))}px`;
   dragFrame = requestAnimationFrame(updateWindowDrag);
@@ -1413,10 +1559,21 @@ function windowDragHandle(
   disabled: boolean,
 ): HTMLButtonElement {
   const handle = el("button", "window-drag", "⠿");
-  handle.type = "button";
   handle.disabled = disabled || source.state.suspended;
   handle.setAttribute("aria-label", `Move ${source.title || source.process}`);
-  handle.title = "Drag to another workspace, or select to choose where to move";
+  bindWindowDrag(handle, snapshot, source);
+  return handle;
+}
+function bindWindowDrag(
+  handle: HTMLButtonElement,
+  snapshot: Desktop,
+  source: DesktopWindow,
+): void {
+  handle.type = "button";
+  handle.title = canDrop(source)
+    ? "Drag to a tile’s center to swap, or to an edge to split. Select for options."
+    : "Drag to another workspace, or select to choose where to move";
+  handle.addEventListener("dragstart", (event) => event.preventDefault());
   handle.addEventListener("click", (event) => {
     if (event.detail && handle.dataset.suppressClick) {
       delete handle.dataset.suppressClick;
@@ -1451,8 +1608,10 @@ function windowDragHandle(
     };
     clearPreviews();
   });
-  handle.addEventListener("lostpointercapture", () => finishWindowDrag());
-  return handle;
+  handle.addEventListener("lostpointercapture", (event) => {
+    if (dragWindow?.pointer === event.pointerId && dragWindow.handle === handle)
+      finishWindowDrag();
+  });
 }
 document.addEventListener("pointermove", (event) => {
   const drag = dragWindow;
@@ -1664,12 +1823,15 @@ async function actOnWindow(
   clearPreviews();
   paintDesktop();
   try {
-    await request("window-action", {
-      generation: snapshot.generation,
-      revision: snapshot.revision,
-      target: windowTarget(window),
-      action,
-    });
+    if (action.type === "tile-drop")
+      await dropTile(snapshot, window, action, false);
+    else
+      await request("window-action", {
+        generation: snapshot.generation,
+        revision: snapshot.revision,
+        target: windowTarget(window),
+        action,
+      });
     succeeded = true;
     if (
       action.type === "focus" &&
@@ -1681,11 +1843,15 @@ async function actOnWindow(
       dismissed = true;
     }
     toast(
-      action.type === "move-to-workspace"
-        ? `Moved ${window.process} to workspace ${action.workspace}.`
-        : action.type === "focus"
-          ? `Opened ${window.title || window.process}.`
-          : `${window.process} is now ${action.type === "float" ? "floating" : "tiled"}.`,
+      action.type === "tile-drop"
+        ? action.zone === "center"
+          ? `Swapped ${window.process} and ${action.target.process}.`
+          : `Split the tile with ${action.target.process}.`
+        : action.type === "move-to-workspace"
+          ? `Moved ${window.process} to workspace ${action.workspace}.`
+          : action.type === "focus"
+            ? `Opened ${window.title || window.process}.`
+            : `${window.process} is now ${action.type === "float" ? "floating" : "tiled"}.`,
     );
   } catch (error) {
     showError(error);
@@ -1926,13 +2092,19 @@ function paintDesktop(): void {
       const bounds = workspace.bounds;
       canvas.style.aspectRatio = `${Math.max(1, bounds.width)} / ${Math.max(1, bounds.height)}`;
       for (const window of members) {
-        const slot = el("div", "window-preview");
+        const slot =
+          !disabled && canDrop(window)
+            ? el("button", "window-preview")
+            : el("div", "window-preview");
         slot.dataset.windowId = window.id;
-        slot.setAttribute("aria-hidden", "true");
-        slot.style.left = `${Math.max(0, ((window.rect.x - bounds.x) / Math.max(1, bounds.width)) * 100)}%`;
-        slot.style.top = `${Math.max(0, ((window.rect.y - bounds.y) / Math.max(1, bounds.height)) * 100)}%`;
-        slot.style.width = `${Math.min(100, (window.rect.width / Math.max(1, bounds.width)) * 100)}%`;
-        slot.style.height = `${Math.min(100, (window.rect.height / Math.max(1, bounds.height)) * 100)}%`;
+        if (slot instanceof HTMLButtonElement) {
+          slot.setAttribute(
+            "aria-label",
+            `Arrange ${window.title || window.process}`,
+          );
+          bindWindowDrag(slot, snapshot, window);
+        } else slot.setAttribute("aria-hidden", "true");
+        positionTile(slot, window.rect, bounds);
         slot.classList.toggle("preview-focused", window.state.focused);
         slot.append(appIcon(window), el("span", "preview-app", window.process));
         canvas.append(slot);
@@ -2145,6 +2317,98 @@ function placementDetails(window: DesktopWindow): HTMLDetailsElement {
   details.append(list);
   return details;
 }
+function tileEditor(
+  snapshot: Desktop,
+  source: DesktopWindow,
+  close: () => void,
+): HTMLDetailsElement | undefined {
+  if (
+    !canDrop(source) ||
+    desktopBusy ||
+    desktopLoading ||
+    desktopError ||
+    snapshot.paused ||
+    snapshot.session_suspended
+  )
+    return;
+  const targets = snapshot.windows.filter(
+    (item) =>
+      item !== source &&
+      canDrop(item) &&
+      snapshot.workspaces.some((w) => w.name === item.workspace),
+  );
+  if (!targets.length) return;
+  const editor = el("details", "tile-editor");
+  const fields = el("div", "fields");
+  const canvas = el("div", "workspace-canvas");
+  canvas.setAttribute("aria-hidden", "true");
+  const status = el("p", "note");
+  status.setAttribute("role", "status");
+  let drop: TileDrop = {
+    type: "tile-drop",
+    target: targets[0]!,
+    zone: "center",
+  };
+  const apply = button("Apply layout", () => {
+    if (apply.disabled) return;
+    close();
+    return actOnWindow(snapshot, source, drop);
+  });
+  apply.disabled = true;
+  const preview = () => {
+    canvas.replaceChildren();
+    apply.disabled = true;
+    if (!editor.open) return;
+    const { target, zone } = drop;
+    const bounds = snapshot.workspaces.find(
+      (w) => w.name === target.workspace,
+    )!.bounds;
+    canvas.style.aspectRatio = `${Math.max(1, bounds.width)} / ${Math.max(1, bounds.height)}`;
+    for (const item of snapshot.windows) {
+      if (item.workspace !== target.workspace || !canDrop(item)) continue;
+      const slot = el("div", "window-preview");
+      positionTile(slot, item.rect, bounds);
+      slot.append(appIcon(item), el("span", "preview-app", item.process));
+      canvas.append(slot);
+    }
+    status.textContent = "Checking layout…";
+    previewTile(snapshot, source, drop, canvas, (error) => {
+      apply.disabled = !!error;
+      status.textContent =
+        error ??
+        (zone === "center"
+          ? `Swap ${source.title || source.process} with ${target.title || target.process} on workspace ${target.workspace}.`
+          : `Place ${source.title || source.process} ${dropZones.find(([id]) => id === zone)![1].toLowerCase()} ${target.title || target.process} on workspace ${target.workspace}.`);
+    });
+  };
+  fields.append(
+    selectControl("Placement", drop.zone, dropZones, (zone) => {
+      drop = { ...drop, zone: zone as DropZone };
+      preview();
+    }),
+    selectControl(
+      "Destination tile",
+      drop.target.id,
+      targets.map((item) => [
+        item.id,
+        `${item.workspace} · ${item.title || item.process}`,
+      ]),
+      (id) => {
+        drop = { ...drop, target: targets.find((item) => item.id === id)! };
+        preview();
+      },
+    ),
+  );
+  editor.append(
+    el("summary", "", "Swap or split tiles"),
+    fields,
+    canvas,
+    status,
+    apply,
+  );
+  editor.addEventListener("toggle", preview);
+  return editor;
+}
 function windowDetails(window: DesktopWindow): void {
   const snapshot = desktop;
   if (!snapshot) return;
@@ -2189,7 +2453,10 @@ function windowDetails(window: DesktopWindow): void {
       !!desktopError;
     const controls = el("div", "actions");
     controls.append(choices, move, toggle);
-    dialog.append(controls, placementDetails(window));
+    dialog.append(controls);
+    const editor = tileEditor(snapshot, window, close);
+    if (editor) dialog.append(editor);
+    dialog.append(placementDetails(window));
     const rules = el("details");
     rules.append(
       el("summary", "", "Rules matching this window now"),
@@ -3009,6 +3276,13 @@ function renderGeneral(): void {
     "Focus follows the pointer",
     "Focus a window when the pointer moves over it.",
     ["focus-follows-cursor"],
+    { type: "checkbox" },
+  );
+  field(
+    behavior,
+    "Drag tiles by the title bar",
+    "Drop a window on another tile’s center to swap, or on an edge to split. You can always arrange tiles in Overview.",
+    ["tile-drag"],
     { type: "checkbox" },
   );
   const space = section("Space between windows");
@@ -4723,7 +4997,11 @@ const searchIndex: [string, string, string][] = [
     "Workspace motion",
     "workspace carousel canvas animation sliding motion",
   ],
-  ["General", "Focus & movement", "cursor pointer focus follows keyboard"],
+  [
+    "General",
+    "Focus & movement",
+    "cursor pointer focus follows keyboard drag tile swap split title bar",
+  ],
   [
     "General",
     "Window spacing",

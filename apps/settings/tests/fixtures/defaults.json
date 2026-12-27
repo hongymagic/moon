@@ -5,6 +5,7 @@
   "cursor-jump": true,
   "focus-follows-cursor": false,
   "single-window-max-width": 0,
+  "tile-drag": false,
   "light-palette": {
     "base": "#f1ede5",
     "crust": "#ded5c8",

@@ -2,7 +2,7 @@
 use crate::{
     command::Command,
     config::Config,
-    geometry::{Axis, Direction, Edges, Rect, Size},
+    geometry::{Axis, Direction, Edges, Point, Rect, Size},
     ids::{MonitorId, WindowId, WorkspaceId},
     tree::Tree,
 };
@@ -177,6 +177,48 @@ pub struct World {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     disconnected_workspaces: BTreeMap<String, MonitorId>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DropZone {
+    Center,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+impl DropZone {
+    fn edge(self) -> Option<Direction> {
+        match self {
+            Self::Center => None,
+            Self::Left => Some(Direction::Left),
+            Self::Right => Some(Direction::Right),
+            Self::Top => Some(Direction::Up),
+            Self::Bottom => Some(Direction::Down),
+        }
+    }
+    /// Use pixel centers and normalized edge distances so opposite quarter bands
+    /// are symmetric on portrait and landscape monitors. Horizontal wins ties.
+    pub fn at(rect: Rect, point: Point) -> Option<Self> {
+        let x = i64::from(point.x) - i64::from(rect.x);
+        let y = i64::from(point.y) - i64::from(rect.y);
+        let w = i64::from(rect.width);
+        let h = i64::from(rect.height);
+        if !(0..w).contains(&x) || !(0..h).contains(&y) {
+            return None;
+        }
+        let dx = 2 * x.min(w - 1 - x) + 1;
+        let dy = 2 * y.min(h - 1 - y) + 1;
+        Some(if 2 * dx >= w && 2 * dy >= h {
+            Self::Center
+        } else if dx * h <= dy * w {
+            if 2 * x < w { Self::Left } else { Self::Right }
+        } else if 2 * y < h {
+            Self::Top
+        } else {
+            Self::Bottom
+        })
+    }
+}
 #[derive(Clone, Debug)]
 pub enum Event {
     WindowAdded(WindowInfo),
@@ -211,6 +253,11 @@ pub enum Event {
     },
     GamesChanged(crate::gaming::Games),
     PlacementRejected(WindowId),
+    TileDrop {
+        id: WindowId,
+        target: WindowId,
+        zone: DropZone,
+    },
     MonitorsChanged(Vec<Monitor>),
     Command(Command),
     WindowAction {
@@ -696,6 +743,17 @@ impl World {
                 .get(&id)
                 .is_some_and(|w| self.games.covers(self.workspaces[w.workspace.index()].monitor))
     }
+    pub fn can_drop(&self, id: WindowId) -> bool {
+        !self.paused
+            && self.windows.get(&id).is_some_and(|window| {
+                !window.suspended
+                    && !window.floating
+                    && !window.app_dialog
+                    && !window.fullscreen
+                    && !self.is_native_presenter(id)
+                    && !self.game_protected(id)
+            })
+    }
     fn layout_tree<'a>(&self, workspace: &'a Workspace) -> std::borrow::Cow<'a, Tree> {
         // Keep the saved slot, but give desktop siblings its space and skip it
         // during directional navigation while the game owns its window.
@@ -848,8 +906,6 @@ impl World {
             return;
         }
         let floating = window.floating;
-        let from = self.monitor(self.workspaces[old.index()].monitor).unwrap().work_area;
-        let to = self.monitor(self.workspaces[target.index()].monitor).unwrap().work_area;
         self.workspaces[old.index()].tree.remove(id);
         if self.workspaces[old.index()].focused == Some(id) {
             self.workspaces[old.index()].focused = None;
@@ -858,13 +914,7 @@ impl World {
         if !floating {
             self.workspaces[target.index()].tree.insert(id, anchor);
         }
-        let monitor = self.workspaces[target.index()].monitor;
-        let window = self.windows.get_mut(&id).unwrap();
-        window.workspace = target;
-        window.placement.workspace_change = Some(WorkspaceChange::Manual);
-        window.native_dialog_geometry = false;
-        window.info.monitor = monitor;
-        window.remap_floating_rect(from, to);
+        self.relocate_window(id, target);
         self.workspaces[target.index()].focused = Some(id);
         if follow {
             self.switch_workspace(target);
@@ -872,6 +922,60 @@ impl World {
         } else if self.focused == Some(id) {
             self.set_focus(self.fallback_focus(self.current_workspace()));
         }
+    }
+    fn relocate_window(&mut self, id: WindowId, target: WorkspaceId) {
+        let old = self.windows[&id].workspace;
+        let monitor = self.workspaces[target.index()].monitor;
+        let from = self.monitor(self.workspaces[old.index()].monitor).unwrap().work_area;
+        let to = self.monitor(monitor).unwrap().work_area;
+        let window = self.windows.get_mut(&id).unwrap();
+        window.workspace = target;
+        window.placement.workspace_change = Some(WorkspaceChange::Manual);
+        window.native_dialog_geometry = false;
+        window.info.monitor = monitor;
+        window.remap_floating_rect(from, to);
+    }
+    fn tile_drop(&mut self, id: WindowId, target: WindowId, zone: DropZone) -> Result<(), String> {
+        if id == target {
+            return Err("Choose another tile as the destination".into());
+        }
+        if !self.can_drop(id) || !self.can_drop(target) {
+            return Err("Both windows must be available desktop tiles".into());
+        }
+        let from = self.windows[&id].workspace;
+        let to = self.windows[&target].workspace;
+        let swapped = zone == DropZone::Center;
+        let changed = if let Some(edge) = zone.edge() {
+            self.workspaces[from.index()].tree.remove(id)
+                && self.workspaces[to.index()].tree.split_at(target, id, edge)
+        } else if from == to {
+            self.workspaces[from.index()].tree.swap(id, target)
+        } else {
+            self.workspaces[from.index()].tree.replace_window(id, target)
+                && self.workspaces[to.index()].tree.replace_window(target, id)
+        };
+        if !changed {
+            return Err("Tile membership changed. Refresh the overview and try again".into());
+        }
+        if from != to {
+            if self.workspaces[from.index()].focused == Some(id) {
+                self.workspaces[from.index()].focused = swapped.then_some(target);
+            }
+            self.workspaces[to.index()].focused = Some(id);
+            if swapped {
+                self.relocate_window(target, from);
+                self.remember_window_workspace(target)?;
+            }
+            // If both windows belong to one app, remember the one the user dragged.
+            self.relocate_window(id, to);
+            self.remember_window_workspace(id)?;
+        }
+        if self.workspace_visible(to) {
+            self.set_focus(Some(id));
+        } else if self.focused == Some(id) {
+            self.set_focus(self.fallback_focus(self.current_workspace()));
+        }
+        Ok(())
     }
     fn set_floating(&mut self, id: WindowId, floating: bool) {
         let Some(window) = self.windows.get(&id) else { return };
@@ -1165,7 +1269,7 @@ fn unassigned_app(info: &WindowInfo, commands: &[RuleCommand]) -> Option<String>
 }
 
 pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
-    let focus_requested = matches!(
+    let mut focus_requested = matches!(
         &event,
         Event::WindowAction {
             action: crate::command::WindowAction::Focus
@@ -1278,6 +1382,10 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             }
         }
         Event::Command(command) => next.command(command, &mut effects, None)?,
+        Event::TileDrop { id, target, zone } => {
+            next.tile_drop(id, target, zone)?;
+            focus_requested = next.focused == Some(id);
+        }
         Event::WindowAction { id, action } => {
             use crate::command::WindowAction;
             let window =
@@ -1489,6 +1597,181 @@ mod tests {
     }
     fn apply(world: &mut World, event: Event) {
         *world = reduce(world, event).unwrap().world;
+    }
+
+    #[test]
+    fn tile_drop_zones_use_normalized_quarters_and_reject_outside_points() {
+        let rect = Rect::new(-100, -50, 200, 100);
+        for (x, y, zone) in [
+            (-51, 0, DropZone::Left),
+            (50, 0, DropZone::Right),
+            (0, -26, DropZone::Top),
+            (0, 25, DropZone::Bottom),
+            (49, 24, DropZone::Center),
+            (-50, -25, DropZone::Center),
+            (-80, -35, DropZone::Left),
+            (-80, -45, DropZone::Top),
+        ] {
+            assert_eq!(DropZone::at(rect, Point::new(x, y)), Some(zone));
+        }
+        for (x, y) in [(-101, 0), (100, 0), (0, -51), (0, 50)] {
+            assert_eq!(DropZone::at(rect, Point::new(x, y)), None);
+        }
+        assert_eq!(DropZone::at(Rect::default(), Point::default()), None);
+        assert_eq!(
+            DropZone::at(Rect::new(i32::MAX, 0, 1, 1), Point::new(i32::MAX, 0)),
+            Some(DropZone::Center)
+        );
+    }
+
+    #[test]
+    fn tile_drop_uses_post_removal_geometry_and_preview_preserves_input_state() {
+        let mut w = world();
+        for id in 1..=3 {
+            apply(&mut w, Event::WindowAdded(window(id)));
+        }
+        let before = w.clone();
+        let event = |zone| Event::TileDrop { id: WindowId(3), target: WindowId(1), zone };
+        let split = reduce(&w, event(DropZone::Bottom)).unwrap();
+        assert_eq!(w, before);
+        assert_eq!(split.plan, reduce(&w, event(DropZone::Bottom)).unwrap().plan);
+        let frame =
+            |plan: &Plan, id| plan.placements.iter().find(|p| p.id == WindowId(id)).unwrap().rect;
+        let a = frame(&split.plan, 1);
+        let b = frame(&split.plan, 2);
+        let c = frame(&split.plan, 3);
+        assert_eq!((a.x, a.width), (c.x, c.width));
+        assert_eq!(a.width, b.width);
+        assert_eq!(a.height, c.height);
+        assert_eq!(a.bottom() + w.config.gaps.inner, c.y);
+        assert_eq!(split.plan.focus, Some(WindowId(3)));
+        let swapped = reduce(
+            &split.world,
+            Event::TileDrop { id: WindowId(2), target: WindowId(3), zone: DropZone::Center },
+        )
+        .unwrap();
+        assert_eq!(frame(&swapped.plan, 1), a);
+        assert_eq!(frame(&swapped.plan, 2), c);
+        assert_eq!(frame(&swapped.plan, 3), b);
+        assert_eq!(swapped.plan.focus, Some(WindowId(2)));
+        assert_eq!(swapped.world.app_workspaces, w.app_workspaces);
+    }
+
+    #[test]
+    fn tile_drop_preserves_visible_workspaces_and_updates_monitor_assignment_and_history() {
+        let mut w = World::new(Config::default(), vec![monitor(1, 0), monitor(2, -1920)]).unwrap();
+        for n in 1..=4 {
+            let mut info = window(n);
+            if n > 2 {
+                info.monitor = MonitorId(2);
+                info.rect.x -= 1920;
+            }
+            apply(&mut w, Event::WindowAdded(info));
+        }
+        let id = WindowId(2);
+        let target = WindowId(4);
+        apply(&mut w, Event::WindowFocused(id));
+        for zone in [DropZone::Center, DropZone::Top] {
+            let changed = reduce(&w, Event::TileDrop { id, target, zone }).unwrap();
+            let next = &changed.world;
+            assert_eq!(next.active, w.active);
+            assert_eq!(next.active_monitor, MonitorId(2));
+            assert_eq!(next.focused, Some(id));
+            assert_eq!(next.windows[&id].info.monitor, MonitorId(2));
+            assert_eq!(next.windows[&id].placement.workspace_change, Some(WorkspaceChange::Manual));
+            assert_eq!(next.app_workspaces["testwin-2"], "2");
+            assert_eq!(next.windows[&id].floating_rect.x, w.windows[&id].floating_rect.x - 1920);
+            if zone == DropZone::Center {
+                assert_eq!(next.windows[&target].info.monitor, MonitorId(1));
+                assert_eq!(next.workspaces[0].focused, Some(target));
+                assert_eq!(next.app_workspaces["testwin-4"], "1");
+            } else {
+                assert_eq!(next.workspaces[0].tree.windows(), [WindowId(1)]);
+                assert_eq!(next.app_workspaces["testwin-4"], "2");
+            }
+            let mut undo = crate::desktop::LayoutUndo::default();
+            assert!(undo.record(&w, next, "Drop tile"));
+            let restored = undo.transition(next).unwrap();
+            assert_eq!(restored.plan, w.plan());
+            assert_eq!(restored.world.app_workspaces, w.app_workspaces);
+            assert_eq!(restored.world.workspaces, w.workspaces);
+        }
+    }
+
+    #[test]
+    fn tile_drop_to_hidden_workspace_stays_put_and_undo_preserves_same_app_history() {
+        let mut w = world();
+        let id = WindowId(4);
+        let target = WindowId(1);
+        apply(&mut w, Event::WindowAdded(window(id.0)));
+        let mut other = window(target.0);
+        other.process = w.windows[&id].info.process.clone();
+        apply(&mut w, Event::WindowAdded(other));
+        apply(
+            &mut w,
+            Event::Command(Command::MoveToWorkspace { workspace: "2".into(), follow: false }),
+        );
+        assert_eq!(w.app_workspaces["testwin-4"], "2");
+        for zone in [DropZone::Left, DropZone::Center] {
+            let next = reduce(&w, Event::TileDrop { id, target, zone }).unwrap().world;
+            assert_eq!(next.active, w.active);
+            assert_eq!(next.focused, (zone == DropZone::Center).then_some(target));
+            assert_eq!(next.app_workspaces["testwin-4"], "2");
+            let mut undo = crate::desktop::LayoutUndo::default();
+            undo.record(&w, &next, "Drop tile");
+            assert_eq!(undo.transition(&next).unwrap().world.app_workspaces, w.app_workspaces);
+        }
+    }
+
+    #[test]
+    fn tile_drop_rejects_unavailable_endpoints_and_pause() {
+        let mut w = world();
+        let id = WindowId(1);
+        let target = WindowId(2);
+        for n in 1..=2 {
+            apply(&mut w, Event::WindowAdded(window(n)));
+        }
+        let drop = |id, target| Event::TileDrop { id, target, zone: DropZone::Left };
+        assert!(reduce(&w, drop(id, id)).is_err());
+        let unavailable = |w: &World| {
+            assert!(!w.can_drop(target));
+            assert!(reduce(w, drop(id, target)).is_err());
+            assert!(reduce(w, drop(target, id)).is_err());
+        };
+        for event in [
+            Event::WindowRemoved(target),
+            Event::Command(Command::Pause),
+            Event::WindowSuspended { id: target, suspended: true },
+            Event::Command(Command::ToggleFullscreen),
+            Event::Command(Command::SetFloating),
+            Event::NativeFullscreen {
+                foreground: Some((target, MonitorId(1))),
+                presenters: Default::default(),
+                games: Default::default(),
+            },
+        ] {
+            unavailable(&reduce(&w, event).unwrap().world);
+        }
+        let mut dialog = w.clone();
+        apply(&mut dialog, Event::Command(Command::SetTiling));
+        apply(&mut dialog, Event::DialogRecognized(target, None));
+        assert!(!dialog.windows[&target].floating);
+        unavailable(&dialog);
+        w.games.sessions.insert(
+            target,
+            crate::gaming::Game {
+                process: "game".into(),
+                process_id: 2,
+                process_birth: 1,
+                monitor: MonitorId(1),
+                presenting: false,
+                source: crate::gaming::GameSource::Manual,
+                windows_attribution: None,
+            },
+        );
+        unavailable(&w);
+        w.games.sessions.get_mut(&target).unwrap().presenting = true;
+        assert!(!w.can_drop(id));
     }
 
     #[test]

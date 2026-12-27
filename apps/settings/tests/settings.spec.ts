@@ -30,6 +30,7 @@ type Host = {
   importDocument?: string | null;
   fileGate?: Promise<void>;
   desktopGate?: Promise<void>;
+  tilePreviewGate?: Promise<void>;
   calls: Message[];
   error?: { code: string; message: string; help: string };
   loadError?: { code: string; message: string; help: string };
@@ -75,6 +76,7 @@ function desktopFixture() {
       floating: false,
       fullscreen: false,
       suspended: false,
+      can_drop: true,
     },
     rules: [
       {
@@ -346,6 +348,25 @@ async function open(
     if (message.method === "desktop") {
       await host.desktopGate;
       return { id: message.id, ok: true, result: host.desktop };
+    }
+    if (message.method === "tile-drop") {
+      if (message.params.preview) await host.tilePreviewGate;
+      const target = host.desktop.windows.find(
+        (w) => w.id === (message.params.target as { id: string }).id,
+      )!.rect;
+      // A split can redistribute space after the source leaves its slot.
+      return {
+        id: message.id,
+        ok: true,
+        result: {
+          rect:
+            message.params.zone === "center"
+              ? target
+              : message.params.zone === "top"
+                ? { ...target, height: 520 }
+                : { x: 192, y: 108, width: 768, height: 810 },
+        },
+      };
     }
     if (message.method === "previews")
       return {
@@ -2085,7 +2106,11 @@ test("Window options and internal drag use the same guarded workspace move", asy
   ).toEqual({ type: "move-to-workspace", workspace: "3", follow: false });
   await page
     .getByRole("button", { name: "Move Research browser", exact: true })
-    .dragTo(page.locator('.workspace-card[data-workspace="2"]'));
+    .dragTo(
+      page.locator(
+        '.workspace-card[data-workspace="2"] .workspace-card-heading',
+      ),
+    );
   await expect
     .poll(() => host.calls.filter((c) => c.method === "window-action").length)
     .toBe(2);
@@ -2664,6 +2689,200 @@ for (const visual of [
   });
 }
 
+test("Desktop tile dragging is opt-in and independent of Overview", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const check = page.getByRole("switch", {
+    name: "Drag tiles by the title bar",
+  });
+  await expect(check).not.toBeChecked();
+  await check.check();
+  await navigate(page, "Overview");
+  await expect(
+    page.getByRole("button", { name: "Arrange Project notes" }),
+  ).toBeVisible();
+  await navigate(page, "General");
+  await expect(check).toBeChecked();
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    { op: "set", path: ["tile-drag"], value: true },
+  ]);
+});
+
+const drops = (host: Host, preview: boolean) =>
+  host.calls.filter(
+    (c) => c.method === "tile-drop" && c.params.preview === preview,
+  );
+async function beginTileDrag(page: Page, target: string) {
+  const from = (await page
+    .getByRole("button", { name: "Arrange Project notes" })
+    .boundingBox())!;
+  const to = (await page
+    .getByRole("button", { name: `Arrange ${target}` })
+    .boundingBox())!;
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  return (x: number, y: number) =>
+    page.mouse.move(to.x + to.width * x, to.y + to.height * y);
+}
+
+test("Overview previews each changed zone once and commits only the final swap", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Overview" });
+  const move = await beginTileDrag(page, "Research browser");
+  for (const [x, y, zone] of [
+    [0.5, 0.1, "top"],
+    [0.91, 0.4, "right"],
+    [0.5, 0.91, "bottom"],
+    [0.1, 0.6, "left"],
+    [0.5, 0.5, "center"],
+  ] as const) {
+    await move(x, y);
+    await expect.poll(() => drops(host, true).at(-1)?.params.zone).toBe(zone);
+    await expect(page.locator(".tile-landing")).toBeVisible();
+    if (zone === "left") {
+      const bounds = await page.locator(".tile-landing").evaluate((node) => {
+        const s = (node as HTMLElement).style;
+        return [s.left, s.top, s.width, s.height];
+      });
+      expect(bounds).toEqual(["10%", "10%", "40%", "75%"]);
+    }
+  }
+  for (const x of [0.45, 0.4, 0.48]) await move(x, 0.5);
+  expect(await page.locator(".tile-landing").boundingBox()).toEqual(
+    await page
+      .getByRole("button", { name: "Arrange Research browser" })
+      .boundingBox(),
+  );
+  expect(drops(host, true)).toHaveLength(5);
+  expect(drops(host, false)).toHaveLength(0);
+  await expect(page.locator(".window-drag-ghost")).toHaveText("Swap with Arc");
+  await page.screenshot({
+    path: "../../target/settings-polish/tile-placement.png",
+    animations: "disabled",
+  });
+  await page.mouse.up();
+  await expect.poll(() => drops(host, false).length).toBe(1);
+  expect(drops(host, false)[0]?.params).toEqual({
+    generation: host.desktop.generation,
+    revision: host.desktop.revision,
+    source: {
+      id: "9007199254740993",
+      process_id: "4000",
+      process_birth: "134391583249052813",
+    },
+    target: {
+      id: "9007199254740994",
+      process_id: "4000",
+      process_birth: "134391583249052813",
+    },
+    zone: "center",
+    preview: false,
+  });
+  await expect(page.locator(".tile-landing")).toHaveCount(0);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+});
+
+test("Overview coalesces slow cross-workspace previews and cancels cleanly on Escape", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Overview" });
+  let release!: () => void;
+  host.tilePreviewGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const move = await beginTileDrag(page, "Second project");
+  await move(0.5, 0.5);
+  await expect.poll(() => drops(host, true).length).toBe(1);
+  await move(0.05, 0.5);
+  await expect(page.locator(".window-drag-ghost")).toHaveText("Left of Code");
+  await move(0.5, 0.9);
+  await expect(page.locator(".window-drag-ghost")).toHaveText("Below Code");
+  expect(drops(host, true)).toHaveLength(1);
+  release();
+  await expect(
+    page.locator('.workspace-card[data-workspace="2"] .tile-landing'),
+  ).toBeVisible();
+  expect(drops(host, true).map((m) => m.params.zone)).toEqual([
+    "center",
+    "bottom",
+  ]);
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await expect(page.locator(".tile-landing")).toHaveCount(0);
+  expect(drops(host, false)).toHaveLength(0);
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+});
+
+test("Keyboard tile placement previews a guarded split, blocks stale commits and restores focus", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Overview" });
+  const source = page.getByRole("button", {
+    name: "Options for Project notes",
+  });
+  const place = page.getByText("Swap or split tiles", { exact: true });
+  const confirm = page.getByRole("button", {
+    name: "Apply layout",
+    exact: true,
+  });
+  await source.press("Enter");
+  await place.press("Enter");
+  await page.getByLabel("Destination tile").selectOption("9007199254740995");
+  await page.getByLabel("Placement", { exact: true }).selectOption("top");
+  await expect(page.getByRole("status")).toHaveText(
+    "Place Project notes above Second project on workspace 2.",
+  );
+  await expect(confirm).toBeEnabled();
+  await page.screenshot({
+    path: "../../target/settings-polish/keyboard-placement.png",
+    animations: "disabled",
+  });
+  await confirm.press("Enter");
+  await expect(source).toBeFocused();
+  expect(drops(host, false).map((m) => m.params.zone)).toEqual(["top"]);
+  expect(drops(host, false)[0]?.params.target).toMatchObject({
+    id: "9007199254740995",
+  });
+  host.methodErrors["tile-drop"] = {
+    code: "stale",
+    message: "Desktop changed.",
+    help: "Refresh and try again.",
+  };
+  await source.press("Enter");
+  await place.press("Enter");
+  await expect(page.getByRole("dialog").getByRole("status")).toContainText(
+    "Desktop changed",
+  );
+  await expect(confirm).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(source).toBeFocused();
+  expect(drops(host, false)).toHaveLength(1);
+});
+
+test("Ineligible and legacy tiles offer no swap or split", async ({ page }) => {
+  const host = await open(page);
+  host.desktop.windows[0]!.state.can_drop = false;
+  Object.assign(host.desktop.windows[1]!.state, { can_drop: undefined });
+  host.desktop.windows[2]!.state.floating = true;
+  await navigate(page, "Overview");
+  await expect(
+    page.getByRole("button", { name: "Options for Project notes" }),
+  ).toBeVisible();
+  await expect(page.locator("button.window-preview")).toHaveCount(0);
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  await expect(page.getByText("Swap or split tiles")).toHaveCount(0);
+  expect(drops(host, true)).toHaveLength(0);
+});
+
 test("Pointer move cancels on Escape, restores previews, and ignores suspended windows", async ({
   page,
 }) => {
@@ -2681,7 +2900,7 @@ test("Pointer move cancels on Escape, restores previews, and ignores suspended w
     source.y + source.height / 2,
   );
   await page.mouse.down();
-  await page.mouse.move(destination.x + 50, destination.y + 60, { steps: 4 });
+  await page.mouse.move(destination.x + 50, destination.y + 25, { steps: 4 });
   await expect(page.locator('.workspace-card[data-workspace="2"]')).toHaveClass(
     /drop-target/,
   );
@@ -2729,7 +2948,7 @@ test("Touch pointer capture moves a window without HTML drag APIs", async ({
   });
   await client.send("Input.dispatchTouchEvent", {
     type: "touchMove",
-    touchPoints: [{ x: to.x + 40, y: to.y + 80 }],
+    touchPoints: [{ x: to.x + 40, y: to.y + 25 }],
   });
   await expect(page.locator('.workspace-card[data-workspace="2"]')).toHaveClass(
     /drop-target/,

@@ -618,6 +618,11 @@
       "default": "dark",
       "type": "string"
     },
+    "tile-drag": {
+      "default": false,
+      "description": "Preview and commit swaps and splits during native title-bar drags.",
+      "type": "boolean"
+    },
     "weather": {
       "anyOf": [
         {

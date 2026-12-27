@@ -54,6 +54,12 @@ single-window-max-width = 1200
 "alt+ctrl+p" = ["focus previous"]
 ```
 
+Open **Overview** with **Ctrl + Alt + Space**. Drag a tile onto the center
+of another to swap them, or onto an edge to split it. **Options → Swap or
+split tiles** provides the same choices by keyboard. Enable native title-bar
+dragging in **General** to use the gesture directly on your desktop.
+[Placement and Undo](docs/settings-editing.md#swap-and-split)
+
 ### Application dialogs
 
 Confirmations and other application dialogs can float even when the app creates them as separate top-level windows. Moon uses Windows dialog frames, window controls and, for ambiguous windows, the presence of a separate document from the same process. A recognized standalone dialog opens at its requested size on the invoking workspace, within the monitor's work area. Moving it leaves the app's remembered document workspace intact. An explicit tiling rule or a manual tiling choice takes precedence.

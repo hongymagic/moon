@@ -117,6 +117,29 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
+### Swap and split
+
+Drag a tile or its row handle over another tile. Drop in the center to exchange
+their slots, or use the nearest outer quarter to place the source above, below,
+left or right of the target. The outline shows the source's planned frame after
+the previous slot closes. Dropping on blank space in a different workspace
+still moves the window there. Escape cancels a drag.
+
+For keyboard placement, open **Options → Swap or split tiles**, choose a
+destination and placement, review the outline and select **Apply layout**.
+Both preview and commit use the same layout calculation. Moon rechecks the
+desktop revision and the identities of both windows before applying. A change
+to either window can require refreshing Overview. A successful edit supports
+one-step Undo. Restore minimized windows and leave fullscreen before arranging
+them. Floating windows, games and application dialogs cannot be drop targets.
+
+Enable `tile-drag = true` under General to use a title-bar drag on the desktop.
+The native outline follows the pointer over other visible tiles, including
+those on a second display. Keep the pointer away from the Windows Snap edges.
+Moon skips drags that resize the window, lose foreground or cannot be confirmed
+as a pointer move. Native dragging requires Moon's desktop surfaces and defaults
+to off.
+
 Theme and profile persistence and native file sharing are described in
 [the desktop library](desktop-library.md). Health controls on About expose pause,
 reload and confirmed restoration, with unavailable actions disabled while the

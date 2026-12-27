@@ -20,6 +20,9 @@ pub struct Config {
     /// Maximum width of a lone tile in logical pixels. Zero uses the full work area.
     #[serde(default)]
     pub single_window_max_width: i32,
+    /// Preview and commit swaps and splits during native title-bar drags.
+    #[serde(default)]
+    pub tile_drag: bool,
     #[serde(default = "dark")]
     pub theme: String,
     #[serde(default)]

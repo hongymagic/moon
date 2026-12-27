@@ -178,3 +178,59 @@ fn observations_distinguish_invisible_states_without_exposing_window_metadata() 
         Ok(())
     })
 }
+
+#[test]
+fn tile_drop_outline_is_hollow_and_leaves_real_windows_in_place_until_commit() -> Result<()> {
+    use crate::surfaces::DropPreview;
+    use moon_core::world::DropZone;
+    use windows::core::Owned;
+
+    on_private_desktop(|f| {
+        let [a, b, c] = f.ids;
+        for id in f.ids {
+            f.add(id)?;
+        }
+        let original = (window_rect(a)?, window_rect(b)?, window_rect(c)?);
+        let mut preview = DropPreview::new();
+        assert!(TileDrag::start(a).is_none());
+        for zone in [DropZone::Center, DropZone::Bottom] {
+            let transition = reduce(&f.world, Event::TileDrop { id: c, target: a, zone }).unwrap();
+            let landing = transition.plan.placements.iter().find(|p| p.id == c).unwrap().rect;
+            let before = f.world.clone();
+            let active = unsafe { GetActiveWindow() };
+            preview.show(landing)?;
+            let outline = preview.handle().unwrap();
+            preview.show(landing)?;
+            assert_eq!(preview.handle(), Some(outline));
+            assert_eq!(window_rect(window_id(outline))?, landing);
+            unsafe {
+                let style = GetWindowLongPtrW(outline, GWL_EXSTYLE) as u32;
+                let required = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST;
+                assert_eq!(style & required.0, required.0);
+                let rgn = Owned::new(CreateRectRgn(0, 0, 0, 0));
+                assert_ne!(GetWindowRgn(outline, *rgn), RGN_ERROR);
+                assert!(PtInRegion(*rgn, 1, landing.height / 2).as_bool());
+                assert!(!PtInRegion(*rgn, landing.width / 2, landing.height / 2).as_bool());
+                assert_eq!(GetActiveWindow(), active);
+            }
+            preview.hide();
+            assert!(!is_window(window_id(outline)));
+            assert_eq!((window_rect(a)?, window_rect(b)?, window_rect(c)?), original);
+            f.apply(transition)?;
+            assert_eq!(window_rect(c)?, landing);
+            if zone == DropZone::Center {
+                assert_eq!(landing, original.0);
+                assert_eq!(window_rect(a)?, original.2);
+                assert_eq!(window_rect(b)?, original.1);
+            } else {
+                assert!(window_rect(a)?.bottom() < landing.y);
+                assert_eq!(window_rect(a)?.width, landing.width);
+            }
+            let mut undo = LayoutUndo::default();
+            assert!(undo.record(&before, &f.world, "Tile drop"));
+            f.apply(undo.transition(&f.world).unwrap())?;
+            assert_eq!((window_rect(a)?, window_rect(b)?, window_rect(c)?), original);
+        }
+        Ok(())
+    })
+}

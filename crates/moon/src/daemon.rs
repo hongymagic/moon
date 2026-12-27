@@ -1,3 +1,5 @@
+mod drag;
+
 use crate::{
     Options, config_path,
     handoff::{Applied, Handoff, Target, frames_match},
@@ -60,6 +62,7 @@ struct Daemon {
     hooks: Hooks,
     surfaces: Option<Surfaces>,
     carousel: Carousel,
+    drag: drag::Drag,
     values: BTreeMap<String, String>,
     error: Option<String>,
     last_focus_refusal: Option<String>,
@@ -439,6 +442,7 @@ pub fn run(options: Options) -> Result<()> {
         hooks: hook,
         surfaces,
         carousel: Carousel::new()?,
+        drag: drag::Drag::new(),
         values: BTreeMap::new(),
         error: None,
         last_focus_refusal: None,
@@ -561,6 +565,7 @@ pub fn run(options: Options) -> Result<()> {
                         }
                         let point = daemon.hooks.take_pointer();
                         if daemon.desktop_active()
+                            && daemon.drag.source().is_none()
                             && daemon.world.games.foreground.is_none()
                             && daemon.world.config.focus_follows_cursor
                             && let Some(id) = platform::window_at_point(point)
@@ -617,6 +622,7 @@ pub fn run(options: Options) -> Result<()> {
         }
         Ok(())
     }));
+    daemon.drag.cancel();
     daemon.carousel.cancel();
     daemon.handoff_retry = false;
     if let Err(error) = daemon.handoff.shutdown() {
@@ -1132,6 +1138,11 @@ impl Daemon {
                     new.workspace != old.workspace || new.info.monitor != old.info.monitor
                 })
             });
+        // A new committed revision invalidates the cached drag targets.
+        if let Some(id) = self.drag.source() {
+            self.drag.cancel();
+            self.applied.remove(&id);
+        }
         self.world = transition.world;
         let apply_started = Instant::now();
         if workspace_changed || owner_moved {
@@ -1150,7 +1161,7 @@ impl Daemon {
         let apply_us = apply_started.elapsed().as_micros();
         if self.desktop_active()
             && self.world.games.foreground.is_none()
-            && !matches!(kind, "gaming" | "discover")
+            && !matches!(kind, "gaming" | "discover" | "tile-drop")
             && self.world.config.cursor_jump
             && self.world.active_monitor != previous_monitor
             && let Some(monitor) = self.world.monitor(self.world.active_monitor)
@@ -1999,6 +2010,9 @@ impl Daemon {
         if self.world.windows.contains_key(&id) && !self.owns_native_window(id) {
             self.commit(Event::WindowRemoved(id), "stale-window")?;
         }
+        if self.drag_event(id, kind)? {
+            return Ok(());
+        }
         let dialog_event = matches!(kind, 3 | 0x8002 | 0x800a)
             .then(|| self.newly_recognized_dialog(&self.world, id))
             .flatten();
@@ -2258,6 +2272,9 @@ impl Daemon {
         self.reconcile_desktop()
     }
     fn reconcile_desktop(&mut self) -> Result<()> {
+        if self.drag.expired() {
+            self.drag.cancel();
+        }
         self.sync_owned_dialogs(false)?;
         // If the application constrained the requested frame or ignored the
         // resize, accept its live bounds. An actual drag end takes precedence
@@ -2311,6 +2328,9 @@ impl Daemon {
                 return Ok(());
             }
             for placement in self.world.plan().placements {
+                if self.drag.source() == Some(placement.id) {
+                    continue;
+                }
                 if !placement.visible {
                     let revision = self.world.revision;
                     self.reconcile_hidden_placement(placement)?;
@@ -2536,6 +2556,7 @@ impl Daemon {
         // Retire the old input sequence even when both WinEvents arrive after
         // the user has already returned to Default.
         self.session_suspended = true;
+        self.drag.cancel();
         self.desktop_generation = generation;
         self.prompt_origin = None;
         // Also clear a coalesced pointer move when maintenance discovered a lost notification.
@@ -2656,6 +2677,18 @@ impl Daemon {
                     let id = self.check_target(&target)?;
                     self.commit(Event::WindowAction { id, action }, "command")?;
                     Ok(Value::Null)
+                }
+                moon_core::protocol::RequestAction::TileDrop {
+                    generation,
+                    revision,
+                    source,
+                    target,
+                    zone,
+                    preview,
+                } => {
+                    self.check_desktop_guard(&generation, &revision)?;
+                    let rect = self.tile_drop(&source, &target, zone, preview)?;
+                    Ok(json!({"rect":rect}))
                 }
                 moon_core::protocol::RequestAction::Undo { generation, revision } => {
                     self.check_desktop_guard(&generation, &revision)?;

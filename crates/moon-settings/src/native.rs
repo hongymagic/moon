@@ -260,7 +260,7 @@ fn handle(call: &Call, path: &std::path::Path, custom_config: bool) -> Result<Va
             crate::previews::add_icons(&mut desktop);
             Ok(desktop)
         }
-        "window-action" | "layout-undo" | "desktop-action" => {
+        "window-action" | "tile-drop" | "layout-undo" | "desktop-action" => {
             let request = crate::actions::request(&call.method, &call.params).map_err(failure)?;
             let reply = moon_win::ipc::request(&request).map_err(failure)?;
             if reply["ok"] != true {

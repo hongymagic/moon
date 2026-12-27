@@ -325,6 +325,44 @@ impl Tree {
         true
     }
 
+    /// Replace the occupant during a swap between two workspace trees.
+    pub(crate) fn replace_window(&mut self, old: WindowId, new: WindowId) -> bool {
+        if self.contains(new) {
+            return false;
+        }
+        let Some(leaf) = self.leaves.remove(&old) else { return false };
+        self.node_mut(leaf).kind = Kind::Leaf { window: new, hint: None };
+        self.leaves.insert(new, leaf);
+        true
+    }
+
+    /// Divide only the destination slot in half. Ordinary insertion would
+    /// redistribute *all* siblings if the parent already has the requested axis.
+    pub(crate) fn split_at(&mut self, target: WindowId, new: WindowId, edge: Direction) -> bool {
+        let Some(&anchor) = self.leaves.get(&target) else { return false };
+        if self.contains(new) {
+            return false;
+        }
+        let parent = self.parent_of(anchor);
+        if self.axis(parent) != edge.axis() {
+            self.set_direction(Some(target), edge.axis());
+            self.insert(new, Some(target));
+            if !edge.is_forward() {
+                self.swap(new, target);
+            }
+        } else {
+            let index = self.index_in_parent(anchor) + usize::from(edge.is_forward());
+            self.set_hint(anchor, None);
+            let share = self.node(anchor).share / 2.0;
+            self.node_mut(anchor).share = share;
+            let leaf = self.new_leaf(new);
+            self.node_mut(leaf).parent = Some(parent);
+            self.node_mut(leaf).share = share;
+            self.children_mut(parent).insert(index, leaf);
+        }
+        true
+    }
+
     /// Equalize siblings at every depth without changing order, axes or insertion hints.
     pub fn balance(&mut self) {
         // The arena contains every split, including the root. Visiting each edge
@@ -1041,6 +1079,30 @@ mod tests {
         let tree = tree_with(4);
         let widths: Vec<i32> = tree.layout(AREA, 0).iter().map(|(_, rect)| rect.width).collect();
         assert_eq!(widths, vec![250, 250, 250, 250]);
+    }
+
+    #[test]
+    fn tile_drop_splits_only_the_target_even_when_it_shares_the_parent_axis() {
+        let mut before = tree_with(2);
+        assert!(before.resize(window(2), Axis::Horizontal, 0.1, None));
+        before.toggle_direction(Some(window(2)));
+        for (direction, expected) in [
+            (Direction::Left, Rect::new(400, 0, 300, 600)),
+            (Direction::Right, Rect::new(700, 0, 300, 600)),
+            (Direction::Up, Rect::new(400, 0, 600, 300)),
+            (Direction::Down, Rect::new(400, 300, 600, 300)),
+        ] {
+            let mut tree = before.clone();
+            assert!(tree.split_at(window(2), window(3), direction));
+            tree.check().unwrap();
+            assert_eq!(rect_of(&tree, 1), rect_of(&before, 1));
+            assert_eq!(rect_of(&tree, 3), expected);
+            assert!(!rect_of(&tree, 2).intersects(&expected));
+            let after = tree.clone();
+            assert!(!tree.split_at(window(2), window(3), direction));
+            assert!(!tree.split_at(window(4), window(5), direction));
+            assert_eq!(tree, after);
+        }
     }
 
     #[test]

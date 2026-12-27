@@ -1,5 +1,8 @@
 //! Main-thread DirectComposition surfaces. All visible contents come from core scenes.
 //! A shared D3D/D2D device serves every monitor; unchanged scenes are never redrawn.
+mod drop_preview;
+pub use drop_preview::DropPreview;
+
 use moon_core::{
     geometry::{Point, Rect},
     ids::{MonitorId, WindowId},

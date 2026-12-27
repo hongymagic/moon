@@ -8,7 +8,7 @@ use crate::{
     world::{Event, PlacementReason, Transition, WindowState, Workspace, World},
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub const MAX_CATALOG_BYTES: usize = 1_048_576;
 
@@ -67,6 +67,7 @@ pub struct CatalogWindow {
 }
 #[derive(Debug, Serialize)]
 pub struct WindowStatus {
+    pub can_drop: bool,
     pub focused: bool,
     pub visible: bool,
     pub floating: bool,
@@ -259,6 +260,7 @@ pub fn catalog(
             monitor_id: workspace.monitor.0.to_string(),
             rect,
             state: WindowStatus {
+                can_drop: !session_suspended && world.can_drop(id),
                 focused: world.focused == Some(id),
                 visible: placement.is_some_and(|p| p.visible) && !session_suspended,
                 floating: window.floating,
@@ -332,6 +334,7 @@ impl Layout {
 #[derive(Clone, Debug)]
 struct Checkpoint {
     layout: Layout,
+    app_workspaces: Arc<BTreeMap<String, String>>,
     label: String,
     config: crate::config::Config,
     monitors: Vec<crate::world::Monitor>,
@@ -378,6 +381,7 @@ impl LayoutUndo {
         if layout != Layout::capture(after) {
             self.checkpoint = Some(Checkpoint {
                 layout,
+                app_workspaces: before.app_workspaces.clone(),
                 label: label.into(),
                 config: after.config.clone(),
                 monitors: after.monitors.clone(),
@@ -450,6 +454,9 @@ impl LayoutUndo {
         next.active = checkpoint.layout.active.clone();
         next.focused = checkpoint.layout.focused;
         next.active_monitor = checkpoint.layout.active_monitor;
+        // A swap may move two windows of the same application. Restore its exact
+        // pre-edit choice instead of letting window ID order choose a workspace.
+        next.app_workspaces = checkpoint.app_workspaces.clone();
         for (&id, saved) in &checkpoint.layout.windows {
             let window = next.windows.get_mut(&id).expect("matched window set");
             let workspace_changed = window.workspace != saved.workspace;
@@ -469,9 +476,6 @@ impl LayoutUndo {
             window.info.monitor = next.workspaces[saved.workspace.index()].monitor;
             if Some(id) == next.focused {
                 window.last_focus = next.revision;
-            }
-            if workspace_changed {
-                next.remember_window_workspace(id)?;
             }
         }
         next.check()?;
@@ -706,16 +710,21 @@ mod tests {
         let item = result.windows.iter().find(|w| w.id == "1").unwrap();
         assert_eq!(item.rect, plan.placements.iter().find(|p| p.id == id).unwrap().rect);
         assert!(!item.state.visible);
+        assert!(item.state.can_drop);
         assert_eq!(item.process_birth, "134391580679147115");
         assert_eq!(item.rules.len(), 1);
         assert!(item.rules[0].matches[0].matched);
         assert!(!item.rules[0].matches[1].matched);
         assert!(item.rules[0].matches[0].conditions.iter().all(|c| c.matched));
         assert_eq!(result.workspaces[1].bounds, world.monitors[0].work_area);
+        let suspended =
+            catalog(&world, &births(&world), "10:1".into(), true, undo.status(&world, true));
+        assert!(suspended.windows.iter().all(|w| !w.state.can_drop));
         world.paused = true;
         let paused =
             catalog(&world, &births(&world), "10:1".into(), false, undo.status(&world, false));
         assert_eq!(paused.windows[0].rect, item.rect);
+        assert!(paused.windows.iter().all(|w| !w.state.can_drop));
         assert!(!paused.undo.available);
         undo.clear();
     }

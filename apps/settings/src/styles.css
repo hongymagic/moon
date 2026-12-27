@@ -1065,6 +1065,29 @@ textarea[aria-invalid="true"] {
 .window-preview.preview-focused {
   border-color: var(--accent);
 }
+button.window-preview {
+  touch-action: none;
+  cursor: grab;
+  outline-offset: -3px;
+  user-select: none;
+}
+button.window-preview:active:not(:disabled) {
+  transform: none;
+}
+.tile-landing {
+  pointer-events: none;
+  position: absolute;
+  border-radius: 4px;
+  outline: 3px dashed var(--accent);
+  outline-offset: -3px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.tile-editor .workspace-canvas {
+  margin: 16px auto 0;
+}
+.tile-editor p {
+  margin-bottom: 8px;
+}
 .window-preview.native-preview-shown > * {
   visibility: hidden;
 }
@@ -1216,7 +1239,8 @@ textarea[aria-invalid="true"] {
   .window-preview.preview-focused {
     border-color: Highlight;
   }
-  .workspace-card.drop-target {
+  .workspace-card.drop-target,
+  .tile-landing {
     outline-color: Highlight;
   }
   .app-initial {

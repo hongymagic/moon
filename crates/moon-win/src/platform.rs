@@ -1,6 +1,7 @@
 //! Checked Win32 effects. Coordinates describe the visible DWM frame in pixels.
 
 pub use moon_core::desktop::WindowObservation;
+mod tile_drag;
 use moon_core::{
     geometry::Rect,
     ids::{MonitorId, WindowId},
@@ -15,6 +16,7 @@ use std::{
     mem::{size_of, size_of_val},
     rc::Rc,
 };
+pub use tile_drag::TileDrag;
 use windows::{
     Win32::{
         Foundation::*,

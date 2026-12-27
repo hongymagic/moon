@@ -9,6 +9,16 @@
         ],
         "type": "string"
       },
+      "DropZone": {
+        "enum": [
+          "center",
+          "left",
+          "right",
+          "top",
+          "bottom"
+        ],
+        "type": "string"
+      },
       "LifecycleAction": {
         "enum": [
           "restart",
@@ -208,6 +218,42 @@
           "revision",
           "target",
           "action"
+        ],
+        "type": "object"
+      },
+      {
+        "properties": {
+          "generation": {
+            "type": "string"
+          },
+          "method": {
+            "const": "tile-drop",
+            "type": "string"
+          },
+          "preview": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/$defs/WindowTarget"
+          },
+          "target": {
+            "$ref": "#/$defs/WindowTarget"
+          },
+          "zone": {
+            "$ref": "#/$defs/DropZone"
+          }
+        },
+        "required": [
+          "method",
+          "generation",
+          "revision",
+          "source",
+          "target",
+          "zone",
+          "preview"
         ],
         "type": "object"
       },
