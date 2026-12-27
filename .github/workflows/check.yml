@@ -239,7 +239,16 @@ jobs:
           $notices = Join-Path (rustc --print sysroot) 'share/doc/rust/COPYRIGHT-library.html'
           $user = .\scripts\build-user-setup.ps1 -Compiler $compiler -Binary "$build\moon.exe" -SettingsBinary "$build\moon-settings.exe" -RustLibraryNotices $notices -Target $env:WINDOWS_TARGET -Version $version -OutputDirectory "$env:RUNNER_TEMP\moon-dist"
           .\scripts\validate-user-setup.ps1 -Installer $user.installer -Binary "$build\moon.exe" -SettingsBinary "$build\moon-settings.exe"
-          .\scripts\validate-live-update.ps1 -Binary "$build\moon.exe" -SettingsBinary "$build\moon-settings.exe" -TestWindow "$build\testwin.exe" -Target $env:WINDOWS_TARGET -Compiler $compiler -RustLibraryNotices $notices
+          $live = @{
+            Binary = "$build\moon.exe"
+            SettingsBinary = "$build\moon-settings.exe"
+            TestWindow = "$build\testwin.exe"
+            Target = $env:WINDOWS_TARGET
+            Compiler = $compiler
+            RustLibraryNotices = $notices
+          }
+          .\scripts\validate-live-update.ps1 @live
+          .\scripts\validate-live-update.ps1 @live -Protected
           cargo build --locked --release --target $env:WINDOWS_TARGET -p moon -p moon-settings --features moon/uiaccess
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $package = .\scripts\package-native-setup.ps1 -Compiler $compiler -Binary "$build\moon.exe" -SettingsBinary "$build\moon-settings.exe" -RustLibraryNotices $notices -Target $env:WINDOWS_TARGET -Version $version -OutputDirectory "$env:RUNNER_TEMP\moon-dist"
@@ -290,6 +299,8 @@ jobs:
           retention-days: 7
           path: |
             target/integration-results.json
+            target/live-update-results.json
+            target/live-update-machine-results.json
             target/startup-assignment-results.json
             target/game-mode-results.json
             target/workspace-tools-results.json
