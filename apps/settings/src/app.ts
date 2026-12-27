@@ -2723,10 +2723,23 @@ function createWindowRule(selected: DesktopWindow): void {
       workspace.append(option);
     }
     workspace.value = selected.workspace;
+    // The live catalog can still use a workspace renamed in this draft.
+    if (workspace.selectedIndex < 0) {
+      const placeholder = el(
+        "option",
+        "",
+        "Choose a workspace from your draft",
+      );
+      placeholder.value = "";
+      placeholder.disabled = true;
+      workspace.prepend(placeholder);
+      workspace.value = "";
+    }
     const preview = el("div", "notice");
     preview.setAttribute("role", "status");
     const update = () => {
       workspace.hidden = action.value !== "workspace";
+      add.disabled = !workspace.hidden && !workspace.value;
       const matched = windows.filter(
         (window) => asciiFold(window.process) === asciiFold(app.value),
       );
@@ -2750,44 +2763,43 @@ function createWindowRule(selected: DesktopWindow): void {
     };
     app.addEventListener("change", update);
     action.addEventListener("change", update);
-    update();
+    workspace.addEventListener("change", update);
     dialog.append(app, action, workspace, preview);
     const actions = el("div", "actions");
-    actions.append(
-      button("Cancel", close),
-      button(
-        "Add rule to draft",
-        () => {
-          const command =
-            action.value === "workspace"
-              ? `move-to-workspace ${JSON.stringify(workspace.value)}`
-              : action.value === "float"
-                ? "set-floating"
-                : action.value;
-          const rule = {
-            ...(action.value === "game"
-              ? { "game-mode": "always", commands: [] }
-              : { commands: [command] }),
-            matches: [{ process: { equals: app.value } }],
-          };
-          const rules = personalRules();
-          if (
-            rules.some(
-              (existing) => JSON.stringify(existing) === JSON.stringify(rule),
-            )
-          ) {
-            toast("This personal rule is already in your draft.");
-            close();
-            return;
-          }
-          stage(["rules"], [...rules, rule]);
+    const add = button(
+      "Add rule to draft",
+      () => {
+        const command =
+          action.value === "workspace"
+            ? `move-to-workspace ${JSON.stringify(workspace.value)}`
+            : action.value === "float"
+              ? "set-floating"
+              : action.value;
+        const rule = {
+          ...(action.value === "game"
+            ? { "game-mode": "always", commands: [] }
+            : { commands: [command] }),
+          matches: [{ process: { equals: app.value } }],
+        };
+        const rules = personalRules();
+        if (
+          rules.some(
+            (existing) => JSON.stringify(existing) === JSON.stringify(rule),
+          )
+        ) {
+          toast("This personal rule is already in your draft.");
           close();
-          switchPage("Rules");
-          toast("Added the app rule to your draft. Save changes to use it.");
-        },
-        "primary",
-      ),
+          return;
+        }
+        stage(["rules"], [...rules, rule]);
+        close();
+        switchPage("Rules");
+        toast("Added the app rule to your draft. Save changes to use it.");
+      },
+      "primary",
     );
+    update();
+    actions.append(button("Cancel", close), add);
     dialog.append(actions);
   });
 }

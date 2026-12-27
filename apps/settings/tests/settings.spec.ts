@@ -2475,6 +2475,54 @@ test("Layout Undo preserves the independent Settings draft", async ({
   expect(host.calls.filter((c) => c.method === "save")).toHaveLength(0);
 });
 
+test("Rule creation after a workspace rename requires a destination from the draft", async ({
+  page,
+}) => {
+  const host = await open(page, {
+    workspaces: [{ name: "1" }, { name: "2" }],
+    "workspace-launch": [{ workspace: "1", apps: ["C:\\Apps\\Code.exe"] }],
+  });
+  await navigate(page, "Workspaces");
+  await page
+    .locator(".list-card")
+    .first()
+    .getByRole("textbox", { name: "Name", exact: true })
+    .fill("Studio");
+  await navigate(page, "Overview");
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  await page.getByRole("button", { name: "Create app rule" }).click();
+  const add = page.getByRole("button", { name: "Add rule to draft" });
+  await expect(add).toBeDisabled();
+  const action = page.getByLabel("Rule behavior");
+  await action.selectOption("pin");
+  await expect(add).toBeEnabled();
+  await action.selectOption("workspace");
+  await expect(add).toBeDisabled();
+  await page.getByLabel("Rule workspace").selectOption("Studio");
+  await add.click();
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual(
+    expect.arrayContaining([
+      {
+        op: "set",
+        path: ["workspace-launch"],
+        value: [{ workspace: "Studio", apps: ["C:\\Apps\\Code.exe"] }],
+      },
+      {
+        op: "set",
+        path: ["rules"],
+        value: [
+          {
+            matches: [{ process: { equals: "Code" } }],
+            commands: ['move-to-workspace "Studio"'],
+          },
+        ],
+      },
+    ]),
+  );
+});
+
 test("Rule creation previews current matches and stages one undoable personal rule", async ({
   page,
 }) => {
