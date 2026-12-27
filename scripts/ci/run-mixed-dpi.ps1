@@ -20,8 +20,8 @@ $release = 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/do
 $publisher = '69DFD3E1CBD49F039463EDFE4C0D876C1DC7FDCD3AEF08700A41355DC6C15FDB'
 $root = 'C:\VirtualDisplayDriver'
 $pnp = Join-Path $env:SystemRoot 'System32\pnputil.exe'
-Add-Type -Path (Join-Path $PSScriptRoot 'VirtualDisplay.cs')
-if ([MoonCI.VirtualDisplay]::Count -ne 1 -or (Test-Path -LiteralPath $root) -or
+$fixture = (Resolve-Path -LiteralPath (Join-Path $BuildDirectory 'examples\mixed_dpi.exe')).ProviderPath
+if ((Test-Path -LiteralPath $root) -or
     (Test-Path 'HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver') -or
     (Test-Path "$env:SystemRoot\System32\DriverStore\FileRepository\mttvdd.inf_*")) {
     throw 'Expected a clean single-display runner without a virtual display driver.'
@@ -99,17 +99,37 @@ $null = New-Item -ItemType Directory -Path $root
 try {
     Write-DisplaySettings
     $inf = Install-DisplayPackage
+    $start = [Diagnostics.ProcessStartInfo]::new($fixture)
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $display = [Diagnostics.Process]::Start($start)
     try {
-        [MoonCI.VirtualDisplay]::Connect()
-        & (Join-Path $PSScriptRoot '..\integration.ps1') -BuildDirectory $BuildDirectory -MixedDpiOnly -ReportPath $ReportPath
-    } catch {
-        if ([MoonCI.VirtualDisplay]::Instance) {
-            & $pnp /enum-devices /instanceid ([MoonCI.VirtualDisplay]::Instance) /drivers
+        $ready = $display.StandardOutput.ReadLineAsync()
+        if (!$ready.Wait(75000) -or $ready.Result -ne 'ready' -or $display.HasExited) {
+            & $pnp /enum-devices /class Display /drivers
+            throw 'The temporary display did not become ready.'
         }
-        throw
+        & (Join-Path $PSScriptRoot '..\integration.ps1') -BuildDirectory $BuildDirectory -MixedDpiOnly -ReportPath $ReportPath
     } finally {
-        [MoonCI.VirtualDisplay]::Disconnect()
+        try {
+            $display.StandardInput.Close()
+            if (!$display.WaitForExit(20000)) {
+                $display.Kill()
+                $display.WaitForExit()
+                throw 'Timed out removing the temporary display.'
+            }
+            if ($display.ExitCode -ne 0) { throw "Display helper failed ($($display.ExitCode))." }
+        } finally { $display.Dispose() }
     }
+} catch {
+    if (!(Test-Path -LiteralPath $ReportPath)) {
+        ConvertTo-Json -AsArray -InputObject @{
+            name='display setup'; passed=$false; error=$_.Exception.Message
+            revision=$env:GITHUB_SHA; architecture=$architecture
+        } | Set-Content -LiteralPath $ReportPath
+    }
+    throw
 } finally {
     if ($inf) {
         & $pnp /delete-driver $inf

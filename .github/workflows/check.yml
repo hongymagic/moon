@@ -129,8 +129,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build native Moon and testwin
-        run: cargo build --locked --release --target $env:WINDOWS_TARGET -p moon -p testwin
+      - name: Build Moon, testwin and the native display fixture
+        run: cargo build --locked --release --target $env:WINDOWS_TARGET -p moon -p moon-win -p testwin --bins --example mixed_dpi
       - name: Exercise both directions across two Windows display scales
         env:
           MOON_TEST_RUNNER_ENVIRONMENT: ${{ runner.environment }}
