@@ -582,6 +582,26 @@ mod tests {
     }
 
     #[test]
+    fn launch_undo_captures_new_slots_but_reselection_only_navigates() {
+        let mut w = fixture(&["alpha", "beta"]);
+        apply(&mut w, Event::Command(Command::Workspace("2".into())));
+        let active = reduce(&w, launch()).unwrap().world;
+        assert_eq!(active.workspaces, w.workspaces);
+        assert_eq!(active.active, w.active);
+        let mut undo = LayoutUndo::default();
+        assert!(undo.record(&w, &active, "Recall"));
+        assert!(undo.transition(&active).unwrap().world.pending_launches().is_empty());
+        let mut away = active.clone();
+        apply(&mut away, Event::Command(Command::Workspace("1".into())));
+        let again = reduce(&away, launch()).unwrap().world;
+        assert_eq!(again.pending_launches(), active.pending_launches());
+        assert!(!undo.record(&away, &again, "Recall again"));
+        let restored = undo.transition(&again).unwrap().world;
+        assert_eq!(restored.active, w.active);
+        assert!(restored.pending_launches().is_empty());
+    }
+
+    #[test]
     fn launch_undo_cancels_jobs_without_resurrecting_expired_slots_or_losing_live_edits() {
         let mut w = fixture(&["alpha", "beta", "gamma", "delta"]);
         apply(&mut w, Event::WindowAdded(app(1, "alpha")));

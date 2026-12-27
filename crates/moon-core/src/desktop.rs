@@ -335,6 +335,20 @@ struct Layout {
     active_monitor: MonitorId,
 }
 impl Layout {
+    /// Navigation is restored as part of a layout edit, but changing just
+    /// focus or the active workspace must not replace an existing checkpoint.
+    fn changed(before: &World, after: &World) -> bool {
+        before.workspaces.iter().map(|ws| &ws.tree).ne(after.workspaces.iter().map(|ws| &ws.tree))
+            || before.windows.len() != after.windows.len()
+            || before.windows.iter().any(|(id, window)| {
+                after
+                    .windows
+                    .get(id)
+                    .is_none_or(|next| WindowLayout::from(window) != WindowLayout::from(next))
+            })
+            || before.pending_launches() != after.pending_launches()
+    }
+
     fn capture(world: &World) -> Self {
         Self {
             workspaces: world.workspaces.clone(),
@@ -393,10 +407,9 @@ impl LayoutUndo {
         )
     }
     pub fn record(&mut self, before: &World, after: &World, label: &str) -> bool {
-        let layout = Layout::capture(before);
-        if layout != Layout::capture(after) {
+        if Layout::changed(before, after) {
             self.checkpoint = Some(Checkpoint {
-                layout,
+                layout: Layout::capture(before),
                 revision: before.revision,
                 app_workspaces: before.app_workspaces.clone(),
                 saved_layouts: before.saved_layouts.clone(),
