@@ -20,6 +20,14 @@ pub enum Command {
     ToggleFloating,
     SetFloating,
     SetTiling,
+    Pin,
+    Unpin,
+    TogglePin,
+    ScratchpadStash,
+    ScratchpadShow,
+    ScratchpadHide,
+    ScratchpadToggle,
+    ScratchpadRelease,
     Workspace(String),
     MoveToWorkspace { workspace: String, follow: bool },
     FocusMonitor(Direction),
@@ -117,6 +125,14 @@ impl FromStr for Command {
             }
             ["set-floating"] => Ok(Self::SetFloating),
             ["set-tiling"] => Ok(Self::SetTiling),
+            ["pin"] => Ok(Self::Pin),
+            ["unpin"] => Ok(Self::Unpin),
+            ["toggle-pin"] => Ok(Self::TogglePin),
+            ["scratchpad", "stash"] => Ok(Self::ScratchpadStash),
+            ["scratchpad", "show"] => Ok(Self::ScratchpadShow),
+            ["scratchpad", "hide"] => Ok(Self::ScratchpadHide),
+            ["scratchpad", "toggle"] => Ok(Self::ScratchpadToggle),
+            ["scratchpad", "release"] => Ok(Self::ScratchpadRelease),
             ["focus-monitor", d] => Ok(Self::FocusMonitor(direction(d)?)),
             ["move-to-monitor", d] => Ok(Self::MoveToMonitor(direction(d)?)),
             ["pause" | "toggle-pause"] => Ok(Self::Pause),
@@ -147,6 +163,12 @@ impl Command {
             Self::Balance => "Balance layout",
             Self::ToggleDirection | Self::Direction(_) => "Change split direction",
             Self::ToggleFloating | Self::SetFloating | Self::SetTiling => "Change floating state",
+            Self::Pin | Self::Unpin | Self::TogglePin => "Change pin",
+            Self::ScratchpadStash => "Stash window",
+            Self::ScratchpadShow | Self::ScratchpadHide | Self::ScratchpadToggle => {
+                "Change scratchpad visibility"
+            }
+            Self::ScratchpadRelease => "Release scratchpad window",
             Self::ToggleFullscreen => "Change fullscreen state",
             Self::MoveToWorkspace { .. } => "Move window to workspace",
             Self::MoveToMonitor(_) => "Move window to monitor",
@@ -162,14 +184,32 @@ pub enum WindowAction {
     MoveToWorkspace { workspace: String, follow: bool },
     Float,
     Tile,
+    Pin,
+    Unpin,
+    ScratchpadStash,
+    ScratchpadShow,
+    ScratchpadHide,
+    ScratchpadRelease,
 }
 impl WindowAction {
+    pub(crate) fn into_command(self) -> Option<Command> {
+        Some(match self {
+            Self::Focus => return None,
+            Self::MoveToWorkspace { workspace, follow } => {
+                Command::MoveToWorkspace { workspace, follow }
+            }
+            Self::Float => Command::SetFloating,
+            Self::Tile => Command::SetTiling,
+            Self::Pin => Command::Pin,
+            Self::Unpin => Command::Unpin,
+            Self::ScratchpadStash => Command::ScratchpadStash,
+            Self::ScratchpadShow => Command::ScratchpadShow,
+            Self::ScratchpadHide => Command::ScratchpadHide,
+            Self::ScratchpadRelease => Command::ScratchpadRelease,
+        })
+    }
     pub fn layout_label(&self) -> Option<&'static str> {
-        match self {
-            Self::Focus => None,
-            Self::MoveToWorkspace { .. } => Some("Move window to workspace"),
-            Self::Float | Self::Tile => Some("Change floating state"),
-        }
+        self.clone().into_command()?.layout_label()
     }
 }
 
@@ -184,6 +224,26 @@ pub(crate) fn workspace_command(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_and_scratchpad_commands_require_exact_arguments_and_support_undo() {
+        for (input, expected) in [
+            ("pin", Command::Pin),
+            ("unpin", Command::Unpin),
+            ("toggle-pin", Command::TogglePin),
+            ("scratchpad stash", Command::ScratchpadStash),
+            ("scratchpad show", Command::ScratchpadShow),
+            ("scratchpad hide", Command::ScratchpadHide),
+            ("scratchpad toggle", Command::ScratchpadToggle),
+            ("scratchpad release", Command::ScratchpadRelease),
+        ] {
+            assert_eq!(input.parse::<Command>().unwrap(), expected);
+            assert!(expected.layout_label().is_some());
+            assert!(format!("{input} extra").parse::<Command>().is_err());
+        }
+        assert!("scratchpad".parse::<Command>().is_err());
+    }
+
     #[test]
     fn validates_percentages_and_arguments() {
         assert!("resize width NaN%".parse::<Command>().is_err());

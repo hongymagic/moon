@@ -122,8 +122,10 @@ For a profile, `values` has these required fields:
 | `gaps` | `{ "inner": number, "outer": number }` |
 | `workspaces` | Workspace configuration rows: name and optional icon, colour, monitor and gaps |
 | `monitors` | Monitor configuration rows: name and optional gaps, `bar-enabled` and `bar-height` |
+| `single-window-max-width` | Logical pixels, zero for no limit. Older profiles default to zero. |
 | `workspace-animation`, `cursor-jump`, `focus-follows-cursor` | Booleans |
 
+Desktop drag and bar preview preferences stay local when themes or profiles are applied.
 The exact workspace colour key is `color`, as in the configuration. Unknown
 fields at every typed level and unsupported versions are rejected. Imports are
 data only: they do not run commands or open applications. Names contain 1–64

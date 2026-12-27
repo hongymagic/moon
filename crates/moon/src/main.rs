@@ -294,11 +294,17 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
     };
     let (id, action) = words
         .split_first()
-        .context("Use moon window ID focus|float|tile|move-to-workspace NAME [--follow]")?;
+        .context("Use moon window ID ACTION. See moon help for supported actions")?;
     let action = match action {
         [action] if action == "focus" => WindowAction::Focus,
         [action] if action == "float" => WindowAction::Float,
         [action] if action == "tile" => WindowAction::Tile,
+        [action] if action == "pin" => WindowAction::Pin,
+        [action] if action == "unpin" => WindowAction::Unpin,
+        [action] if action == "scratchpad-stash" => WindowAction::ScratchpadStash,
+        [action] if action == "scratchpad-show" => WindowAction::ScratchpadShow,
+        [action] if action == "scratchpad-hide" => WindowAction::ScratchpadHide,
+        [action] if action == "scratchpad-release" => WindowAction::ScratchpadRelease,
         [action, names @ ..] if action == "move-to-workspace" && !names.is_empty() => {
             let follow = names.last().is_some_and(|name| name == "--follow");
             let names = if follow { &names[..names.len() - 1] } else { names };
@@ -307,7 +313,7 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
             }
             WindowAction::MoveToWorkspace { workspace: names.join(" "), follow }
         }
-        _ => bail!("Window action must be focus, float, tile or move-to-workspace NAME [--follow]"),
+        _ => bail!("Unknown window action. See moon help"),
     };
     let target = catalog["windows"]
         .as_array()
@@ -350,6 +356,9 @@ moon settings                Open Moon Settings\n\
 moon overview                Search and arrange managed windows\n\
 moon undo                    Undo the last deliberate layout change\n\
 moon window ID focus|float|tile|move-to-workspace NAME [--follow]\n\
+moon window ID pin|unpin|scratchpad-stash|scratchpad-show|scratchpad-hide|scratchpad-release\n\
+moon pin|unpin|toggle-pin     Keep a float visible across workspaces on its monitor\n\
+moon scratchpad stash|show|hide|release|toggle\n\
 moon query [world|stats|windows|monitors|transactions|config|restart-config|shortcuts|overview|desktop|undo]\n\
 moon subscribe               Stream committed state changes\n\
 moon config default|show|validate|schema|reference|migrate|path\n\
@@ -439,6 +448,17 @@ mod tests {
             request["action"],
             serde_json::json!({"type":"move-to-workspace","workspace":"Web Browsing","follow":true})
         );
+        for action in [
+            "pin",
+            "unpin",
+            "scratchpad-stash",
+            "scratchpad-show",
+            "scratchpad-hide",
+            "scratchpad-release",
+        ] {
+            let request = window_request(&["42", action].map(str::to_owned), &catalog).unwrap();
+            assert_eq!(request["action"], serde_json::json!({"type":action}));
+        }
         assert!(window_request(&["43", "focus"].map(str::to_owned), &catalog).is_err());
         assert!(window_request(&["42", "exec", "example"].map(str::to_owned), &catalog).is_err());
     }

@@ -792,7 +792,7 @@ impl Daemon {
                     w.info.process_id == info.process_id
                         && !w.app_dialog
                         && !w.suspended
-                        && world.workspace_visible(w.workspace)
+                        && world.window_visible(w)
                 })
                 .map_or(info.monitor, |w| world.workspaces[w.workspace.index()].monitor);
             Event::DialogAdded { info, monitor, activate: foreground == Some(id) }
@@ -812,6 +812,7 @@ impl Daemon {
     fn newly_recognized_dialog(&self, world: &World, id: WindowId) -> Option<Event> {
         let window = world.windows.get(&id)?;
         if window.app_dialog
+            || window.scratchpad.is_some_and(|s| !s.shown)
             || window.fullscreen
             || world.game_protected(id)
             || world.is_native_presenter(id)
@@ -829,7 +830,7 @@ impl Daemon {
             .filter(|p| p.visible && !p.floating)
             .filter(|_| {
                 !window.suspended
-                    && world.workspace_visible(window.workspace)
+                    && world.window_visible(window)
                     && self
                         .placement_started
                         .get(&id)
@@ -901,7 +902,7 @@ impl Daemon {
             let focus = if startup && self.options.resume { None } else { foreground };
             if let Some(id) = focus
                 && next.windows.get(&id).is_some_and(|window| {
-                    !window.suspended && (startup || next.workspace_visible(window.workspace))
+                    !window.suspended && (startup || next.window_visible(window))
                 })
                 && next.focused != Some(id)
             {
@@ -1132,10 +1133,22 @@ impl Daemon {
             self.undo_births.clear();
         }
         let workspace_changed = self.world.active != transition.world.active;
+        let refresh_pins = workspace_changed
+            || self.world.focused != transition.world.focused
+            || transition.world.windows.iter().any(|(id, w)| {
+                w.pinned
+                    && self
+                        .world
+                        .windows
+                        .get(id)
+                        .is_none_or(|old| !old.pinned || old.suspended != w.suspended)
+            });
         let owner_moved = !self.owned_dialogs.is_empty()
             && self.world.windows.iter().any(|(id, old)| {
                 transition.world.windows.get(id).is_none_or(|new| {
-                    new.workspace != old.workspace || new.info.monitor != old.info.monitor
+                    new.workspace != old.workspace
+                        || new.info.monitor != old.info.monitor
+                        || self.world.window_visible(old) != transition.world.window_visible(new)
                 })
             });
         // A new committed revision invalidates the cached drag targets.
@@ -1151,6 +1164,9 @@ impl Daemon {
         if let Err(error) = self.apply(transition.plan, kind == "command", workspace_changed) {
             self.carousel.cancel();
             return Err(error);
+        }
+        if refresh_pins {
+            self.raise_pins();
         }
         if !self.desktop_active() {
             self.carousel.suspend();
@@ -1227,6 +1243,17 @@ impl Daemon {
                 continue;
             };
             if old_workspace == new_workspace {
+                continue;
+            }
+            // Keep shared windows stationary. A full-page thumbnail would
+            // obscure a pin or briefly reveal a dismissed scratchpad.
+            if [next, &self.world].iter().any(|state| {
+                state.windows.values().any(|w| {
+                    (w.pinned || w.scratchpad.is_some_and(|s| s.shown))
+                        && !w.suspended
+                        && state.workspaces[w.workspace.index()].monitor == monitor.id
+                })
+            }) {
                 continue;
             }
             // A workspace is one canvas. Preserve tile geometry and place floating
@@ -1453,7 +1480,7 @@ impl Daemon {
             Some(platform::NativePrompt::OwnedDialog) => platform::modal_owner(id)
                 .and_then(|owner| self.managed_dialog_owner(owner))
                 .and_then(|owner| self.world.windows.get(&owner))
-                .is_none_or(|w| self.world.workspace_visible(w.workspace)),
+                .is_none_or(|w| self.world.window_visible(w)),
             Some(_) => true,
             None => false,
         }
@@ -1547,8 +1574,8 @@ impl Daemon {
             false
         };
         let managed_owner = self.managed_dialog_owner(owner);
-        let hidden_owner = managed_owner
-            .is_some_and(|id| !self.world.workspace_visible(self.world.windows[&id].workspace));
+        let hidden_owner =
+            managed_owner.is_some_and(|id| !self.world.window_visible(&self.world.windows[&id]));
         if !hidden_owner {
             if parked {
                 self.restore_owned_dialog(id)?;
@@ -1736,6 +1763,55 @@ impl Daemon {
         {
             self.handoff_focus = None;
             self.focus_native(Some(focus));
+        }
+        self.raise_pins();
+    }
+    // A pin can sit above ordinary tiles on its own display. Never make
+    // a client globally topmost or raise it over a prompt, game or presenter.
+    fn raise_pins(&mut self) {
+        if self.quit
+            || self.world.paused
+            || self.handoff_pending()
+            || self.handoff_retry
+            || self.world.games.foreground.is_some()
+            || !self.desktop_active()
+            || !self.world.windows.values().any(|w| w.pinned && !w.suspended)
+        {
+            return;
+        }
+        let Some(id) = platform::foreground() else { return };
+        let Some(tile) = self.world.windows.get(&id) else { return };
+        let monitor = self.world.workspaces[tile.workspace.index()].monitor;
+        if tile.floating
+            || tile.fullscreen
+            || tile.app_dialog
+            || tile.suspended
+            || !self.world.window_visible(tile)
+            || !self.owns_native_window(id)
+            || self.world.presenting_on(monitor)
+            || self.prompt_holds_focus()
+        {
+            return;
+        }
+        for (&pin, w) in &self.world.windows {
+            if w.pinned
+                && !w.suspended
+                && self.world.workspaces[w.workspace.index()].monitor == monitor
+                && self.journal.windows.get(&pin).is_some_and(|original| {
+                    original.process_id == w.info.process_id
+                        && runtime::process_matches(original.process_id, original.process_birth)
+                            .unwrap_or(false)
+                })
+                && platform::window_enabled(pin)
+                && platform::window_on_current_virtual_desktop(pin).unwrap_or(false)
+                && platform::visible_on_screen(pin, &self.world.monitors)
+                && self.owns_native_window(pin)
+                && self.desktop_active()
+                && platform::foreground() == Some(id)
+                && platform::raise_without_activation(pin).is_err()
+            {
+                self.diagnostics.failed(self.world.revision, Some(pin), "raise-pin");
+            }
         }
     }
     fn apply(
@@ -2074,7 +2150,7 @@ impl Daemon {
                         && let Some(monitor) = platform::window_owner(id)
                             .and_then(|owner| self.managed_dialog_owner(owner))
                             .and_then(|owner| self.world.windows.get(&owner))
-                            .filter(|w| self.world.workspace_visible(w.workspace))
+                            .filter(|w| self.world.window_visible(w))
                             .map(|w| self.world.workspaces[w.workspace.index()].monitor)
                             .or(self.prompt_origin)
                             .and_then(|monitor| self.world.monitor(monitor))
@@ -2095,7 +2171,7 @@ impl Daemon {
         } else if kind == 3
             && foreground.is_some_and(|current| platform::native_prompt(current).is_some())
             && let Some(window) = self.world.windows.get(&id)
-            && self.world.workspace_visible(window.workspace)
+            && self.world.window_visible(window)
             && self.owns_native_window(id)
         {
             // An invoker and its panel can both gain focus before the pump drains
@@ -2155,13 +2231,15 @@ impl Daemon {
             self.reconcile_hidden_placement(placement.clone())?;
         }
         if kind == 3 && self.world.windows.contains_key(&id) {
+            if self.world.windows[&id].scratchpad.is_some_and(|s| !s.shown) {
+                if let Some(placement) = self.applied.get(&id).filter(|p| !p.visible) {
+                    self.reconcile_hidden_placement(placement.clone())?;
+                }
+                return Ok(());
+            }
             if self.handoff_pending()
                 && self.handoff_foreground == Some(id)
-                && self
-                    .world
-                    .windows
-                    .get(&id)
-                    .is_some_and(|w| !self.world.workspace_visible(w.workspace))
+                && self.world.windows.get(&id).is_some_and(|w| !self.world.window_visible(w))
             {
                 // An old foreground notification can reach the pump while its
                 // workspace still covers an incoming client that is busy resizing.
@@ -2406,14 +2484,14 @@ impl Daemon {
                 .world
                 .windows
                 .get(&id)
-                .is_none_or(|w| w.suspended || self.world.workspace_visible(w.workspace))
+                .is_none_or(|w| w.suspended || self.world.window_visible(w))
             || self.app_owns_frame(id)
             || !self.owns_native_window(id)
             || !platform::visible_on_screen(id, &self.world.monitors)
         {
             return Ok(());
         }
-        if platform::foreground() == Some(id) {
+        if platform::foreground() == Some(id) && self.world.windows[&id].scratchpad.is_none() {
             self.commit(Event::WindowFocused(id), "foreground")?;
         } else {
             self.applied.remove(&id);
@@ -2485,9 +2563,11 @@ impl Daemon {
     }
     fn commit_suspension(&mut self, id: WindowId, suspended: bool) -> Result<()> {
         let event = if !suspended
-            && self.world.windows.get(&id).is_some_and(|w| {
-                w.native_dialog_geometry && self.world.workspace_visible(w.workspace)
-            })
+            && self
+                .world
+                .windows
+                .get(&id)
+                .is_some_and(|w| w.native_dialog_geometry && self.world.window_visible(w))
             && platform::cloaked(id).is_ok_and(|flags| flags == 0)
             && let Ok(frame) = platform::window_rect(id)
         {
@@ -2913,6 +2993,11 @@ fn keyboard_targets_window(command: &moon_core::command::Command) -> bool {
         command,
         Command::Move(_)
             | Command::Resize { .. }
+            | Command::Pin
+            | Command::Unpin
+            | Command::TogglePin
+            | Command::ScratchpadStash
+            | Command::ScratchpadRelease
             | Command::ToggleFullscreen
             | Command::ToggleFloating
             | Command::SetFloating

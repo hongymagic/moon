@@ -1331,6 +1331,21 @@ fn await_foreground(handle: HWND) -> bool {
     }
 }
 
+/// Keep the current foreground and the client's existing topmost status.
+pub fn raise_without_activation(id: WindowId) -> Result<()> {
+    unsafe {
+        SetWindowPos(
+            hwnd(id),
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+        )
+    }
+}
+
 pub fn focus(id: WindowId) -> Result<()> {
     focus_if(id, || true)?;
     if foreground() == Some(id) {

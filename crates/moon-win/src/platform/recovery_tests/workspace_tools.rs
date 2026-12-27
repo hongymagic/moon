@@ -234,3 +234,59 @@ fn tile_drop_outline_is_hollow_and_leaves_real_windows_in_place_until_commit() -
         Ok(())
     })
 }
+
+#[test]
+fn workspace_hover_is_nonactivating_and_does_not_reveal_hidden_windows() -> Result<()> {
+    on_private_desktop(|f| {
+        let [a, b, _] = f.ids;
+        unsafe { SetWindowTextW(hwnd(a), w!("Private document title"))? };
+        f.add(a)?;
+        f.add(b)?;
+        f.command("workspace 2")?;
+        crate::surfaces::check_workspace_hover(&f.world)?;
+        assert!(!visible_on_screen(a, &f.world.monitors));
+        assert!(!visible_on_screen(b, &f.world.monitors));
+        Ok(())
+    })
+}
+
+#[test]
+fn pin_and_scratchpad_follow_workspace_changes_without_stealing_activation() -> Result<()> {
+    on_private_desktop(|f| {
+        let [a, scratch, pin] = f.ids;
+        for id in f.ids {
+            f.add(id)?;
+        }
+        f.command("pin")?;
+        let pinned = window_rect(pin)?;
+        f.event(Event::WindowFocused(scratch))?;
+        f.command("scratchpad stash")?;
+        assert!(!visible_on_screen(scratch, &f.world.monitors));
+        f.command("workspace 2")?;
+        assert!(!visible_on_screen(a, &f.world.monitors));
+        let active = unsafe { GetActiveWindow() };
+        raise_without_activation(pin)?;
+        assert_eq!(unsafe { GetActiveWindow() }, active);
+        let style = unsafe { GetWindowLongPtrW(hwnd(pin), GWL_EXSTYLE) } as u32;
+        assert_eq!(style & WS_EX_TOPMOST.0, 0);
+        assert_eq!(window_rect(pin)?, pinned);
+        f.command("scratchpad show")?;
+        assert!(visible_on_screen(scratch, &f.world.monitors));
+        let center = f.world.monitors[0].work_area.center();
+        let shown = window_rect(scratch)?.center();
+        assert!(center.x.abs_diff(shown.x) <= 1 && center.y.abs_diff(shown.y) <= 1);
+        f.command("workspace 1")?;
+        assert!(visible_on_screen(a, &f.world.monitors));
+        assert!(!visible_on_screen(scratch, &f.world.monitors));
+        assert_eq!(window_rect(pin)?, pinned);
+        f.command("scratchpad toggle")?;
+        f.command("scratchpad release")?;
+        assert!(!window_rect(a)?.intersects(&window_rect(scratch)?));
+        f.event(Event::WindowFocused(pin))?;
+        f.command("unpin")?;
+        f.command("workspace 2")?;
+        assert!(!visible_on_screen(pin, &f.world.monitors));
+        assert!(!visible_on_screen(scratch, &f.world.monitors));
+        Ok(())
+    })
+}

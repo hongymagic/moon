@@ -1,4 +1,6 @@
 //! Single-writer state machine. Every OS effect is described by a Plan.
+mod overlays;
+
 use crate::{
     command::Command,
     config::Config,
@@ -87,6 +89,12 @@ struct RuleCommand {
     command: Command,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scratchpad {
+    pub shown: bool,
+    last_used: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
     pub info: WindowInfo,
@@ -94,6 +102,10 @@ pub struct WindowState {
     pub placement: PlacementReason,
     pub workspace: WorkspaceId,
     pub floating: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratchpad: Option<Scratchpad>,
     /// An ownerless application dialog still participates in Moon workspaces.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub app_dialog: bool,
@@ -400,6 +412,12 @@ impl World {
     pub fn workspace_visible(&self, id: WorkspaceId) -> bool {
         self.active.values().any(|&active| active == id)
     }
+    /// Logical visibility independent of native minimization and game suspension.
+    pub fn window_visible(&self, window: &WindowState) -> bool {
+        window.pinned
+            || (window.scratchpad.is_none_or(|s| s.shown)
+                && self.workspace_visible(window.workspace))
+    }
     fn window_commands(&self, info: &WindowInfo) -> Result<Vec<RuleCommand>, String> {
         let mut commands = Vec::new();
         for (index, rule) in self.config.rules.iter().enumerate() {
@@ -467,6 +485,8 @@ impl World {
                 placement,
                 workspace,
                 floating,
+                pinned: false,
+                scratchpad: None,
                 app_dialog,
                 explicit_floating: None,
                 native_dialog_geometry: false,
@@ -481,7 +501,17 @@ impl World {
             let anchor = self.workspaces[workspace.index()].focused;
             self.workspaces[workspace.index()].tree.insert(id, anchor);
         }
-        for RuleCommand { number, command } in commands {
+        // Resolve the display before pinning. Both orders of 'pin' and a
+        // workspace assignment must keep the window on the requested display.
+        let mut pin = false;
+        for RuleCommand { number, mut command } in commands {
+            if command == Command::Pin {
+                if app_dialog {
+                    continue;
+                }
+                pin = true;
+                command = Command::SetFloating;
+            }
             let before = self.windows[&id].workspace;
             let route = matches!(command, Command::MoveToWorkspace { .. });
             if matches!(
@@ -492,6 +522,7 @@ impl World {
                 placement.mode_rule = Some(number);
             }
             self.command(command, effects, Some(id))?;
+            pin &= self.windows[&id].floating;
             // A named assignment applies even on the active workspace. A directional
             // monitor move, however, can fail to find a neighboring display.
             if route || self.windows[&id].workspace != before {
@@ -501,7 +532,9 @@ impl World {
         }
         // Admission shares the normal move and toggle implementations. Discard
         // transient manual marks from those calls and record the actual result.
+        pin &= self.can_pin(id);
         let window = self.windows.get_mut(&id).expect("ignore rules return before admission");
+        window.pinned = pin;
         placement.initial_workspace = Some(window.workspace.index() + 1);
         placement.initial_floating = Some(window.floating);
         window.placement = placement;
@@ -535,7 +568,7 @@ impl World {
             && let Some(window) = self.windows.get(&id)
             && self.games.foreground.is_none()
             && !self.game_protected(id)
-            && self.workspace_visible(window.workspace)
+            && self.window_visible(window)
         {
             self.set_focus(Some(id));
         }
@@ -547,7 +580,9 @@ impl World {
         native_frame: Option<Rect>,
     ) -> Result<bool, String> {
         let Some(window) = self.windows.get(&id) else { return Ok(false) };
-        if window.app_dialog {
+        // Defer reclassification until the next intentional reveal. Native
+        // metadata changes must never pull a stashed window onto the desktop.
+        if window.app_dialog || window.scratchpad.is_some_and(|s| !s.shown) {
             return Ok(false);
         }
         // Older journals lack mode provenance. Consult only float/tile directives:
@@ -556,6 +591,7 @@ impl World {
             Some(choice) => Some(choice),
             None => rule_floating(&self.window_commands(&window.info)?),
         };
+        self.leave_overlay(id);
         let window = self.windows.get_mut(&id).unwrap();
         window.app_dialog = true;
         window.explicit_floating = explicit;
@@ -585,6 +621,8 @@ impl World {
     pub(crate) fn remember_window_workspace(&mut self, id: WindowId) -> Result<(), String> {
         let window = &self.windows[&id];
         if !window.app_dialog
+            && !window.pinned
+            && window.scratchpad.is_none()
             && let Some(app) = unassigned_app(&window.info, &self.window_commands(&window.info)?)
         {
             self.remember_app_workspace(app, window.workspace);
@@ -645,8 +683,13 @@ impl World {
             }
             window.info.monitor = monitor;
         }
-        if self.focused.is_some_and(|id| !self.workspace_visible(self.windows[&id].workspace)) {
+        self.dismiss_inactive_scratchpad();
+        if self.focused.is_some_and(|id| !self.window_visible(&self.windows[&id])) {
             self.set_focus(self.fallback_focus(self.current_workspace()));
+        } else if let Some(id) = self.focused
+            && self.windows[&id].pinned
+        {
+            self.active_monitor = self.workspaces[self.windows[&id].workspace.index()].monitor;
         }
         Ok(())
     }
@@ -714,7 +757,7 @@ impl World {
                 placements.push(Placement {
                     id,
                     rect,
-                    visible: self.workspace_visible(workspace.id),
+                    visible: self.window_visible(window),
                     fullscreen,
                     floating: window.floating,
                 });
@@ -744,10 +787,18 @@ impl World {
                 .is_some_and(|w| self.games.covers(self.workspaces[w.workspace.index()].monitor))
     }
     pub fn can_drop(&self, id: WindowId) -> bool {
+        self.can_manage(id) && !self.windows[&id].floating
+    }
+    pub fn can_pin(&self, id: WindowId) -> bool {
+        self.can_manage(id) && self.windows[&id].scratchpad.is_none()
+    }
+    pub fn can_stash(&self, id: WindowId) -> bool {
+        self.can_manage(id) && !self.windows[&id].pinned
+    }
+    fn can_manage(&self, id: WindowId) -> bool {
         !self.paused
             && self.windows.get(&id).is_some_and(|window| {
                 !window.suspended
-                    && !window.floating
                     && !window.app_dialog
                     && !window.fullscreen
                     && !self.is_native_presenter(id)
@@ -805,12 +856,27 @@ impl World {
                 return Err("workspace focus is stale".into());
             }
         }
+        let mut shown = false;
         for (&id, window) in &self.windows {
             if window.info.id != id
                 || window.workspace.index() >= self.workspaces.len()
                 || (!window.floating && !tiled.contains(&id))
             {
                 return Err("window membership is invalid".into());
+            }
+            if (window.pinned || window.scratchpad.is_some())
+                && (!window.floating
+                    || window.app_dialog
+                    || window.fullscreen
+                    || (window.pinned && window.scratchpad.is_some()))
+            {
+                return Err("invalid pinned or scratchpad window".into());
+            }
+            if window.scratchpad.is_some_and(|s| s.shown) {
+                if shown || window.suspended || !self.workspace_visible(window.workspace) {
+                    return Err("invalid scratchpad visibility".into());
+                }
+                shown = true;
             }
         }
         if self.monitor(self.active_monitor).is_none()
@@ -824,9 +890,7 @@ impl World {
             }
         }
         if self.focused.is_some_and(|id| {
-            self.windows
-                .get(&id)
-                .is_none_or(|w| w.suspended || !self.workspace_visible(w.workspace))
+            self.windows.get(&id).is_none_or(|w| w.suspended || !self.window_visible(w))
         }) {
             return Err("focus is absent or hidden".into());
         }
@@ -848,7 +912,10 @@ impl World {
         let Some(window) = self.windows.get(&id).filter(|w| !w.suspended) else {
             return false;
         };
-        if !self.workspace_visible(window.workspace) {
+        if window.scratchpad.is_some_and(|s| !s.shown) {
+            return false;
+        }
+        if !self.window_visible(window) {
             self.switch_workspace(window.workspace);
         }
         self.set_focus(Some(id));
@@ -859,7 +926,7 @@ impl World {
             .focused
             .filter(|id| {
                 !self.games.sessions.contains_key(id)
-                    && self.windows.get(id).is_some_and(|w| !w.suspended)
+                    && self.windows.get(id).is_some_and(|w| !w.suspended && self.window_visible(w))
             })
             .or_else(|| {
                 self.windows
@@ -867,7 +934,21 @@ impl World {
                     .filter(|(id, w)| {
                         w.workspace == workspace
                             && !w.suspended
+                            && self.window_visible(w)
                             && !self.games.sessions.contains_key(id)
+                    })
+                    .max_by_key(|(_, w)| w.last_focus)
+                    .map(|(&id, _)| id)
+            })
+            .or_else(|| {
+                self.windows
+                    .iter()
+                    .filter(|(id, w)| {
+                        w.pinned
+                            && !w.suspended
+                            && !self.games.sessions.contains_key(id)
+                            && self.workspaces[w.workspace.index()].monitor
+                                == self.workspaces[workspace.index()].monitor
                     })
                     .max_by_key(|(_, w)| w.last_focus)
                     .map(|(&id, _)| id)
@@ -877,6 +958,7 @@ impl World {
         let monitor = self.workspaces[id.index()].monitor;
         self.active.insert(monitor, id);
         self.active_monitor = monitor;
+        self.dismiss_inactive_scratchpad();
         self.set_focus(self.fallback_focus(id));
     }
     fn remove_window(&mut self, id: WindowId) {
@@ -1019,7 +1101,10 @@ impl World {
         // changes on every focus event, so sorting by it would trap a cycle.
         let mut order = self.workspaces[workspace.index()].tree.windows();
         order.extend(self.windows.iter().filter_map(|(&id, window)| {
-            (window.workspace == workspace && window.floating).then_some(id)
+            (window.floating
+                && self.window_visible(window)
+                && self.workspaces[window.workspace.index()].monitor == self.active_monitor)
+                .then_some(id)
         }));
         order.retain(|id| !self.windows[id].suspended && !self.games.sessions.contains_key(id));
         if previous {
@@ -1156,8 +1241,32 @@ impl World {
                 self.workspaces[ws.index()].tree.set_direction(focused, axis);
             }
             Command::Close => effects.close.extend(focused),
+            Command::Pin | Command::Unpin | Command::TogglePin => {
+                if let Some(id) = focused {
+                    let pin = command == Command::Pin
+                        || (command == Command::TogglePin && !self.windows[&id].pinned);
+                    self.set_pinned(id, pin)?;
+                }
+            }
+            Command::ScratchpadStash => {
+                if let Some(id) = focused {
+                    self.stash(id)?;
+                }
+            }
+            Command::ScratchpadShow => self.show_scratchpad(target)?,
+            Command::ScratchpadHide => self.hide_scratchpad(target)?,
+            Command::ScratchpadToggle => {
+                if self.shown_scratchpad().is_some() {
+                    self.hide_scratchpad(None)?;
+                } else {
+                    self.show_scratchpad(None)?;
+                }
+            }
+            Command::ScratchpadRelease => self.release_scratchpad(target)?,
             Command::ToggleFullscreen => {
-                if let Some(window) = focused.and_then(|id| self.windows.get_mut(&id)) {
+                if let Some(id) = focused {
+                    self.leave_overlay(id);
+                    let window = self.windows.get_mut(&id).unwrap();
                     window.fullscreen = !window.fullscreen;
                     window.native_dialog_geometry = false;
                 }
@@ -1169,15 +1278,8 @@ impl World {
                         Command::SetFloating => true,
                         _ => false,
                     };
-                    let before = &self.windows[&id];
-                    if before.floating != floating || before.explicit_floating != Some(floating) {
-                        self.windows.get_mut(&id).unwrap().placement.mode_change =
-                            Some(ModeChange::Manual);
-                    }
-                    self.set_floating(id, floating);
-                    let window = self.windows.get_mut(&id).unwrap();
-                    window.explicit_floating = Some(floating);
-                    window.native_dialog_geometry = false;
+                    self.leave_overlay(id);
+                    self.choose_floating(id, floating);
                 }
             }
             Command::Workspace(name) => {
@@ -1187,8 +1289,11 @@ impl World {
             Command::MoveToWorkspace { workspace, follow } => {
                 let target = self.workspace_named(&workspace)?;
                 if let Some(id) = focused {
+                    let overlay = self.leave_overlay(id);
                     self.move_window_to(id, target, follow);
-                    self.remember_window_workspace(id)?;
+                    if !overlay {
+                        self.remember_window_workspace(id)?;
+                    }
                 }
             }
             Command::FocusMonitor(direction) => {
@@ -1204,8 +1309,11 @@ impl World {
                         direction,
                     )
                 {
+                    let overlay = self.leave_overlay(id);
                     self.move_window_to(id, self.active[&monitor], true);
-                    self.remember_window_workspace(id)?;
+                    if !overlay {
+                        self.remember_window_workspace(id)?;
+                    }
                 }
             }
             Command::Pause => self.paused = !self.paused,
@@ -1262,7 +1370,10 @@ fn unassigned_app(info: &WindowInfo, commands: &[RuleCommand]) -> Option<String>
         && !commands.iter().any(|rule| {
             matches!(
                 rule.command,
-                Command::Ignore | Command::MoveToWorkspace { .. } | Command::MoveToMonitor(_)
+                Command::Ignore
+                    | Command::Pin
+                    | Command::MoveToWorkspace { .. }
+                    | Command::MoveToMonitor(_)
             )
         }))
     .then(|| process.to_ascii_lowercase())
@@ -1273,10 +1384,12 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
         &event,
         Event::WindowAction {
             action: crate::command::WindowAction::Focus
+                | crate::command::WindowAction::ScratchpadShow
                 | crate::command::WindowAction::MoveToWorkspace { follow: true, .. },
             ..
         } | Event::Command(
             Command::Focus(_)
+                | Command::ScratchpadShow
                 | Command::FocusNext
                 | Command::FocusPrevious
                 | Command::Workspace(_)
@@ -1319,7 +1432,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                         || visible_dialog_change
                             && window.native_dialog_geometry
                             && !info.rect.is_empty())
-                    && next.workspace_visible(window.workspace)
+                    && next.window_visible(window)
                     && next.monitors.iter().any(|m| info.rect.intersects(&m.work_area))
             });
             if let Some(window) = next.windows.get_mut(&info.id) {
@@ -1357,6 +1470,9 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             if let Some(window) = next.windows.get_mut(&id) {
                 window.suspended = suspended;
                 if suspended {
+                    if let Some(scratchpad) = &mut window.scratchpad {
+                        scratchpad.shown = false;
+                    }
                     let workspace = &mut next.workspaces[window.workspace.index()];
                     if workspace.focused == Some(id) {
                         workspace.focused = None;
@@ -1396,19 +1512,15 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             if next.paused || window.suspended {
                 return Err("Window actions are unavailable while Moon is paused or the window is suspended".into());
             }
-            match action {
-                WindowAction::Focus => {
-                    next.focus_window(id);
-                }
-                WindowAction::MoveToWorkspace { workspace, follow } => next.command(
-                    Command::MoveToWorkspace { workspace, follow },
-                    &mut effects,
-                    Some(id),
-                )?,
-                WindowAction::Float => {
-                    next.command(Command::SetFloating, &mut effects, Some(id))?
-                }
-                WindowAction::Tile => next.command(Command::SetTiling, &mut effects, Some(id))?,
+            if window.scratchpad.is_some_and(|s| !s.shown)
+                && !matches!(action, WindowAction::ScratchpadShow | WindowAction::ScratchpadRelease)
+            {
+                return Err("Show this scratchpad window before changing it".into());
+            }
+            if let Some(command) = action.into_command() {
+                next.command(command, &mut effects, Some(id))?;
+            } else {
+                next.focus_window(id);
             }
         }
         Event::ConfigChanged(config) => {
@@ -1471,9 +1583,12 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             if let Some(id) = next.focused {
                 let workspace = rebuilt.windows[&id].workspace;
                 rebuilt.active_monitor = rebuilt.workspaces[workspace.index()].monitor;
-                rebuilt.active.insert(rebuilt.active_monitor, workspace);
+                if !rebuilt.windows[&id].pinned {
+                    rebuilt.active.insert(rebuilt.active_monitor, workspace);
+                }
                 rebuilt.set_focus(Some(id));
             }
+            rebuilt.dismiss_inactive_scratchpad();
             next = rebuilt;
         }
         Event::MonitorsChanged(monitors) => {
@@ -1572,6 +1687,7 @@ fn validate_monitors(monitors: &[Monitor]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::WindowAction;
     fn monitor(id: u32, x: i32) -> Monitor {
         Monitor {
             id: MonitorId(id),
@@ -1597,6 +1713,225 @@ mod tests {
     }
     fn apply(world: &mut World, event: Event) {
         *world = reduce(world, event).unwrap().world;
+    }
+
+    #[test]
+    fn pin_does_not_select_its_home_workspace_on_focus_reload_or_unpin() {
+        let mut w = world();
+        let id = WindowId(1);
+        apply(&mut w, Event::WindowAdded(window(1)));
+        apply(&mut w, Event::Command(Command::Pin));
+        assert!(w.windows[&id].pinned && w.windows[&id].floating);
+        assert!(!w.can_stash(id));
+        assert!(w.workspaces[0].tree.windows().is_empty());
+        apply(&mut w, Event::Command(Command::Workspace("2".into())));
+        apply(&mut w, Event::WindowAdded(window(2)));
+        let active = w.active.clone();
+        let history = w.app_workspaces.clone();
+        assert!(w.plan().placements.iter().all(|p| p.visible));
+        assert!(!w.workspace_visible(w.windows[&id].workspace));
+        apply(&mut w, Event::WindowFocused(id));
+        assert_eq!(w.focused, Some(id));
+        assert_eq!(w.active, active);
+        apply(&mut w, Event::Command(Command::FocusNext));
+        assert_eq!(w.focused, Some(WindowId(2)));
+        apply(&mut w, Event::Command(Command::FocusPrevious));
+        assert_eq!(w.focused, Some(id));
+        let mut info = window(1);
+        info.rect = Rect::new(25, 30, 500, 600);
+        apply(&mut w, Event::WindowChanged(info.clone()));
+        assert_eq!(w.windows[&id].floating_rect, info.rect);
+        let config = w.config.clone();
+        apply(&mut w, Event::ConfigChanged(Box::new(config)));
+        assert_eq!(w.active, active);
+        assert_eq!(w.focused, Some(id));
+        for command in [Command::Unpin, Command::TogglePin, Command::SetTiling] {
+            let next = reduce(&w, Event::Command(command.clone())).unwrap().world;
+            let window = &next.windows[&id];
+            assert!(!window.pinned);
+            assert_eq!(window.floating, command != Command::SetTiling);
+            assert_eq!(window.workspace, w.current_workspace());
+            assert_eq!(next.active, active);
+            assert_eq!(next.app_workspaces, history);
+            assert_eq!(next.focused, Some(id));
+        }
+        let reloaded: World = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        assert_eq!(reloaded.plan(), w.plan());
+        assert!(reloaded.windows[&id].pinned);
+    }
+
+    #[test]
+    fn pin_rules_compose_with_routing_and_ignore_dialogs_and_app_history() {
+        for commands in
+            [r#""pin", "move-to-workspace 3""#, r#""move-to-workspace 3", "pin""#, r#""pin""#]
+        {
+            let config = Config::load(&format!(
+                r#"
+[[rules]]
+matches = [{{class={{equals="Test"}}}}]
+commands = [{commands}]
+"#
+            ))
+            .unwrap();
+            let n = config.rules.len();
+            let mut w = World::new(config, vec![monitor(1, 0)]).unwrap();
+            w.remember_app_workspace("testwin-1".into(), WorkspaceId(1));
+            let history = w.app_workspaces.clone();
+            apply(&mut w, Event::WindowAdded(window(1)));
+            let pin = &w.windows[&WindowId(1)];
+            assert!(pin.pinned && pin.floating && w.window_visible(pin));
+            assert_eq!(pin.placement.mode_rule, Some(n));
+            assert_eq!(pin.placement.initial_floating, Some(true));
+            assert_eq!(pin.workspace, WorkspaceId(if commands.contains("move") { 2 } else { 0 }));
+            assert_eq!(w.current_workspace(), WorkspaceId(0));
+            assert_eq!(w.app_workspaces, history);
+            apply(
+                &mut w,
+                Event::DialogAdded { info: window(2), monitor: MonitorId(1), activate: false },
+            );
+            let dialog = &w.windows[&WindowId(2)];
+            assert!(dialog.app_dialog && dialog.floating && !dialog.pinned);
+            assert_eq!(dialog.placement.mode_source, ModeSource::Dialog);
+            assert_eq!(w.app_workspaces, history);
+        }
+    }
+
+    #[test]
+    fn scratchpad_rotates_hidden_windows_and_ignores_native_focus_geometry_and_dialog_echoes() {
+        let mut w = world();
+        apply(&mut w, Event::WindowAdded(window(1)));
+        for n in [3, 2] {
+            apply(&mut w, Event::WindowAdded(window(n)));
+            if n == 2 {
+                apply(&mut w, Event::Command(Command::SetFloating));
+            }
+            apply(&mut w, Event::Command(Command::ScratchpadStash));
+            assert_eq!(w.focused, Some(WindowId(1)));
+            assert_eq!(w.workspaces[0].tree.windows(), [WindowId(1)]);
+            assert!(w.windows[&WindowId(n)].floating);
+            assert!(!w.can_pin(WindowId(n)));
+            assert!(w.plan().placements.iter().all(|p| p.visible == (p.id == WindowId(1))));
+        }
+        let history = w.app_workspaces.clone();
+        let id = WindowId(3);
+        let rect = w.windows[&id].floating_rect;
+        apply(&mut w, Event::WindowFocused(id));
+        apply(&mut w, Event::WindowChanged(window(3)));
+        apply(&mut w, Event::DialogRecognized(id, None));
+        apply(&mut w, Event::Command(Command::FocusNext));
+        assert_eq!(w.focused, Some(WindowId(1)));
+        assert_eq!(w.windows[&id].floating_rect, rect);
+        assert!(!w.window_visible(&w.windows[&id]));
+        for action in [
+            WindowAction::Focus,
+            WindowAction::Float,
+            WindowAction::Tile,
+            WindowAction::MoveToWorkspace { workspace: "2".into(), follow: true },
+        ] {
+            assert!(reduce(&w, Event::WindowAction { id, action }).is_err());
+        }
+        apply(&mut w, Event::Command(Command::ScratchpadToggle));
+        assert_eq!(w.focused, Some(id));
+        apply(&mut w, Event::Command(Command::ScratchpadShow));
+        assert_eq!(w.focused, Some(WindowId(2)));
+        assert!(!w.window_visible(&w.windows[&id]));
+        apply(&mut w, Event::Command(Command::ScratchpadToggle));
+        assert_eq!(w.focused, Some(WindowId(1)));
+        apply(&mut w, Event::Command(Command::ScratchpadShow));
+        assert_eq!(w.focused, Some(id));
+        apply(&mut w, Event::Command(Command::Workspace("2".into())));
+        assert_eq!(w.shown_scratchpad(), None);
+        apply(&mut w, Event::WindowFocused(id));
+        assert_eq!(w.current_workspace(), WorkspaceId(1));
+        assert_eq!(w.focused, None);
+        apply(&mut w, Event::WindowAction { id, action: WindowAction::ScratchpadShow });
+        assert_eq!(w.focused, Some(id));
+        assert_eq!(w.windows[&id].workspace, w.current_workspace());
+        apply(&mut w, Event::Command(Command::ScratchpadRelease));
+        assert!(w.can_drop(id));
+        assert_eq!(w.workspaces[1].tree.windows(), [id]);
+        assert_eq!(w.app_workspaces, history);
+        assert_eq!(w.windows[&id].scratchpad, None);
+        assert!(w.windows[&WindowId(2)].scratchpad.is_some());
+    }
+
+    #[test]
+    fn scratchpad_remaps_across_displays_and_suspension_requires_an_explicit_show() {
+        let displays = vec![monitor(1, 0), monitor(2, 1920)];
+        let mut w = World::new(Config::default(), displays.clone()).unwrap();
+        let id = WindowId(1);
+        apply(&mut w, Event::WindowAdded(window(1)));
+        apply(&mut w, Event::Command(Command::ScratchpadStash));
+        apply(&mut w, Event::Command(Command::Workspace("2".into())));
+        apply(&mut w, Event::Command(Command::ScratchpadShow));
+        assert_eq!(w.windows[&id].info.monitor, MonitorId(2));
+        assert_eq!(w.windows[&id].floating_rect.center(), displays[1].work_area.center());
+        apply(&mut w, Event::WindowSuspended { id, suspended: true });
+        assert_eq!(w.shown_scratchpad(), None);
+        assert!(w.plan().placements.is_empty());
+        assert!(
+            reduce(&w, Event::WindowAction { id, action: WindowAction::ScratchpadShow }).is_err()
+        );
+        apply(&mut w, Event::WindowSuspended { id, suspended: false });
+        assert!(!w.plan().placements[0].visible);
+        let reloaded: World = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        assert_eq!(reloaded.plan(), w.plan());
+        assert!(reloaded.windows[&id].scratchpad.is_some());
+        apply(&mut w, Event::MonitorsChanged(vec![monitor(1, 0)]));
+        assert!(!w.plan().placements[0].visible);
+        let mut config = w.config.clone();
+        config.rules.clear();
+        config.workspaces.remove(1);
+        apply(&mut w, Event::ConfigChanged(Box::new(config)));
+        assert!(!w.plan().placements[0].visible);
+        apply(&mut w, Event::Command(Command::ScratchpadShow));
+        assert_eq!(w.windows[&id].info.monitor, MonitorId(1));
+        assert_eq!(w.windows[&id].floating_rect.center(), displays[0].work_area.center());
+        apply(&mut w, Event::DialogRecognized(id, None));
+        assert!(w.windows[&id].app_dialog && w.windows[&id].scratchpad.is_none());
+    }
+
+    #[test]
+    fn pin_and_stash_reject_unavailable_windows_and_game_displays() {
+        let mut w = world();
+        let id = WindowId(1);
+        apply(&mut w, Event::WindowAdded(window(1)));
+        let unavailable = |w: &World| {
+            assert!(!w.can_pin(id) && !w.can_stash(id));
+            for action in [WindowAction::Pin, WindowAction::ScratchpadStash] {
+                assert!(reduce(w, Event::WindowAction { id, action }).is_err());
+            }
+        };
+        for event in [
+            Event::WindowRemoved(id),
+            Event::Command(Command::Pause),
+            Event::WindowSuspended { id, suspended: true },
+            Event::DialogRecognized(id, None),
+            Event::Command(Command::ToggleFullscreen),
+            Event::NativeFullscreen {
+                foreground: Some((id, MonitorId(1))),
+                presenters: Default::default(),
+                games: Default::default(),
+            },
+        ] {
+            unavailable(&reduce(&w, event).unwrap().world);
+        }
+        w.games.sessions.insert(
+            WindowId(3),
+            crate::gaming::Game {
+                process: "game".into(),
+                process_id: 3,
+                process_birth: 1,
+                monitor: MonitorId(1),
+                presenting: true,
+                source: crate::gaming::GameSource::Manual,
+                windows_attribution: None,
+            },
+        );
+        unavailable(&w);
+        assert!(w.plan().placements.is_empty());
+        assert!(reduce(&w, Event::Command(Command::Pin)).is_err());
+        assert!(reduce(&w, Event::Command(Command::ScratchpadStash)).is_err());
     }
 
     #[test]

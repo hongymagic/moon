@@ -84,6 +84,9 @@ pub struct MonitorConfig {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct BarConfig {
     pub enabled: bool,
+    /// Show a miniature layout while hovering over a workspace button.
+    #[serde(default = "enabled")]
+    pub workspace_previews: bool,
     pub height: i32,
     pub font: String,
     pub font_size: f32,
@@ -537,6 +540,17 @@ impl Config {
         for command in commands {
             for parsed in self.commands(command)? {
                 match parsed {
+                    Command::Unpin
+                    | Command::TogglePin
+                    | Command::ScratchpadStash
+                    | Command::ScratchpadShow
+                    | Command::ScratchpadHide
+                    | Command::ScratchpadToggle
+                    | Command::ScratchpadRelease
+                        if window_rule =>
+                    {
+                        return Err(format!("{command:?} requires an interactive window command"));
+                    }
                     Command::Mode(name) if name != "default" && !self.modes.contains_key(&name) => {
                         return Err(format!("command names unknown mode {name:?}"));
                     }
@@ -1011,6 +1025,27 @@ startup = ['recent-workspace', 'move-workspace left']
             let error = Config::load(&format!("[{table}]\n'alt+slash'=[]\n'alt+oem_question'=[]"))
                 .unwrap_err();
             assert!(error.message.contains("duplicate key binding"));
+        }
+    }
+
+    #[test]
+    fn window_rules_may_pin_but_cannot_toggle_or_hide_windows_through_aliases() {
+        let rule = |cmd: &str| {
+            Config::load(&format!(
+                "[aliases]\napply=['{cmd}']\n[[rules]]\ncommands=['apply']\nmatches=[{{process={{equals='Chat'}}}}]"
+            ))
+        };
+        rule("pin").unwrap();
+        for name in [
+            "unpin",
+            "toggle-pin",
+            "scratchpad stash",
+            "scratchpad show",
+            "scratchpad hide",
+            "scratchpad toggle",
+            "scratchpad release",
+        ] {
+            assert!(rule(name).unwrap_err().to_string().contains("interactive window command"));
         }
     }
 

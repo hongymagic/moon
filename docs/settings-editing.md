@@ -140,6 +140,24 @@ Moon skips drags that resize the window, lose foreground or cannot be confirmed
 as a pointer move. Native dragging requires Moon's desktop surfaces and defaults
 to off.
 
+### Pins and the scratchpad
+
+In Overview, use a window's **Options** to pin, unpin, stash, show, hide or
+release it. The same actions are available through `moon window ID` followed
+by `pin`, `unpin`, `scratchpad-stash`, `scratchpad-show`, `scratchpad-hide` or
+`scratchpad-release`. Use `moon query desktop` for IDs. Moving or tiling a pin
+removes the pin. A pin stays above ordinary Moon tiles when they gain focus
+on its display. Moon leaves Windows' global always-on-top setting alone.
+
+Only one scratchpad window is shown at once. `scratchpad toggle` hides it
+or shows the next available window. Hidden windows remain searchable and
+have no live thumbnail. Showing a window on a different workspace leaves
+the app's remembered destination intact. Restore minimized windows before
+using these actions. Games, fullscreen windows and app dialogs are excluded.
+
+The bar's miniature workspace map uses layout geometry without capturing
+window contents. Set `workspace-previews = false` in `[bar]` to disable it.
+
 Theme and profile persistence and native file sharing are described in
 [the desktop library](desktop-library.md). Health controls on About expose pause,
 reload and confirmed restoration, with unavailable actions disabled while the

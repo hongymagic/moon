@@ -5,7 +5,7 @@ use crate::{
     config::Matcher,
     geometry::Rect,
     ids::{MonitorId, WindowId, WorkspaceId},
-    world::{Event, PlacementReason, Transition, WindowState, Workspace, World},
+    world::{Event, PlacementReason, Scratchpad, Transition, WindowState, Workspace, World},
 };
 use serde::Serialize;
 use std::{collections::BTreeMap, sync::Arc};
@@ -68,6 +68,11 @@ pub struct CatalogWindow {
 #[derive(Debug, Serialize)]
 pub struct WindowStatus {
     pub can_drop: bool,
+    pub can_pin: bool,
+    pub can_stash: bool,
+    pub pinned: bool,
+    pub scratchpad: bool,
+    pub scratchpad_shown: bool,
     pub focused: bool,
     pub visible: bool,
     pub floating: bool,
@@ -261,6 +266,11 @@ pub fn catalog(
             rect,
             state: WindowStatus {
                 can_drop: !session_suspended && world.can_drop(id),
+                can_pin: !session_suspended && world.can_pin(id),
+                can_stash: !session_suspended && world.can_stash(id),
+                pinned: window.pinned,
+                scratchpad: window.scratchpad.is_some(),
+                scratchpad_shown: window.scratchpad.is_some_and(|s| s.shown),
                 focused: world.focused == Some(id),
                 visible: placement.is_some_and(|p| p.visible) && !session_suspended,
                 floating: window.floating,
@@ -294,6 +304,8 @@ struct WindowLayout {
     workspace: WorkspaceId,
     placement: PlacementReason,
     floating: bool,
+    pinned: bool,
+    scratchpad: Option<Scratchpad>,
     explicit_floating: Option<bool>,
     native_dialog_geometry: bool,
     fullscreen: bool,
@@ -305,6 +317,8 @@ impl From<&WindowState> for WindowLayout {
             workspace: window.workspace,
             placement: window.placement,
             floating: window.floating,
+            pinned: window.pinned,
+            scratchpad: window.scratchpad,
             explicit_floating: window.explicit_floating,
             native_dialog_geometry: window.native_dialog_geometry,
             fullscreen: window.fullscreen,
@@ -467,6 +481,8 @@ impl LayoutUndo {
             window.workspace = saved.workspace;
             window.placement = saved.placement;
             window.floating = saved.floating;
+            window.pinned = saved.pinned;
+            window.scratchpad = saved.scratchpad;
             window.explicit_floating = saved.explicit_floating;
             // Undo requests a native move. A dialog's current HWND can still
             // be at the position being undone until that request is acknowledged.
@@ -529,6 +545,51 @@ mod tests {
     }
     fn births(world: &World) -> BTreeMap<WindowId, u64> {
         world.windows.keys().map(|&id| (id, 134391580679147114 + id.0)).collect()
+    }
+
+    #[test]
+    fn pin_and_scratchpad_actions_update_catalog_and_roundtrip_through_undo() {
+        let mut world = fixture();
+        let id = 1;
+        let mut undo = LayoutUndo::default();
+        let devices = births(&world);
+        for (edit, pinned, stashed, shown) in [
+            (WindowAction::Pin, true, false, false),
+            (WindowAction::Unpin, false, false, false),
+            (WindowAction::ScratchpadStash, false, true, false),
+            (WindowAction::ScratchpadShow, false, true, true),
+            (WindowAction::ScratchpadHide, false, true, false),
+            (WindowAction::ScratchpadRelease, false, false, false),
+        ] {
+            let label = edit.layout_label().unwrap();
+            let step = action(&world, id, edit);
+            assert!(undo.record(&world, &step.world, label));
+            let catalog_state = |suspended| {
+                let status = undo.status(&step.world, suspended);
+                catalog(&step.world, &devices, "test".into(), suspended, status)
+                    .windows
+                    .remove(0)
+                    .state
+            };
+            let state = catalog_state(false);
+            assert_eq!(
+                (state.pinned, state.scratchpad, state.scratchpad_shown),
+                (pinned, stashed, shown)
+            );
+            assert_eq!(state.visible, !stashed || shown);
+            assert_eq!(state.can_pin, !stashed);
+            assert_eq!(state.can_stash, !pinned);
+            if shown {
+                assert_eq!(step.plan.focus, Some(WindowId(id)));
+            }
+            let suspended = catalog_state(true);
+            assert!(!suspended.can_stash && !suspended.can_pin && !suspended.visible);
+            let restored = undo.transition(&step.world).unwrap();
+            assert_eq!(restored.plan, world.plan());
+            assert_eq!(restored.world.app_workspaces, world.app_workspaces);
+            assert_eq!(Layout::capture(&restored.world), Layout::capture(&world));
+            world = step.world;
+        }
     }
     #[test]
     fn catalog_and_undo_distinguish_manual_overrides_from_admission() {

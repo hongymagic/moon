@@ -60,6 +60,30 @@ split tiles** provides the same choices by keyboard. Enable native title-bar
 dragging in **General** to use the gesture directly on your desktop.
 [Placement and Undo](docs/settings-editing.md#swap-and-split)
 
+### Keep a window handy
+
+Hover over a workspace in the bar to see its layout. Turn this off under
+**Appearance → Desktop bar → Workspace previews**.
+
+In **Overview → Options**, pin a window to keep it floating across workspaces
+on its display. Unpin leaves it floating on the visible workspace. Choose
+**Tile** to put it back in the layout. An app rule with the command `pin`
+can pin new windows automatically.
+
+Send a window to the scratchpad to hide it until you need it. Search for
+`scratchpad` in Overview to show a particular window. The scratchpad opens
+centered on the current workspace and hides when you leave that workspace.
+Use `moon scratchpad show` repeatedly to rotate through stashed windows.
+`moon scratchpad release` puts the shown window back into the current layout.
+You can add your own shortcuts under **Settings → Shortcuts**. For example,
+
+```toml
+[bindings]
+"alt+ctrl+i" = ["toggle-pin"]
+"alt+ctrl+s" = ["scratchpad stash"]
+"alt+ctrl+g" = ["scratchpad toggle"]
+```
+
 ### Application dialogs
 
 Confirmations and other application dialogs can float even when the app creates them as separate top-level windows. Moon uses Windows dialog frames, window controls and, for ambiguous windows, the presence of a separate document from the same process. A recognized standalone dialog opens at its requested size on the invoking workspace, within the monitor's work area. Moving it leaves the app's remembered document workspace intact. An explicit tiling rule or a manual tiling choice takes precedence.

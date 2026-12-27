@@ -77,6 +77,11 @@ function desktopFixture() {
       fullscreen: false,
       suspended: false,
       can_drop: true,
+      can_pin: true,
+      can_stash: true,
+      pinned: false,
+      scratchpad: false,
+      scratchpad_shown: false,
     },
     rules: [
       {
@@ -2688,6 +2693,164 @@ for (const visual of [
     }
   });
 }
+
+test("Pinning, scratchpad and release use guarded window actions while preserving drafts", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await change(page, "Inner gap", "27");
+  await navigate(page, "Overview");
+  const item = host.desktop.windows[0]!;
+  const options = page.getByRole("button", {
+    name: "Options for Project notes",
+  });
+  const dialog = page.getByRole("dialog");
+  const run = async (
+    label: string,
+    action: string,
+    next: Partial<typeof item.state>,
+  ) => {
+    Object.assign(item.state, next);
+    const count = host.calls.filter((c) => c.method === "window-action").length;
+    await dialog.getByRole("button", { name: label, exact: true }).click();
+    await expect(options).toBeFocused();
+    const calls = host.calls.filter((c) => c.method === "window-action");
+    expect(calls).toHaveLength(count + 1);
+    expect(calls.at(-1)?.params).toEqual({
+      generation: host.desktop.generation,
+      revision: host.desktop.revision,
+      target: {
+        id: item.id,
+        process_id: item.process_id,
+        process_birth: item.process_birth,
+      },
+      action: { type: action },
+    });
+  };
+  await options.click();
+  await expect(
+    dialog.getByRole("button", { name: "Pin window" }),
+  ).toHaveAccessibleDescription(/across workspaces/);
+  await page.screenshot({
+    path: "../../target/settings-polish/window-tools.png",
+    animations: "disabled",
+  });
+  await run("Pin window", "pin", {
+    pinned: true,
+    floating: true,
+    can_drop: false,
+    can_stash: false,
+  });
+  await expect(page.getByText("Code · Pinned", { exact: true })).toBeVisible();
+  await options.click();
+  await expect(dialog.getByText("Send to scratchpad")).toHaveCount(0);
+  await run("Unpin window", "unpin", { pinned: false, can_stash: true });
+  await options.click();
+  await run("Send to scratchpad", "scratchpad-stash", {
+    scratchpad: true,
+    can_pin: false,
+    visible: false,
+  });
+  await expect(
+    page.getByRole("button", { name: "Move Project notes" }),
+  ).toBeDisabled();
+  await expect(
+    page.locator(`.window-preview[data-window-id="${item.id}"]`),
+  ).toHaveCount(0);
+  await options.click();
+  await expect(dialog.getByText("Move window", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByText("Tile window", { exact: true })).toHaveCount(0);
+  await run("Show window", "scratchpad-show", {
+    scratchpad_shown: true,
+    visible: true,
+  });
+  await options.click();
+  await run("Hide window", "scratchpad-hide", {
+    scratchpad_shown: false,
+    visible: false,
+  });
+  await options.click();
+  await run("Return to tiling", "scratchpad-release", {
+    scratchpad: false,
+    visible: true,
+    can_pin: true,
+    can_drop: true,
+    floating: false,
+  });
+  await navigate(page, "General");
+  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("27");
+  expect(saveCalls(host)).toHaveLength(0);
+});
+
+test("Searching the scratchpad summons a hidden window instead of sending focus to it", async ({
+  page,
+}) => {
+  const host = await open(page);
+  Object.assign(host.desktop.windows[1]!.state, {
+    scratchpad: true,
+    can_pin: false,
+    can_drop: false,
+    visible: false,
+    floating: true,
+  });
+  await navigate(page, "Overview");
+  const search = page.getByRole("searchbox", { name: "Find an app or window" });
+  await search.fill("scratchpad");
+  await expect(
+    page.getByRole("button", { name: "Show Research browser from scratchpad" }),
+  ).toBeVisible();
+  await expect(page.locator(".workspace-canvas")).toHaveCount(0);
+  await search.press("Enter");
+  await expect
+    .poll(
+      () => host.calls.find((c) => c.method === "window-action")?.params.action,
+    )
+    .toEqual({ type: "scratchpad-show" });
+});
+
+test("Workspace previews and pin rules stay in the draft until saved", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await navigate(page, "Appearance");
+  const previews = page.getByRole("switch", { name: "Workspace previews" });
+  await expect(previews).toBeChecked();
+  await previews.uncheck();
+  await navigate(page, "Overview");
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  await page.getByRole("button", { name: "Create app rule" }).click();
+  await page.getByLabel("Rule behavior").selectOption("pin");
+  await page.getByRole("button", { name: "Add rule to draft" }).click();
+  await expect(page.getByLabel("App behavior")).toHaveValue("pin");
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+  await navigate(page, "Shortcuts");
+  await page.getByRole("button", { name: "Add shortcut" }).click();
+  await page.getByLabel("Shortcut action").selectOption("scratchpad toggle");
+  await expect(page.getByLabel("Commands", { exact: true })).toHaveValue(
+    "scratchpad toggle",
+  );
+  await page.getByLabel("Key chord", { exact: true }).fill("alt+ctrl+x");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]!.params.edits).toEqual([
+    { op: "set", path: ["bar", "workspace-previews"], value: false },
+    {
+      op: "set",
+      path: ["rules"],
+      value: [
+        { commands: ["pin"], matches: [{ process: { equals: "Code" } }] },
+      ],
+    },
+    {
+      op: "set",
+      path: ["bindings", "alt+ctrl+x"],
+      value: ["scratchpad toggle"],
+    },
+  ]);
+});
 
 test("Desktop tile dragging is opt-in and independent of Overview", async ({
   page,

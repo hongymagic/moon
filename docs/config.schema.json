@@ -35,6 +35,11 @@
             "$ref": "#/$defs/WidgetConfig"
           },
           "type": "array"
+        },
+        "workspace-previews": {
+          "default": true,
+          "description": "Show a miniature layout while hovering over a workspace button.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -85,6 +90,11 @@
             "$ref": "#/$defs/WidgetConfig"
           },
           "type": "array"
+        },
+        "workspace-previews": {
+          "default": true,
+          "description": "Show a miniature layout while hovering over a workspace button.",
+          "type": "boolean"
         }
       },
       "type": "object"

@@ -168,12 +168,13 @@ impl Request {
                 .and_then(|a| a.as_object())
                 .ok_or("Window action must be an object")?;
             let fields: &[&str] = match action.get("type").and_then(|t| t.as_str()) {
-                Some("focus" | "float" | "tile") => &["type"],
+                Some(
+                    "focus" | "float" | "tile" | "pin" | "unpin" | "scratchpad-stash"
+                    | "scratchpad-show" | "scratchpad-hide" | "scratchpad-release",
+                ) => &["type"],
                 Some("move-to-workspace") => &["type", "workspace", "follow"],
                 _ => {
-                    return Err(
-                        "Window action must be focus, move-to-workspace, float or tile".into()
-                    );
+                    return Err("Unknown window action".into());
                 }
             };
             if let Some(key) = action.keys().find(|key| !fields.contains(&key.as_str())) {

@@ -85,6 +85,7 @@ outer = 32
 
 [bar]
 enabled = true
+workspace-previews = true
 height = 40
 font = "JetBrainsMono Nerd Font"
 font-size = 14.0

@@ -1,28 +1,13 @@
 //! Short-lived native outline, independent of the bar and border settings.
 use super::*;
 use windows::{
-    Win32::Graphics::Gdi::{
-        CombineRgn, CreateRoundRectRgn, GetSysColorBrush, RGN_DIFF, RGN_ERROR, SetWindowRgn,
-    },
+    Win32::Graphics::Gdi::{CombineRgn, CreateRoundRectRgn, RGN_DIFF, RGN_ERROR, SetWindowRgn},
     core::{Error, Owned},
 };
 
-unsafe extern "system" fn preview_proc(
-    hwnd: HWND,
-    message: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> LRESULT {
-    match message {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        _ => unsafe { DefWindowProcW(hwnd, message, wp, lp) },
-    }
-}
-
 #[derive(Default)]
 pub struct DropPreview {
-    window: Option<HWND>,
+    window: Option<PreviewWindow>,
     shown: Option<Rect>,
 }
 
@@ -33,11 +18,7 @@ impl DropPreview {
 
     pub fn hide(&mut self) {
         self.shown = None;
-        if let Some(window) = self.window.take() {
-            unsafe {
-                let _ = DestroyWindow(window);
-            }
-        }
+        self.window = None;
     }
 
     pub fn show(&mut self, rect: Rect) -> Result<()> {
@@ -62,44 +43,12 @@ impl DropPreview {
 
     fn draw(&mut self, rect: Rect) -> Result<()> {
         unsafe {
-            let window = if let Some(window) = self.window {
-                window
-            } else {
-                let instance = GetModuleHandleW(None)?;
-                let class = WNDCLASSW {
-                    lpfnWndProc: Some(preview_proc),
-                    hInstance: instance.into(),
-                    lpszClassName: w!("moon.drop-preview"),
-                    hbrBackground: GetSysColorBrush(COLOR_HIGHLIGHT),
-                    ..Default::default()
-                };
-                // Later drags reuse this process-local class.
-                RegisterClassW(&class);
-                let window = CreateWindowExW(
-                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                    class.lpszClassName,
-                    None,
-                    WS_POPUP,
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                    None,
-                    None,
-                    Some(instance.into()),
-                    None,
-                )?;
+            if self.window.is_none() {
+                let window = PreviewWindow::new(w!("moon.drop-preview"), rect)?;
+                SetLayeredWindowAttributes(window.0, Default::default(), 255, LWA_ALPHA)?;
                 self.window = Some(window);
-                SetLayeredWindowAttributes(window, Default::default(), 255, LWA_ALPHA)?;
-                let disabled = BOOL::from(true);
-                DwmSetWindowAttribute(
-                    window,
-                    DWMWA_TRANSITIONS_FORCEDISABLED,
-                    (&disabled as *const BOOL).cast(),
-                    size_of::<BOOL>() as u32,
-                )?;
-                window
-            };
+            }
+            let window = self.window.as_ref().expect("created preview").0;
             // Reposition before querying DPI when the target changes monitors.
             SetWindowPos(
                 window,
@@ -146,12 +95,6 @@ impl DropPreview {
 
     #[cfg(test)]
     pub(crate) fn handle(&self) -> Option<HWND> {
-        self.window
-    }
-}
-
-impl Drop for DropPreview {
-    fn drop(&mut self) {
-        self.hide();
+        self.window.as_ref().map(|window| window.0)
     }
 }

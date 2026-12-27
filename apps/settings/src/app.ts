@@ -863,6 +863,14 @@ const layoutActions = [
   ["balance", "Balance splits on this workspace"],
   ["focus next", "Focus the next window on this workspace"],
   ["focus previous", "Focus the previous window on this workspace"],
+  ["pin", "Pin the focused window across workspaces"],
+  ["unpin", "Unpin the focused window"],
+  ["toggle-pin", "Pin or unpin the focused window"],
+  ["scratchpad stash", "Send the focused window to the scratchpad"],
+  ["scratchpad show", "Show a scratchpad window"],
+  ["scratchpad hide", "Hide the scratchpad window"],
+  ["scratchpad release", "Return the scratchpad window to tiling"],
+  ["scratchpad toggle", "Show or hide the scratchpad"],
 ] as const;
 function describeCommand(command: string): string {
   const names: Record<string, string> = {
@@ -1285,6 +1293,11 @@ type DesktopWindow = {
     fullscreen: boolean;
     suspended: boolean;
     can_drop?: boolean;
+    pinned?: boolean;
+    scratchpad?: boolean;
+    scratchpad_shown?: boolean;
+    can_pin?: boolean;
+    can_stash?: boolean;
   };
   rules: {
     index: number;
@@ -1329,9 +1342,16 @@ const dropZones = [
 ] as const;
 type DropZone = (typeof dropZones)[number][0];
 type TileDrop = { type: "tile-drop"; target: DesktopWindow; zone: DropZone };
+type WindowTool =
+  | "pin"
+  | "unpin"
+  | "scratchpad-stash"
+  | "scratchpad-show"
+  | "scratchpad-hide"
+  | "scratchpad-release";
 type WindowAction =
   | TileDrop
-  | { type: "focus" | "float" | "tile" }
+  | { type: "focus" | "float" | "tile" | WindowTool }
   | { type: "move-to-workspace"; workspace: string; follow: boolean };
 const windowTarget = (window: DesktopWindow) => ({
   id: window.id,
@@ -1351,8 +1371,27 @@ let previewObserver: ResizeObserver | undefined;
 let previewEpoch = 0;
 let previewsRequested = false;
 function canDrop(window: DesktopWindow): boolean {
-  const { can_drop, floating, fullscreen, suspended } = window.state;
-  return !!can_drop && !floating && !fullscreen && !suspended;
+  const { can_drop, floating, fullscreen, suspended, pinned, scratchpad } =
+    window.state;
+  return (
+    !!can_drop &&
+    !floating &&
+    !fullscreen &&
+    !suspended &&
+    !pinned &&
+    !scratchpad
+  );
+}
+function hiddenScratchpad({ state }: DesktopWindow): boolean {
+  return !!state.scratchpad && !state.scratchpad_shown;
+}
+function describeWindow({ state }: DesktopWindow): string {
+  if (state.pinned) return "Pinned";
+  if (state.scratchpad)
+    return state.scratchpad_shown
+      ? "Scratchpad · Shown"
+      : "Scratchpad · Hidden";
+  return state.floating ? "Floating" : "Tiled";
 }
 function dropTile(
   snapshot: Desktop,
@@ -1811,6 +1850,37 @@ async function startMoon(): Promise<void> {
     repaint();
   }
 }
+function describeWindowAction(
+  window: DesktopWindow,
+  action: WindowAction,
+): string {
+  switch (action.type) {
+    case "tile-drop":
+      return action.zone === "center"
+        ? `Swapped ${window.process} and ${action.target.process}.`
+        : `Split the tile with ${action.target.process}.`;
+    case "move-to-workspace":
+      return `Moved ${window.process} to workspace ${action.workspace}.`;
+    case "focus":
+      return `Opened ${window.title || window.process}.`;
+    case "float":
+      return `${window.process} is now floating.`;
+    case "tile":
+      return `${window.process} is now tiled.`;
+    case "pin":
+      return `Pinned ${window.process} across workspaces on this monitor.`;
+    case "unpin":
+      return `Unpinned ${window.process} and kept it floating.`;
+    case "scratchpad-stash":
+      return `Sent ${window.process} to the scratchpad.`;
+    case "scratchpad-show":
+      return `Showing ${window.process} from the scratchpad.`;
+    case "scratchpad-hide":
+      return `Hid ${window.process} in the scratchpad.`;
+    case "scratchpad-release":
+      return `Tiled ${window.process} on the active workspace.`;
+  }
+}
 async function actOnWindow(
   snapshot: Desktop,
   window: DesktopWindow,
@@ -1834,7 +1904,7 @@ async function actOnWindow(
       });
     succeeded = true;
     if (
-      action.type === "focus" &&
+      (action.type === "focus" || action.type === "scratchpad-show") &&
       standaloneOverview &&
       !edits.length &&
       !invalidFields.size
@@ -1842,17 +1912,7 @@ async function actOnWindow(
       await request("close");
       dismissed = true;
     }
-    toast(
-      action.type === "tile-drop"
-        ? action.zone === "center"
-          ? `Swapped ${window.process} and ${action.target.process}.`
-          : `Split the tile with ${action.target.process}.`
-        : action.type === "move-to-workspace"
-          ? `Moved ${window.process} to workspace ${action.workspace}.`
-          : action.type === "focus"
-            ? `Opened ${window.title || window.process}.`
-            : `${window.process} is now ${action.type === "float" ? "floating" : "tiled"}.`,
-    );
+    toast(describeWindowAction(window, action));
   } catch (error) {
     showError(error);
   } finally {
@@ -2030,7 +2090,7 @@ function paintDesktop(): void {
   const terms = desktopFilter.toLocaleLowerCase().trim().split(/\s+/);
   const matches = snapshot.windows.filter((window) =>
     terms.every((term) =>
-      `${window.process} ${window.title} ${window.workspace}`
+      `${window.process} ${window.title} ${window.workspace} ${describeWindow(window)}`
         .toLocaleLowerCase()
         .includes(term),
     ),
@@ -2083,7 +2143,8 @@ function paintDesktop(): void {
       ),
     );
     card.append(heading);
-    if (!empty) {
+    const previews = members.filter((item) => !hiddenScratchpad(item));
+    if (previews.length) {
       const canvas = el("div", "workspace-canvas");
       canvas.setAttribute(
         "aria-label",
@@ -2091,7 +2152,7 @@ function paintDesktop(): void {
       );
       const bounds = workspace.bounds;
       canvas.style.aspectRatio = `${Math.max(1, bounds.width)} / ${Math.max(1, bounds.height)}`;
-      for (const window of members) {
+      for (const window of previews) {
         const slot =
           !disabled && canDrop(window)
             ? el("button", "window-preview")
@@ -2115,15 +2176,24 @@ function paintDesktop(): void {
     for (const window of members) {
       const row = el("li", "desktop-window");
       row.dataset.windowId = window.id;
+      const hidden = hiddenScratchpad(window);
       const activate = button(
         "",
-        () => actOnWindow(snapshot, window, { type: "focus" }),
+        () =>
+          actOnWindow(snapshot, window, {
+            type: hidden ? "scratchpad-show" : "focus",
+          }),
         "window-activate",
       );
-      activate.disabled = disabled || window.state.suspended;
+      activate.disabled =
+        disabled ||
+        window.state.suspended ||
+        (hidden && !window.state.can_stash);
       activate.setAttribute(
         "aria-label",
-        `Activate ${window.title || window.process}`,
+        hidden
+          ? `Show ${window.title || window.process} from scratchpad`
+          : `Activate ${window.title || window.process}`,
       );
       activate.append(appIcon(window));
       const copy = el("span", "window-copy");
@@ -2132,7 +2202,7 @@ function paintDesktop(): void {
         el(
           "span",
           "note",
-          `${window.process}${window.state.floating ? " · Floating" : ""}${window.state.fullscreen ? " · Fullscreen" : ""}${window.state.suspended ? " · Unavailable" : ""}`,
+          `${window.process}${window.state.floating || window.state.pinned || window.state.scratchpad ? " · " + describeWindow(window) : ""}${window.state.fullscreen ? " · Fullscreen" : ""}${window.state.suspended ? " · Unavailable" : ""}`,
         ),
       );
       activate.append(copy);
@@ -2147,7 +2217,7 @@ function paintDesktop(): void {
       );
       details.disabled = desktopBusy;
       row.append(
-        windowDragHandle(snapshot, window, disabled),
+        windowDragHandle(snapshot, window, disabled || hidden),
         activate,
         details,
       );
@@ -2417,7 +2487,7 @@ function windowDetails(window: DesktopWindow): void {
       el(
         "p",
         "note",
-        `${window.process} · Workspace ${window.workspace}${window.state.floating ? " · Floating" : " · Tiled"}`,
+        `${window.process} · Workspace ${window.workspace} · ${describeWindow(window)}`,
       ),
     );
     const choices = el("select");
@@ -2452,8 +2522,85 @@ function windowDetails(window: DesktopWindow): void {
       window.state.suspended ||
       !!desktopError;
     const controls = el("div", "actions");
-    controls.append(choices, move, toggle);
-    dialog.append(controls);
+    controls.append(choices, move);
+    if (!window.state.scratchpad) controls.append(toggle);
+    if (!hiddenScratchpad(window)) dialog.append(controls);
+    const { pinned, scratchpad, scratchpad_shown, can_pin, can_stash } =
+      window.state;
+    if (pinned || scratchpad_shown)
+      dialog.append(
+        el(
+          "p",
+          "note",
+          pinned
+            ? "Moving or tiling this window also unpins it."
+            : "Moving this window removes it from the scratchpad.",
+        ),
+      );
+    const tools = el("div", "window-tools");
+    const addTool = (
+      label: string,
+      detail: string,
+      type: WindowTool,
+      available: boolean,
+    ) => {
+      const group = el("div", "window-tool");
+      const run = button(label, () => {
+        close();
+        return actOnWindow(snapshot, window, { type });
+      });
+      run.disabled = move.disabled || !available;
+      const hint = el("span", "note", detail);
+      hint.id = `description-${type}`;
+      run.setAttribute("aria-describedby", hint.id);
+      group.append(hint, run);
+      tools.append(group);
+    };
+    if (pinned)
+      addTool(
+        "Unpin window",
+        "Leave this window floating on the monitor’s current workspace.",
+        "unpin",
+        !!can_pin,
+      );
+    else if (scratchpad) {
+      if (scratchpad_shown)
+        addTool(
+          "Hide window",
+          "Keep this window in the scratchpad for later.",
+          "scratchpad-hide",
+          !!can_stash,
+        );
+      else
+        addTool(
+          "Show window",
+          "Bring this window to your active workspace.",
+          "scratchpad-show",
+          !!can_stash,
+        );
+      addTool(
+        "Return to tiling",
+        "Remove this window from the scratchpad and tile it on the active workspace.",
+        "scratchpad-release",
+        !!can_stash,
+      );
+    } else {
+      if (can_pin)
+        addTool(
+          "Pin window",
+          "Keep this window visible across workspaces on its monitor.",
+          "pin",
+          true,
+        );
+      if (can_stash)
+        addTool(
+          "Send to scratchpad",
+          "Hide this window until you summon it from Overview or a shortcut.",
+          "scratchpad-stash",
+          true,
+        );
+    }
+    if (tools.childElementCount) dialog.append(tools);
     const editor = tileEditor(snapshot, window, close);
     if (editor) dialog.append(editor);
     dialog.append(placementDetails(window));
@@ -2538,6 +2685,7 @@ function createWindowRule(selected: DesktopWindow): void {
     for (const [value, title] of [
       ["workspace", "Place in a workspace"],
       ["float", "Keep floating"],
+      ["pin", "Pin across workspaces"],
       ["ignore", "Leave unmanaged"],
       ["game", "Use game mode"],
     ]) {
@@ -2594,7 +2742,7 @@ function createWindowRule(selected: DesktopWindow): void {
               ? `move-to-workspace ${JSON.stringify(workspace.value)}`
               : action.value === "float"
                 ? "set-floating"
-                : "ignore";
+                : action.value;
           const rule = {
             ...(action.value === "game"
               ? { "game-mode": "always", commands: [] }
@@ -3443,6 +3591,13 @@ function renderAppearance(): void {
   );
   field(
     barCard,
+    "Workspace previews",
+    "Hover over a workspace in the bar to preview its layout.",
+    ["bar", "workspace-previews"],
+    { type: "checkbox" },
+  );
+  field(
+    barCard,
     "Height",
     "Logical pixels. Scales with your display.",
     ["bar", "height"],
@@ -4188,7 +4343,7 @@ function commonRuleAction(commands: Json[]): {
   if (commands.length === 0) return { action: "default", workspace: "" };
   if (commands.length !== 1) return { action: "custom", workspace: "" };
   const command = String(commands[0]);
-  if (["set-floating", "set-tiling", "ignore"].includes(command))
+  if (["set-floating", "set-tiling", "pin", "ignore"].includes(command))
     return { action: command, workspace: "" };
   const match = /^move-to-workspace\s+("(?:[^"\\]|\\.)*"|[^\s"']+)$/.exec(
     command,
@@ -4543,6 +4698,7 @@ function renderRules(): void {
           ["workspace", "Place in a workspace"],
           ["set-floating", "Keep floating"],
           ["set-tiling", "Keep tiled"],
+          ["pin", "Pin across workspaces"],
           ["ignore", "Leave unmanaged"],
           ["custom", "Custom commands"],
         ],
@@ -4980,7 +5136,7 @@ const searchIndex: [string, string, string][] = [
   [
     "Overview",
     "Find and arrange windows",
-    "apps titles search window move floating undo layout",
+    "apps titles search window move floating undo layout pin pinned unpin scratchpad stash hide release",
   ],
   [
     "Workspaces",
@@ -5012,14 +5168,14 @@ const searchIndex: [string, string, string][] = [
   [
     "Appearance",
     "Desktop bar",
-    "height size opacity material backdrop mica acrylic",
+    "height size opacity material backdrop mica acrylic workspace previews hover",
   ],
   ["Appearance", "Window borders", "width radius gradient focused color"],
   ["Workspaces", "Workspaces", "name icon monitor order desktop"],
   [
     "Shortcuts",
     "Keyboard shortcuts",
-    "keys bindings commands hotkey balance splits focus next previous cycle",
+    "keys bindings commands hotkey balance splits focus next previous cycle pin scratchpad stash hide release",
   ],
   [
     "Rules",

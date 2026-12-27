@@ -81,6 +81,7 @@ impl History {
             windows.push(json!({"id":id, "workspace":w.workspace.index()+1, "focused":world.focused==Some(id),
                 "suspended":w.suspended, "protected_by_game":world.game_protected(id),
                 "dialog":w.app_dialog, "floating":w.floating, "placement":w.placement,
+                "pinned":w.pinned, "scratchpad_shown":w.scratchpad.map(|s|s.shown),
                 "expected":planned, "observed":observed, "status":status}));
         }
         json!({"format":1, "version":env!("MOON_VERSION"), "architecture":std::env::consts::ARCH,

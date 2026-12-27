@@ -1,7 +1,13 @@
 //! Main-thread DirectComposition surfaces. All visible contents come from core scenes.
 //! A shared D3D/D2D device serves every monitor; unchanged scenes are never redrawn.
 mod drop_preview;
+mod preview_window;
+mod workspace_preview;
 pub use drop_preview::DropPreview;
+use preview_window::PreviewWindow;
+use workspace_preview::WorkspacePreview;
+#[cfg(test)]
+pub(crate) use workspace_preview::check_workspace_hover;
 
 use moon_core::{
     geometry::{Point, Rect},
@@ -38,7 +44,7 @@ use windows::{
             Controls::*,
             HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::{
-                ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+                ReleaseCapture, SetCapture, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             },
             Shell::*,
             WindowsAndMessaging::*,
@@ -395,6 +401,8 @@ struct WindowData {
     taskbar_created: u32,
     tray: bool,
     hovered: Option<Rect>,
+    workspace_previews: bool,
+    preview_ready: bool,
     pressed: Option<(Rect, String)>,
     interaction_dirty: bool,
     preferences_dirty: bool,
@@ -413,6 +421,7 @@ impl WindowData {
     }
 
     fn press(&mut self, point: Point) {
+        self.preview_ready = false;
         self.pressed = self.hit_regions.iter().find(|(rect, _)| rect.contains(point)).cloned();
     }
     fn release(&mut self, point: Point) -> Option<String> {
@@ -558,33 +567,44 @@ unsafe extern "system" fn window_proc(
             match message {
                 WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_DPICHANGED => {
                     let mut data = state.borrow_mut();
+                    data.preview_ready = false;
                     data.preferences_dirty = true;
                     data.interaction_dirty = true;
                 }
                 WM_MOUSEMOVE if is_appbar => {
                     let point = mouse_point(lparam);
-                    {
+                    let track_hover = {
                         let mut data = state.borrow_mut();
                         let hovered = data
                             .hit_regions
                             .iter()
                             .find(|(rect, _)| rect.contains(point))
                             .map(|(rect, _)| *rect);
-                        if hovered != data.hovered {
+                        let changed = hovered != data.hovered;
+                        if changed {
                             data.hovered = hovered;
+                            data.preview_ready = false;
                             data.interaction_dirty = true;
                         }
-                    }
+                        changed && data.hovered_workspace().is_some()
+                    };
                     let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
+                        dwFlags: if track_hover { TME_HOVER | TME_LEAVE } else { TME_LEAVE },
                         hwndTrack: hwnd,
-                        ..Default::default()
+                        dwHoverTime: HOVER_DEFAULT,
                     });
+                }
+                WM_MOUSEHOVER if is_appbar => {
+                    let mut data = state.borrow_mut();
+                    data.preview_ready = data
+                        .hovered_workspace()
+                        .is_some_and(|(rect, _)| rect.contains(mouse_point(lparam)));
                 }
                 WM_MOUSELEAVE if is_appbar => {
                     let mut data = state.borrow_mut();
                     data.hovered = None;
+                    data.preview_ready = false;
                     data.interaction_dirty = true;
                 }
                 WM_SETCURSOR if is_appbar => {
@@ -1321,6 +1341,7 @@ impl Canvas {
                 let mut data = self.data.borrow_mut();
                 data.hit_regions.clear();
                 data.hovered = None;
+                data.preview_ready = false;
                 data.pressed = None;
             }
             let resized = self.rect.width != rect.width || self.rect.height != rect.height;
@@ -1465,6 +1486,7 @@ impl Canvas {
         graphics: &Graphics,
         bar: &BarScene,
         preferences: &Preferences,
+        workspace_previews: bool,
     ) -> Result<()> {
         unsafe {
             if self.surface.is_none() {
@@ -1484,9 +1506,13 @@ impl Canvas {
                 DrawKind::Bar,
             )?;
             self.context.Clear(Some(&parse_color(&bar.background, bar.opacity)));
-            let targets = bar_targets(bar);
+            let mut targets = bar_targets(bar);
             let hovered = {
                 let mut data = self.data.borrow_mut();
+                data.workspace_previews = workspace_previews;
+                if !workspace_previews {
+                    data.preview_ready = false;
+                }
                 data.hit_regions = targets
                     .iter()
                     .filter_map(|target| {
@@ -1561,6 +1587,11 @@ impl Canvas {
             }
             drawing.finish()?;
             if let Some(tooltip) = &mut self.tooltip {
+                if workspace_previews {
+                    targets.retain(|target| {
+                        !target.command.as_deref().is_some_and(|s| s.starts_with("workspace "))
+                    });
+                }
                 tooltip.update(&targets);
             }
             let backdrop: i32 = match bar.backdrop.as_str() {
@@ -1854,6 +1885,7 @@ impl NativeEdge {
 
 /// Keep this on the message-loop thread, dropping it before COM is uninitialized.
 pub struct Surfaces {
+    workspace_preview: WorkspacePreview,
     bars: BTreeMap<MonitorId, Canvas>,
     borders: BTreeMap<WindowId, Canvas>,
     graphics: Graphics,
@@ -1889,6 +1921,7 @@ impl Surfaces {
     pub fn new() -> Result<Self> {
         let commands = Arc::default();
         Ok(Self {
+            workspace_preview: WorkspacePreview::default(),
             bars: BTreeMap::new(),
             borders: BTreeMap::new(),
             graphics: Graphics::new(Rc::default())?,
@@ -1903,6 +1936,7 @@ impl Surfaces {
         self.commands.lock().map(|mut commands| std::mem::take(&mut *commands)).unwrap_or_default()
     }
     pub fn hide_bars(&mut self) {
+        self.workspace_preview = WorkspacePreview::default();
         // Dropping the canvases destroys the windows and releases their AppBar reservations.
         self.bars.clear();
         if let Some(previous) = &mut self.previous {
@@ -1941,6 +1975,7 @@ impl Surfaces {
                 // Invalidate before the fallible device creation: even if that
                 // fails, the next attempt must redraw all discarded canvases.
                 self.previous = None;
+                self.workspace_preview = WorkspacePreview::default();
                 self.bars.clear();
                 self.borders.clear();
                 let diagnostics = self.graphics.diagnostics.clone();
@@ -2082,9 +2117,13 @@ impl Surfaces {
             }
         }
         self.borders.retain(|id, _| visible_borders.contains(id));
+        let previews = world.config.bar.workspace_previews && !world.paused;
         let changed = !redraw_borders.is_empty()
             || self.previous.as_ref() != Some(&scene)
-            || self.bars.values().any(|canvas| canvas.data.borrow().interaction_dirty);
+            || self.bars.values().any(|canvas| {
+                let data = canvas.data.borrow();
+                data.interaction_dirty || (canvas.visible && data.workspace_previews != previews)
+            });
         if changed {
             let mut counters = self.graphics.diagnostics.borrow_mut();
             counters.changed_scenes = counters.changed_scenes.saturating_add(1);
@@ -2097,6 +2136,7 @@ impl Surfaces {
             // the message loop free immediately after this scene is submitted.
             unsafe { self.graphics.composition.WaitForCommitCompletion()? };
         }
+        let mut preview = None;
         for bar in &scene.bars {
             let Some(canvas) = self.bars.get_mut(&bar.monitor) else { continue };
             canvas.text_layouts.prepare(bar.items.len(), bar.visible);
@@ -2106,8 +2146,11 @@ impl Surfaces {
                 .as_ref()
                 .and_then(|previous| previous.bars.iter().find(|old| old.monitor == bar.monitor))
                 .is_some_and(|old| old == bar);
-            if (!same || (self.preferences.contrast && interaction_dirty)) && bar.visible {
-                canvas.draw_bar(&self.graphics, bar, &self.preferences)?;
+            let previews_changed = canvas.data.borrow().workspace_previews != previews;
+            if (!same || previews_changed || (self.preferences.contrast && interaction_dirty))
+                && bar.visible
+            {
+                canvas.draw_bar(&self.graphics, bar, &self.preferences, previews)?;
             }
             if bar.visible && (!same || interaction_dirty) {
                 let (hovered, pressed) = {
@@ -2116,6 +2159,7 @@ impl Surfaces {
                         !data.hit_regions.iter().any(|(rect, _)| *rect == hover)
                     }) {
                         data.hovered = None;
+                        data.preview_ready = false;
                     }
                     (data.hovered, data.pressed.is_some())
                 };
@@ -2138,8 +2182,12 @@ impl Surfaces {
                     }
                 }
             }
+            if bar.visible && preview.is_none() {
+                preview = canvas.data.borrow().preview_request(world, bar.monitor, canvas.rect);
+            }
             canvas.data.borrow_mut().interaction_dirty = false;
         }
+        self.workspace_preview.update(world, preview);
         for border in redraw_borders {
             self.borders
                 .get_mut(&border.window)

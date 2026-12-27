@@ -323,6 +323,7 @@ impl Theme {
         let widgets = std::mem::take(&mut config.bar.widgets);
         config.bar = BarConfig {
             enabled: config.bar.enabled,
+            workspace_previews: config.bar.workspace_previews,
             height: self.bar.height,
             font: self.bar.font.clone(),
             font_size: self.bar.font_size,
@@ -738,10 +739,11 @@ mod tests {
     #[test]
     fn theme_preserves_widget_actions_and_custom_palette_tokens() {
         let fixture = Fixture::new();
-        let source = "# leave this comment\n[palette]\ncompany='#123456' # keep this too\n[[bar.widgets]]\nid='personal'\nformat='{clock}'\ncolor='company'\nclick='exec notepad'\n";
+        let source = "# leave this comment\n[bar]\nworkspace-previews=false\n[palette]\ncompany='#123456' # keep this too\n[[bar.widgets]]\nid='personal'\nformat='{clock}'\ncolor='company'\nclick='exec notepad'\n";
         let config = Config::load(source).unwrap();
         let edits = fixture.library().apply(Kind::Theme, "Forest", &config).unwrap();
         let update = settings::prepare_update(Some(source), Some(source), &edits).unwrap();
+        assert!(!update.config.bar.workspace_previews);
         assert_eq!(update.config.palette["company"], "#123456");
         assert_eq!(update.config.bar.widgets, config.bar.widgets);
         assert_eq!(update.config.workspaces, config.workspaces);
