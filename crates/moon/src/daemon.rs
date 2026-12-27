@@ -184,9 +184,10 @@ fn forward<T: Send + 'static>(
     });
 }
 
-fn add_options(command: &mut process::Command, options: &Options) {
+fn add_options(command: &mut process::Command, options: &Options) -> Result<()> {
     if let Some(config) = &options.config {
-        command.arg("--config").arg(config);
+        // Shell activation can change the working directory of a UIAccess child.
+        command.arg("--config").arg(std::path::absolute(config)?);
     }
     if let Some(only) = &options.only {
         command.args(["--only", only]);
@@ -200,6 +201,20 @@ fn add_options(command: &mut process::Command, options: &Options) {
     if options.surfaces {
         command.arg("--surfaces");
     }
+    Ok(())
+}
+
+fn surfaces_enabled(options: &Options) -> bool {
+    !options.no_surfaces && (options.only.is_none() || options.surfaces)
+}
+
+fn effective_config(options: &Options) -> Result<moon_core::config::Config> {
+    let mut config = load_config(options)?;
+    if !surfaces_enabled(options) {
+        config.bar.enabled = false;
+        config.borders.enabled = false;
+    }
+    Ok(config)
 }
 
 pub fn background(options: Options) -> Result<()> {
@@ -225,7 +240,7 @@ pub fn background(options: Options) -> Result<()> {
     let launch = (|| {
         let mut command = runtime::internal_command().context("prepare background Moon command")?;
         command.arg("start");
-        add_options(&mut command, &options);
+        add_options(&mut command, &options)?;
         if options.resume {
             command.arg("--resume");
         }
@@ -302,7 +317,7 @@ pub fn run(options: Options) -> Result<()> {
             );
         }
     }
-    let config = load_config(&options)?;
+    let config = effective_config(&options)?;
     let birth = runtime::process_birth(process::id())?;
     let mut record = Journal::new(birth);
     let mut world =
@@ -368,10 +383,6 @@ pub fn run(options: Options) -> Result<()> {
             journal::restore(&path, false)?;
         }
     }
-    if options.no_surfaces || (options.only.is_some() && !options.surfaces) {
-        world.config.bar.enabled = false;
-        world.config.borders.enabled = false;
-    }
     let history =
         WorkspaceHistory::open(config_path(&options).with_extension("app-workspaces-v1.json"));
     world.app_workspaces = history.saved.clone();
@@ -415,11 +426,7 @@ pub fn run(options: Options) -> Result<()> {
     let (pipe_tx, pipe_rx) = mpsc::channel();
     let _pipe = PipeServer::start(pipe_tx)?;
     forward(pipe_rx, tx.clone(), main, Intake::Request);
-    let surfaces = if options.no_surfaces || (options.only.is_some() && !options.surfaces) {
-        None
-    } else {
-        Some(Surfaces::new()?)
-    };
+    let surfaces = if !surfaces_enabled(&options) { None } else { Some(Surfaces::new()?) };
     let provider_tx = tx.clone();
     let (provider_config, provider_rx) = mpsc::channel();
     if surfaces.is_some() {
@@ -502,6 +509,9 @@ pub fn run(options: Options) -> Result<()> {
             daemon.run_commands(daemon.world.config.hooks.startup.clone(), CommandSource::Hook)?;
         }
         daemon.ready_us = started.elapsed().as_micros();
+        if transfer.is_some() && watchdog.try_wait()?.is_some() {
+            bail!("The replacement recovery watchdog exited during startup");
+        }
         adoption.complete(&mut daemon)?;
         println!(
             "moon ready: {} windows, {} monitors; emergency Ctrl+Alt+Shift+F12",
@@ -509,6 +519,7 @@ pub fn run(options: Options) -> Result<()> {
             daemon.world.monitors.len()
         );
         let mut maintenance = Instant::now();
+        let mut check_update = false;
         let mut pending = None;
         let frame_timer = runtime::FrameTimer::new();
         while !daemon.quit {
@@ -642,17 +653,22 @@ pub fn run(options: Options) -> Result<()> {
                     daemon.report(error);
                 }
             }
-            let maintenance_due = maintenance.elapsed() >= Duration::from_secs(1);
-            if maintenance_due {
+            if maintenance.elapsed() >= Duration::from_secs(1) {
                 daemon.flush_workspace_shortcut(&mut changed, true);
                 daemon.maintain()?;
                 maintenance = Instant::now();
+                check_update = true;
             }
             daemon.refresh_surfaces()?;
             pending = rx.try_recv().ok();
-            if maintenance_due && pending.is_none() && !daemon.quit && updates.poll(&mut daemon) {
-                transferred = true;
-                break;
+            // Maintenance itself can enqueue more events. Drain those before
+            // committing, even when a provider wakes us on every timer tick.
+            if check_update && pending.is_none() && !daemon.quit {
+                check_update = false;
+                if updates.poll(&mut daemon) {
+                    transferred = true;
+                    break;
+                }
             }
         }
         Ok(())
@@ -720,7 +736,7 @@ impl Daemon {
         if let Some((ready, version)) = update {
             restart.args(["--update-ready", version, &ready.id().to_string()]);
         }
-        add_options(&mut restart, &self.options);
+        add_options(&mut restart, &self.options)?;
         restart.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
         Ok(runtime::spawn_internal(&mut restart, runtime::InternalStdio::Log)?)
     }
@@ -914,6 +930,9 @@ impl Daemon {
     }
 
     fn adopt_existing(&mut self, startup: bool) -> Result<()> {
+        // The foreground can be an unmanaged application. Preserve the
+        // journal's logical focus without activating a window on update.
+        let keep_foreground = !startup || self.options.update_ready.is_some();
         let started = Instant::now();
         let foreground = platform::foreground();
         let windows = platform::enumerate_window_ids()?;
@@ -954,7 +973,7 @@ impl Daemon {
                 plan.close = std::mem::take(&mut effects.close);
                 plan.launch = std::mem::take(&mut effects.launch);
                 plan.control = Some(control);
-                if !startup {
+                if keep_foreground {
                     plan.focus = None;
                 }
                 self.commit_transition(world::Transition { world: next, plan }, kind, started)?;
@@ -978,7 +997,7 @@ impl Daemon {
                     .world;
             }
             let mut plan = next.plan();
-            if !startup {
+            if keep_foreground {
                 plan.focus = None;
             } else if !self.options.resume {
                 plan.focus = foreground.filter(|id| next.windows.contains_key(id));
@@ -988,7 +1007,9 @@ impl Daemon {
             self.commit_transition(world::Transition { world: next, plan }, kind, started)?;
         } else if startup && !self.quit {
             let mut plan = self.world.plan();
-            if !self.options.resume {
+            if keep_foreground {
+                plan.focus = None;
+            } else if !self.options.resume {
                 plan.focus = foreground.filter(|id| self.world.windows.contains_key(id));
             }
             self.apply(plan, false, false)?;
@@ -2096,17 +2117,13 @@ impl Daemon {
         // A manual reload also consumes the file change observed by the watcher.
         // Capture before reading so a concurrent replacement gets another pass.
         self.config_modified = modified(&path);
-        let mut config = match load_config(&self.options) {
+        let config = match effective_config(&self.options) {
             Ok(config) => config,
             Err(error) => {
                 self.report(error);
                 return Ok(());
             }
         };
-        if (self.options.only.is_some() && !self.options.surfaces) || self.options.no_surfaces {
-            config.bar.enabled = false;
-            config.borders.enabled = false;
-        }
         let started = Instant::now();
         let reconcile_apps = config.rules != self.world.config.rules
             || config.gaming.automatic != self.world.config.gaming.automatic;

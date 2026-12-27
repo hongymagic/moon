@@ -825,6 +825,70 @@ mod tests {
     }
 
     #[test]
+    fn update_checkpoint_preserves_hidden_splits_floating_frames_and_focus() {
+        use moon_core::{
+            command::Command,
+            config::Config,
+            geometry::Axis,
+            ids::MonitorId,
+            world::{self, Event, Monitor, WindowInfo, World},
+        };
+        let bounds = Rect::new(0, 0, 1920, 1080);
+        let monitor = Monitor {
+            id: MonitorId(1),
+            name: "Monitor".into(),
+            bounds,
+            work_area: bounds,
+            scale: 1.0,
+        };
+        let mut live = World::new(Config::default(), vec![monitor]).unwrap();
+        let second = live.workspaces[1].name.clone();
+        let mut apply = |event| live = world::reduce(&live, event).unwrap().world;
+        let add = |id| {
+            Event::WindowAdded(WindowInfo {
+                id: WindowId(id),
+                process_id: 7,
+                process: format!("editor{id}"),
+                class: "Document".into(),
+                title: String::new(),
+                rect: Rect::new(85, 125, 400, 350),
+                monitor: MonitorId(1),
+            })
+        };
+        apply(add(1));
+        apply(add(2));
+        apply(Event::Command(Command::Resize { axis: Axis::Horizontal, delta: 0.12 }));
+        apply(Event::Command(Command::Direction(Axis::Vertical)));
+        apply(add(3));
+        apply(Event::Command(Command::Workspace(second)));
+        apply(add(4));
+        apply(add(5));
+        apply(Event::Command(Command::SetFloating));
+
+        let mut checkpoint = Journal::new(123);
+        checkpoint.successor = Some(70);
+        checkpoint.adopting_update = Some("new".to_owned());
+        checkpoint.world = serde_json::to_value(&live).unwrap();
+        let record: Journal =
+            serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        let restored = record.restart_world().unwrap();
+        // Tree serialization compacts internal node indices. The serialized
+        // structure includes every ordered split, weight, hint and window ID.
+        assert_eq!(
+            serde_json::to_value(&restored.workspaces).unwrap(),
+            serde_json::to_value(&live.workspaces).unwrap()
+        );
+        assert_eq!(restored.windows, live.windows);
+        assert_eq!(restored.active, live.active);
+        assert_eq!(restored.focused, live.focused);
+        assert_eq!(restored.active_monitor, live.active_monitor);
+        let plan = restored.plan();
+        assert_eq!(plan.placements, live.plan().placements);
+        assert!(plan.placements.iter().any(|p| p.visible && p.floating));
+        assert_eq!(plan.placements.iter().filter(|p| !p.visible).count(), 3);
+    }
+
+    #[test]
     fn a_sleeping_tile_can_be_identified_without_resuming_its_world() {
         use moon_core::{
             config::Config,
@@ -864,6 +928,7 @@ mod tests {
         let mut paused =
             world::reduce(&w, Event::WindowSuspended { id, suspended: true }).unwrap().world;
         paused.paused = true;
+        assert_eq!(original.saved_tile(&paused), Some(tile.clone()));
         let mut record = Journal::new(1);
         record.world = serde_json::to_value(&paused).unwrap();
         let restored = record.restart_world().unwrap();

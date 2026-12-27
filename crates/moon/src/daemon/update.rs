@@ -51,6 +51,7 @@ fn safe_to_switch(daemon: &Daemon) -> bool {
         && !daemon.handoff_retry
         && daemon.workspace_shortcuts.wait_ms(Instant::now()).is_none()
         && (daemon.options.only.is_some() || runtime::input_idle_for(Duration::from_secs(2)))
+        && (daemon.options.only.is_some() || competing_managers().is_ok_and(|apps| apps.is_empty()))
 }
 
 impl Monitor {
@@ -141,7 +142,7 @@ pub(super) fn preflight(options: &Options, parent_id: u32, ready: u128) -> Resul
         bail!("The update would change Moon's desktop permissions");
     }
     let saved = journal.restart_world()?;
-    let config = load_config(options)?;
+    let config = effective_config(options)?;
     World::new(config.clone(), platform::monitors()?).map_err(anyhow::Error::msg)?;
     if config != saved.config {
         world::reduce(&saved, Event::ConfigChanged(Box::new(config)))
@@ -182,9 +183,11 @@ impl Adoption {
             daemon.journal.adopting_update = None;
             daemon.checkpoint()?;
             self.pending = false;
-            if let Err(error) = installation::confirm_update(VERSION) {
-                eprintln!("moon: could not report successful update: {error}");
-            }
+        }
+        // A cold start can also be the first successful launch of the build.
+        // Only a matching registered trial accepts this acknowledgement.
+        if let Err(error) = installation::confirm_update(VERSION) {
+            eprintln!("moon: could not report successful update: {error}");
         }
         Ok(())
     }

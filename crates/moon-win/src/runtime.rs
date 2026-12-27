@@ -633,14 +633,33 @@ pub fn session_id() -> Result<u32> {
 pub fn input_idle_for(duration: std::time::Duration) -> bool {
     use windows::Win32::{
         System::SystemInformation::GetTickCount64,
-        UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+        UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_CONTROL, VK_LBUTTON, VK_LWIN,
+            VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
+        },
     };
     let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
         return false;
     }
     let elapsed = (unsafe { GetTickCount64() } as u32).wrapping_sub(info.dwTime);
-    elapsed <= i32::MAX as u32 && std::time::Duration::from_millis(elapsed.into()) >= duration
+    // A held drag or modifier may produce no fresh input for several seconds.
+    elapsed <= i32::MAX as u32
+        && std::time::Duration::from_millis(elapsed.into()) >= duration
+        && ![
+            VK_LBUTTON,
+            VK_MBUTTON,
+            VK_RBUTTON,
+            VK_XBUTTON1,
+            VK_XBUTTON2,
+            VK_SHIFT,
+            VK_CONTROL,
+            VK_MENU,
+            VK_LWIN,
+            VK_RWIN,
+        ]
+        .into_iter()
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
 }
 
 /// One attempt, one session-local signal. This is an acknowledgement, never
