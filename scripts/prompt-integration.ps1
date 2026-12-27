@@ -249,8 +249,47 @@ function Close-AppDialog([long]$id) {
     }
 }
 function Format-VisibleRect($rect) { return '{0},{1},{2},{3}' -f $rect.x,$rect.y,$rect.width,$rect.height }
+function Wait-DocumentLayout {
+    # Visibility alone can catch an async move before DWM has the target
+    # frame. Require the same settled tiles across a maintenance cycle.
+    $stable = [Diagnostics.Stopwatch]::new()
+    Wait-MoonCondition -Description 'both document frames match their committed tiles' -Condition {
+        $report = Query report
+        $changed = $false
+        foreach ($doc in $docs) {
+            $tile = @($report.windows | Where-Object id -eq $doc)
+            if ($tile.Count -ne 1 -or $tile[0].suspended -or $tile[0].floating -or
+                $tile[0].status -ne 'matched' -or !$tile[0].expected.visible -or
+                ![MoonPromptFixture]::Presented($doc)) {
+                $stable.Reset()
+                throw "Document $doc has no settled visible tile. $($tile | ConvertTo-Json -Depth 6 -Compress)"
+            }
+            $frame = [MoonPromptFixture]::Frame($doc)
+            if ($priorFrames[$doc] -ne $frame) { $changed = $true }
+            $priorFrames[$doc] = $frame
+        }
+        if ($changed -or !$stable.IsRunning) { $stable.Restart() }
+        $stable.ElapsedMilliseconds -ge 1000
+    }
+}
+function Assert-DocumentFrames([string]$phase) {
+    foreach ($doc in $docs) {
+        $outer = [MoonPromptFixture]::Frame($doc)
+        if ($outer -eq $priorFrames[$doc]) { continue }
+        # Keep the first mismatch even if Windows or Moon repairs it later.
+        $report = Query report
+        $details = [ordered]@{
+            phase=$phase; document=$doc; before=$priorFrames[$doc]; after=$outer
+            revision=$report.revision; monitors=$report.monitors
+            workspace_tiles=@($report.windows | Where-Object workspace -eq 1)
+            recent=@($report.recent_transactions | Select-Object -Last 12)
+        }
+        throw "A tiled document moved or resized. $($details | ConvertTo-Json -Depth 8 -Compress)"
+    }
+}
 function Confirm-ApplicationConfirmation([ValidateSet('layered','owned','quit')][string]$variant) {
     Assert-FixtureForeground $document 'the initiating document'
+    Assert-DocumentFrames "before $variant"
     $kind = @{layered=4; owned=5; quit=6}[$variant]
     $owned = $variant -eq 'owned'
     $id = New-DocumentFixtureWindow $kind
@@ -364,9 +403,11 @@ function Confirm-ApplicationConfirmation([ValidateSet('layered','owned','quit')]
             (($world.workspaces[0].tree | ConvertTo-Json -Depth 64 -Compress) -ne $priorTree)) { throw "The $variant confirmation changed native geometry or tiling." }
         if ($variant -eq 'quit' -and (!$entry -or !$entry.Value.floating -or
             (Format-VisibleRect $entry.Value.floating_rect) -ne $observation.resized_floating_rect)) { throw 'The app-requested floating rectangle reverted.' }
-        foreach ($doc in $docs) {
-            if ([MoonPromptFixture]::Frame($doc) -ne $priorFrames[$doc]) { throw 'A confirmation resized or moved a tiled document.' }
-            if ($variant -eq 'quit' -and ![MoonPromptFixture]::IsWindowEnabled([IntPtr]$doc)) { throw 'A document was disabled while the quit confirmation was open.' }
+        Assert-DocumentFrames $variant
+        if ($variant -eq 'quit') {
+            foreach ($doc in $docs) {
+                if (![MoonPromptFixture]::IsWindowEnabled([IntPtr]$doc)) { throw 'A document was disabled while the quit confirmation was open.' }
+            }
         }
         if ($interactive -and [MoonTestForeground]::GetForegroundWindow().ToInt64() -ne $id) { throw "The $variant confirmation lost foreground to $(Get-ForegroundRole) before dismissal." }
         Start-Sleep -Milliseconds 40
@@ -378,6 +419,7 @@ function Confirm-ApplicationConfirmation([ValidateSet('layered','owned','quit')]
             (!$interactive -or [MoonTestForeground]::GetForegroundWindow().ToInt64() -eq $document)
     }
     Close-AppDialog $id
+    Assert-DocumentFrames "after $variant"
     $observation.foreground_verified = $interactive
     $observation.documents_reenabled = $true
 }
@@ -540,16 +582,13 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
         Grant-MoonTestForeground $browserProcess.Id $app.Id
     }
     Switch-Workspace 1
-    Wait-MoonCondition -Description 'both ordinary documents presented' -Condition {
-        [MoonPromptFixture]::Presented($document) -and [MoonPromptFixture]::Presented($secondDocument)
-    }
     $docs = @($document,$secondDocument)
     $priorFrames = @{}
+    Wait-DocumentLayout
     $world = Query world
     foreach ($id in $docs) {
         $entry = $world.windows.PSObject.Properties[[string]$id].Value
         if ($entry.floating -or (Test-AppDialog $entry) -or $world.workspaces[$entry.workspace].name -ne '1') { throw 'Expected two regular tiled documents on workspace 1.' }
-        $priorFrames[$id] = [MoonPromptFixture]::Frame($id)
     }
     $priorTree = $world.workspaces[0].tree | ConvertTo-Json -Depth 64 -Compress
     Set-FixtureForeground $document $app 'the invoking document on workspace 1'
@@ -560,9 +599,7 @@ matches = [{process = {not-regex = "(?i)^(1Password|CredentialUIBroker|MoonPromp
     Confirm-AppDialog $reopened '1' $naturalFrame
     $tree = (Query world).workspaces[0].tree | ConvertTo-Json -Depth 64 -Compress
     if ($tree -ne $priorTree) { throw 'The reopened app dialog changed the document tiling tree.' }
-    foreach ($id in $docs) {
-        if ([MoonPromptFixture]::Frame($id) -ne $priorFrames[$id]) { throw 'The reopened dialog moved or resized a document.' }
-    }
+    Assert-DocumentFrames 'reopened'
     Prompt-Action $reopened $app 2
     Assert-FixtureForeground $document 'the document after application dialog dismissal'
     Close-AppDialog $reopened
