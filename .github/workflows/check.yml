@@ -28,8 +28,8 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: apps/settings/package.json
-      - name: Test release version allocation
-        run: bun test ./scripts/release-version.test.ts
+      - name: Test release ordering and update feed signatures
+        run: bun test ./scripts/release-version.test.ts ./scripts/update-feed.test.ts
       - run: bun install --frozen-lockfile
         working-directory: apps/settings
       - run: bun run check && bun run build
@@ -216,8 +216,21 @@ jobs:
         env:
           MOON_TEST_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/ci/test-input-hooks.ps1 -BuildDirectory "$PWD/target/$env:WINDOWS_TARGET/release"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: ${{ !cancelled() && steps.release_apps.outcome == 'success' }}
+        with:
+          bun-version-file: apps/settings/package.json
+      - name: Verify signed update metadata with the Windows client
+        if: ${{ !cancelled() && steps.release_apps.outcome == 'success' }}
+        shell: pwsh
+        run: ./scripts/validate-update-feed.ps1
+      - name: Exercise interrupted upgrades and recovery
+        if: ${{ !cancelled() && steps.release_apps.outcome == 'success' && matrix.arch == 'x64' }}
+        run: ./scripts/validate-live-upgrade.ps1
       - name: Install, upgrade and remove both native editions
         if: ${{ !cancelled() && steps.release_apps.outcome == 'success' }}
+        env:
+          MOON_TEST_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: pwsh
         run: |
           $build = "$PWD\target\$env:WINDOWS_TARGET\release"
@@ -226,7 +239,8 @@ jobs:
           $notices = Join-Path (rustc --print sysroot) 'share/doc/rust/COPYRIGHT-library.html'
           $user = .\scripts\build-user-setup.ps1 -Compiler $compiler -Binary "$build\moon.exe" -SettingsBinary "$build\moon-settings.exe" -RustLibraryNotices $notices -Target $env:WINDOWS_TARGET -Version $version -OutputDirectory "$env:RUNNER_TEMP\moon-dist"
           .\scripts\validate-user-setup.ps1 -Installer $user.installer -Binary "$build\moon.exe" -SettingsBinary "$build\moon-settings.exe"
-          cargo build --locked --release --target $env:WINDOWS_TARGET -p moon --features moon/uiaccess
+          .\scripts\validate-live-update.ps1 -Binary "$build\moon.exe" -SettingsBinary "$build\moon-settings.exe" -TestWindow "$build\testwin.exe" -Target $env:WINDOWS_TARGET -Compiler $compiler -RustLibraryNotices $notices
+          cargo build --locked --release --target $env:WINDOWS_TARGET -p moon -p moon-settings --features moon/uiaccess
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $package = .\scripts\package-native-setup.ps1 -Compiler $compiler -Binary "$build\moon.exe" -SettingsBinary "$build\moon-settings.exe" -RustLibraryNotices $notices -Target $env:WINDOWS_TARGET -Version $version -OutputDirectory "$env:RUNNER_TEMP\moon-dist"
           .\scripts\validate-protected-setup.ps1 -Installer $package.installer -Binary "$build\moon.exe" -SettingsBinary "$build\moon-settings.exe"
@@ -324,3 +338,5 @@ jobs:
       contents: write
       id-token: write
     uses: ./.github/workflows/release.yml
+    secrets:
+      MOON_UPDATE_SIGNING_KEY: ${{ secrets.MOON_UPDATE_SIGNING_KEY }}
