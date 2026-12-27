@@ -220,6 +220,26 @@ internal static class LiveUpgradeTests
         AssertInstalled(key, UpdateBuild.Version, "3", "3");
         Run("remove");
         Assert(key.ValueCount == 1 && key.SubKeyCount == 0, "Removal left update state.");
+
+        // Pre-updater native installs recorded their directory and PATH ownership.
+        // Only a manual setup can establish the first trusted release identity.
+        key.SetValue("PathAdded", 1);
+        Run("recover");
+        Refuse("check");
+        Run("manual");
+        Run("reset");
+        AssertInstalled(key, UpdateBuild.Version, "3", "3");
+        Assert((string)key.GetValue("UpdateCommit") == UpdateBuild.Commit &&
+            (string)key.GetValue("UpdateArchitecture") == UpdateBuild.Architecture &&
+            (string)key.GetValue("Directory") == Install && (int)key.GetValue("PathAdded") == 1,
+            "Manual upgrade did not preserve the existing registration.");
+        Refuse("check");
+        Run("manual");
+        UpdateBuild.Sequence = "2";
+        Refuse("manual");
+        UpdateBuild.Sequence = "3";
+        UpdateBuild.Commit = new string('d', 40);
+        Refuse("manual");
     }
 
     static int Main(string[] args)
@@ -238,7 +258,7 @@ internal static class LiveUpgradeTests
                 }
                 finally { Assert(RegOverridePredefKey(hkcu, IntPtr.Zero) == 0, "Registry cleanup failed."); }
             }
-            Console.WriteLine("Verified health ownership, live activation, mapped-image rollback, interrupted moves, replay and three Settings generations.");
+            Console.WriteLine("Verified initial update registration, health ownership, live activation, mapped-image rollback, interrupted moves, replay and three Settings generations.");
             return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }
