@@ -487,6 +487,50 @@ fn start_window_manager(config: Option<&std::path::Path>) -> Result<(), String> 
     .into())
 }
 
+fn build_interface(
+    window: &tao::window::Window,
+    context: &mut WebContext,
+    proxy: EventLoopProxy<UserEvent>,
+    page: &crate::startup::Page,
+    launch_error: &Option<String>,
+    mica: bool,
+) -> Result<wry::WebView, String> {
+    let page = serde_json::to_string(page.name()).map_err(|e| e.to_string())?;
+    let launch_error = serde_json::to_string(launch_error).map_err(|e| e.to_string())?;
+    WebViewBuilder::new_with_web_context(context)
+        .with_background_color((0,0,0,0))
+        .with_devtools(false)
+        .with_browser_accelerator_keys(false)
+        .with_initialization_script(format!("window.moonStartPage={page};window.moonStartError={launch_error};document.addEventListener('DOMContentLoaded',()=>document.documentElement.classList.toggle('mica',{mica}));"))
+        .with_navigation_handler(|url| trusted_url(&url))
+        .with_new_window_req_handler(|_,_| wry::NewWindowResponse::Deny)
+        .with_download_started_handler(|_,_| false)
+        .with_drag_drop_handler(|_| true)
+        .with_custom_protocol("moon".into(), |_, request| {
+            let (mime, body): (&str, &[u8]) = match request.uri().path() {
+                "/" => ("text/html; charset=utf-8",include_bytes!("../../../apps/settings/dist/index.html")),
+                "/styles.css" => ("text/css; charset=utf-8",include_bytes!("../../../apps/settings/dist/styles.css")),
+                "/app.js" => ("text/javascript; charset=utf-8",include_bytes!("../../../apps/settings/dist/app.js")),
+                "/moon-symbols.ttf" => ("font/ttf",include_bytes!("../../moon-win/assets/SymbolsNerdFont-Regular.ttf")),
+                "/moon-bar.ttf" => ("font/ttf",include_bytes!("../../moon-win/assets/JetBrainsMonoNerdFont-Regular.ttf")),
+                "/moon.svg" => ("image/svg+xml",include_bytes!("../../moon-win/assets/icons/moon.svg")),
+                _ => return Response::builder().status(404).body(Vec::new().into()).unwrap(),
+            };
+            Response::builder().header("Content-Type",mime)
+                .header("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'")
+                .header("X-Content-Type-Options","nosniff").body(body.to_vec().into()).unwrap()
+        })
+        .with_ipc_handler(move |request| {
+            if !trusted_url(&request.uri().to_string()) || request.body().len() > MAX_MESSAGE { return; }
+            if let Ok(call) = serde_json::from_str::<Call>(request.body()) { let _ = proxy.send_event(UserEvent::Call(call)); }
+        })
+        .with_url("moon://localhost/")
+        .build(window).map_err(|e|format!("Moon Settings could not open its interface. Check that Microsoft Edge WebView2 Runtime is installed.\n\n{e}\n\nRuntime help: https://developer.microsoft.com/microsoft-edge/webview2/"))
+}
+
+#[cfg(test)]
+mod webview_test;
+
 pub fn run() -> Result<(), String> {
     use crate::startup::{Launch, explorer_handoff};
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -520,8 +564,6 @@ pub fn run() -> Result<(), String> {
             return start_window_manager(launch_config);
         }
     };
-    let launch_error = serde_json::to_string(&launch_error).map_err(|e| e.to_string())?;
-    let page = serde_json::to_string(startup.page.name()).map_err(|e| e.to_string())?;
     let loop_ = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("Moon Settings")
@@ -567,35 +609,8 @@ pub fn run() -> Result<(), String> {
     let directory = local_data().map_err(|e| e.to_string())?.join("WebView2");
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     let mut context = WebContext::new(Some(directory));
-    let webview = WebViewBuilder::new_with_web_context(&mut context)
-        .with_background_color((0,0,0,0))
-        .with_devtools(false)
-        .with_browser_accelerator_keys(false)
-        .with_initialization_script(format!("window.moonStartPage={page};window.moonStartError={launch_error};document.addEventListener('DOMContentLoaded',()=>document.documentElement.classList.toggle('mica',{mica}));"))
-        .with_navigation_handler(|url| trusted_url(&url))
-        .with_new_window_req_handler(|_,_| wry::NewWindowResponse::Deny)
-        .with_download_started_handler(|_,_| false)
-        .with_drag_drop_handler(|_| true)
-        .with_custom_protocol("moon".into(), |_, request| {
-            let (mime, body): (&str, &[u8]) = match request.uri().path() {
-                "/" => ("text/html; charset=utf-8",include_bytes!("../../../apps/settings/dist/index.html")),
-                "/styles.css" => ("text/css; charset=utf-8",include_bytes!("../../../apps/settings/dist/styles.css")),
-                "/app.js" => ("text/javascript; charset=utf-8",include_bytes!("../../../apps/settings/dist/app.js")),
-                "/moon-symbols.ttf" => ("font/ttf",include_bytes!("../../moon-win/assets/SymbolsNerdFont-Regular.ttf")),
-                "/moon-bar.ttf" => ("font/ttf",include_bytes!("../../moon-win/assets/JetBrainsMonoNerdFont-Regular.ttf")),
-                "/moon.svg" => ("image/svg+xml",include_bytes!("../../moon-win/assets/icons/moon.svg")),
-                _ => return Response::builder().status(404).body(Vec::new().into()).unwrap(),
-            };
-            Response::builder().header("Content-Type",mime)
-                .header("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'")
-                .header("X-Content-Type-Options","nosniff").body(body.to_vec().into()).unwrap()
-        })
-        .with_ipc_handler(move |request| {
-            if !trusted_url(&request.uri().to_string()) || request.body().len() > MAX_MESSAGE { return; }
-            if let Ok(call) = serde_json::from_str::<Call>(request.body()) { let _ = proxy.send_event(UserEvent::Call(call)); }
-        })
-        .with_url("moon://localhost/")
-        .build(&window).map_err(|e|format!("Moon Settings could not open its interface. Check that Microsoft Edge WebView2 Runtime is installed.\n\n{e}\n\nRuntime help: https://developer.microsoft.com/microsoft-edge/webview2/"))?;
+    let webview =
+        build_interface(&window, &mut context, proxy, &startup.page, &launch_error, mica)?;
     let mut initialized = false;
     let mut previews = crate::previews::Previews::default();
     let mut shown = false;

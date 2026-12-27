@@ -10,9 +10,10 @@ use windows::{
         Foundation::{ERROR_CANCELLED, HWND},
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
         UI::Shell::{
-            Common::COMDLG_FILTERSPEC, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-            FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_STRICTFILETYPES, FileOpenDialog,
-            FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
+            Common::COMDLG_FILTERSPEC, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+            FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_STRICTFILETYPES,
+            FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog,
+            SIGDN_FILESYSPATH,
         },
     },
     core::{HSTRING, w},
@@ -20,7 +21,7 @@ use windows::{
 
 const LIMIT: usize = 65_536;
 
-pub fn pick_workspace_app(owner: HWND) -> Result<Option<String>, String> {
+pub fn workspace_app_dialog() -> Result<IFileOpenDialog, String> {
     let dialog: IFileOpenDialog =
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
             .map_err(native_error)?;
@@ -29,7 +30,16 @@ pub fn pick_workspace_app(owner: HWND) -> Result<Option<String>, String> {
         false,
         COMDLG_FILTERSPEC { pszName: w!("Applications (*.exe)"), pszSpec: w!("*.exe") },
     )?;
-    unsafe { dialog.SetTitle(w!("Choose a workspace application")) }.map_err(native_error)?;
+    unsafe {
+        dialog.SetTitle(w!("Choose a workspace application")).map_err(native_error)?;
+        let options = dialog.GetOptions().map_err(native_error)?;
+        dialog.SetOptions(options | FOS_DONTADDTORECENT).map_err(native_error)?;
+    }
+    Ok(dialog)
+}
+
+pub fn pick_workspace_app(owner: HWND) -> Result<Option<String>, String> {
+    let dialog = workspace_app_dialog()?;
     let Some(path) = choose(&dialog, owner)? else { return Ok(None) };
     let text = path.to_str().ok_or("The application path is not valid Unicode.")?;
     moon_core::config::validate_launch_path(text)?;
