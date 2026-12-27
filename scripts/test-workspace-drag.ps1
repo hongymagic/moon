@@ -1,0 +1,156 @@
+# Dot-sourced by integration.ps1. No input or window changes outside a disposable hosted runner.
+function Test-WorkspaceDrag {
+    $check = 'desktop title-bar drag, native outline, center swap and Undo'
+    if (!$WorkspaceToolsOnly -or $env:GITHUB_ACTIONS -ne 'true' -or
+        $env:MOON_TEST_RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+        $reason = 'Pointer input is restricted to the GitHub-hosted Windows workspace fixture.'
+        $results.Add([pscustomobject]@{name=$check;skipped=$true;reason=$reason})
+        Write-Host "SKIP $check. $reason"
+        return
+    }
+    Wait-WorkspaceLayout
+    $tiles = @(Invoke-Moon query windows | Sort-Object { $_.rect.x })
+    if ($tiles.Count -ne 4 -or $daemon.HasExited -or $daemon.Id -ne $ownedDaemon) {
+        throw 'The pointer fixture requires four owned tiles and its own running daemon.'
+    }
+    foreach ($tile in $tiles) {
+        Assert-HelperIdentity $tile.id
+        if (!$tile.visible -or $tile.floating -or $tile.fullscreen) { throw 'Expected ordinary visible tiles.' }
+    }
+    $source = [long]$tiles[1].id
+    $target = [long]$tiles[2].id
+    if (!(Try-Set-MoonTestForeground $source $helper.Id)) {
+        $reason = 'Windows did not grant foreground activation to the owned drag source.'
+        if (!$AllowBackgroundDesktop) { throw $reason }
+        $results.Add([pscustomobject]@{name=$check;skipped=$true;reason=$reason})
+        Write-Host "SKIP $check. $reason"
+        return
+    }
+    Wait-Until -Description 'owned drag source receives logical focus' -Condition {
+        (Invoke-Moon query world).focused -eq $source
+    }
+    if (!('MoonWorkspaceDrag' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class MoonWorkspaceDrag {
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct Mouse { public int x,y; public uint data,flags,time; public UIntPtr extra; }
+    [StructLayout(LayoutKind.Sequential)] struct Input { public uint type; public Mouse mouse; }
+    [StructLayout(LayoutKind.Sequential)] struct Gui {
+        public int size,flags;
+        public IntPtr active,focus,capture,menu,move,caret;
+        public int left,top,right,bottom;
+    }
+    [DllImport("user32.dll")] static extern uint SendInput(uint count,Input[] inputs,int size);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr h,uint msg,IntPtr wp,IntPtr lp,uint flags,uint ms,out UIntPtr result);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,IntPtr unused);
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread,ref Gui info);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string name,string title);
+    [DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint action,uint arg,out int value,uint flags);
+    [DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint action,uint arg,IntPtr unused,uint flags);
+    public static bool FullDrag {
+        get { int on; if(!SystemParametersInfoW(0x26,0,out on,0)) throw new Exception("Cannot read window dragging preference."); return on!=0; }
+        set { if(!SystemParametersInfoW(0x25,value?1u:0u,IntPtr.Zero,0)) throw new Exception("Cannot set window dragging preference."); }
+    }
+    public static Point Cursor() {
+        Point p;
+        if(!GetCursorPos(out p)) throw new Exception("Input desktop unavailable.");
+        return p;
+    }
+    public static void Move(int x,int y) {
+        if(!SetCursorPos(x,y)) throw new Exception("Cannot move the fixture pointer.");
+    }
+    public static void Button(bool down) {
+        var input=new Input();
+        input.mouse.flags=down?2u:4u;
+        if(SendInput(1,new[]{input},Marshal.SizeOf(typeof(Input)))!=1) throw new Exception("Mouse input refused.");
+    }
+    public static bool OnCaption(long source) {
+        Point p=Cursor();
+        var hwnd=new IntPtr(source);
+        UIntPtr hit;
+        return GetAsyncKeyState(1)>=0 && GetAsyncKeyState(2)>=0 && GetSystemMetrics(23)==0 &&
+            WindowFromPoint(p)==hwnd &&
+            SendMessageTimeoutW(hwnd,0x84,IntPtr.Zero,new IntPtr((p.Y<<16)|(p.X&65535)),3,1000,out hit)!=IntPtr.Zero &&
+            hit.ToUInt64()==2; // HTCAPTION
+    }
+    public static bool Moving(long source) {
+        var hwnd=new IntPtr(source);
+        uint thread=GetWindowThreadProcessId(hwnd,IntPtr.Zero);
+        var info=new Gui {size=Marshal.SizeOf(typeof(Gui))};
+        return thread!=0 && GetGUIThreadInfo(thread,ref info) && (info.flags&2)!=0 && info.move==hwnd;
+    }
+}
+'@
+    }
+    $original = @{}
+    foreach ($tile in $tiles) { $original[[long]$tile.id] = [MoonIntegrationNative]::Frame([long]$tile.id) }
+    $before = @($tiles | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+    $from = $original[$source]
+    $to = $original[$target]
+    $dpi = [MoonWorkspaceDrag]::GetDpiForWindow([IntPtr]$source) / 96.0
+    $x = $from.Left + [int][Math]::Min(56 * $dpi, ($from.Right - $from.Left) / 4)
+    $y = $from.Top + [int](15 * $dpi)
+    $saved = [MoonWorkspaceDrag]::Cursor()
+    $full = [MoonWorkspaceDrag]::FullDrag
+    try {
+        if (!$full) { [MoonWorkspaceDrag]::FullDrag = $true }
+        [MoonWorkspaceDrag]::Move($x, $y)
+        Start-Sleep -Milliseconds 80
+        Assert-HelperIdentity $source
+        if ([MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $source -or
+            ![MoonWorkspaceDrag]::OnCaption($source)) { throw 'Refused input outside the owned foreground caption.' }
+        [MoonWorkspaceDrag]::Button($true)
+        try {
+            Start-Sleep -Milliseconds 80
+            # First cross the system drag threshold, then wait until the move loop is observable.
+            [MoonWorkspaceDrag]::Move(($x + 8), ($y + 8))
+            Wait-Until -Seconds 4 -Description 'testwin enters its native move loop' -Condition {
+                [MoonWorkspaceDrag]::Moving($source)
+            }
+            Start-Sleep -Milliseconds 200
+            Assert-HelperIdentity $target
+            if ([MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $source -or
+                ![MoonWorkspaceDrag]::Moving($source)) { throw 'The owned source lost its native move loop.' }
+            [MoonWorkspaceDrag]::Move([int](($to.Left+$to.Right)/2), [int](($to.Top+$to.Bottom)/2))
+            Wait-Until -Seconds 5 -Description 'daemon-owned outline exactly covers the destination before release' -Condition {
+                $outline = [MoonWorkspaceDrag]::FindWindow('moon.drop-preview', $null)
+                $outline -ne [IntPtr]::Zero -and [MoonIntegrationNative]::Owner($outline.ToInt64()) -eq $ownedDaemon -and
+                    [MoonIntegrationNative]::IsWindowVisible($outline) -and
+                    (Test-EffectFrame ([MoonIntegrationNative]::Frame($outline.ToInt64())) $to)
+            }
+            if ([MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $source -or
+                (@(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress) -ne $before) {
+                throw 'The preview stole focus or committed a layout before release.'
+            }
+        } finally { [MoonWorkspaceDrag]::Button($false) }
+        Wait-Until -Description 'release commits the swap and removes the outline' -Condition {
+            [MoonWorkspaceDrag]::FindWindow('moon.drop-preview', $null) -eq [IntPtr]::Zero -and
+                (Test-EffectFrame ([MoonIntegrationNative]::Frame($source)) $to) -and
+                (Test-EffectFrame ([MoonIntegrationNative]::Frame($target)) $from) -and
+                (Invoke-Moon query undo).label -eq 'Swap tiles'
+        }
+        Wait-WorkspaceLayout
+        foreach ($other in @([long]$tiles[0].id,[long]$tiles[3].id)) {
+            if (!(Test-EffectFrame ([MoonIntegrationNative]::Frame($other)) $original[$other])) {
+                throw 'An uninvolved tile moved during the swap.'
+            }
+        }
+        $null = Invoke-Moon undo
+        Wait-WorkspaceLayout
+        if ((@(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress) -ne $before) {
+            throw 'Undo did not restore the original drag layout.'
+        }
+        Record-Pass $check
+    } finally {
+        try { [MoonWorkspaceDrag]::Move($saved.X, $saved.Y) }
+        finally { if (!$full) { [MoonWorkspaceDrag]::FullDrag = $false } }
+    }
+}
