@@ -125,6 +125,16 @@ impl OriginalWindow {
     }
 }
 
+/// A live transfer has two recovery watchers until the successor is ready.
+/// Use process creation times as well as IDs so a recycled PID cannot take over.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateHandoff {
+    pub version: String,
+    pub successor_birth: u64,
+    pub watcher: u32,
+    pub watcher_birth: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Journal {
     pub version: u32,
@@ -133,7 +143,7 @@ pub struct Journal {
     pub successor: Option<u32>,
     /// Set by the previous owner until the new manager has a working desktop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adopting_update: Option<String>,
+    pub adopting_update: Option<UpdateHandoff>,
     pub windows: BTreeMap<WindowId, OriginalWindow>,
     pub world: serde_json::Value,
     #[serde(skip)]
@@ -162,11 +172,20 @@ impl Journal {
         }
     }
 
-    pub fn is_update_successor(&self, parent: u32, birth: u64, child: u32, version: &str) -> bool {
+    pub fn is_update_successor(
+        &self,
+        parent: u32,
+        birth: u64,
+        child: u32,
+        child_birth: u64,
+        version: &str,
+    ) -> bool {
         self.owner == parent
             && self.owner_birth == birth
             && self.successor == Some(child)
-            && self.adopting_update.as_deref() == Some(version)
+            && self.adopting_update.as_ref().is_some_and(|handoff| {
+                handoff.version == version && handoff.successor_birth == child_birth
+            })
     }
 
     pub fn restart_world(&self) -> Result<moon_core::world::World> {
@@ -803,6 +822,15 @@ mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
 
+    fn handoff() -> UpdateHandoff {
+        UpdateHandoff {
+            version: "new".to_owned(),
+            successor_birth: 777,
+            watcher: 34,
+            watcher_birth: 123,
+        }
+    }
+
     #[test]
     fn update_adoption_requires_exact_owners_and_release() {
         let mut record = Journal::new(123);
@@ -810,17 +838,18 @@ mod tests {
         let previous = serde_json::to_value(&record).unwrap();
         assert!(previous.get("adopting_update").is_none());
         let old: Journal = serde_json::from_value(previous).unwrap();
-        assert!(!old.is_update_successor(pid, 123, 55, "new"));
+        assert!(!old.is_update_successor(pid, 123, 55, 777, "new"));
         record.successor = Some(55);
-        assert!(!record.is_update_successor(pid, 123, 55, "new"));
-        record.adopting_update = Some("new".to_owned());
+        assert!(!record.is_update_successor(pid, 123, 55, 777, "new"));
+        record.adopting_update = Some(handoff());
         let restored: Journal =
             serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
-        assert!(restored.is_update_successor(pid, 123, 55, "new"));
-        assert!(!restored.is_update_successor(pid, 123, 54, "new"));
-        assert!(!restored.is_update_successor(pid, 124, 55, "new"));
-        assert!(!restored.is_update_successor(pid.wrapping_add(1), 123, 55, "new"));
-        assert!(!restored.is_update_successor(pid, 123, 55, "old"));
+        assert!(restored.is_update_successor(pid, 123, 55, 777, "new"));
+        assert!(!restored.is_update_successor(pid, 123, 54, 777, "new"));
+        assert!(!restored.is_update_successor(pid, 123, 55, 776, "new"));
+        assert!(!restored.is_update_successor(pid, 124, 55, 777, "new"));
+        assert!(!restored.is_update_successor(pid.wrapping_add(1), 123, 55, 777, "new"));
+        assert!(!restored.is_update_successor(pid, 123, 55, 777, "old"));
         assert!(restored.restart_world().is_err());
     }
 
@@ -867,7 +896,7 @@ mod tests {
 
         let mut checkpoint = Journal::new(123);
         checkpoint.successor = Some(70);
-        checkpoint.adopting_update = Some("new".to_owned());
+        checkpoint.adopting_update = Some(handoff());
         checkpoint.world = serde_json::to_value(&live).unwrap();
         let record: Journal =
             serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap();

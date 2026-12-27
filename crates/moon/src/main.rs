@@ -106,7 +106,7 @@ fn run(options: Options, words: Vec<String>) -> Result<()> {
             println!("Restored {} windows", journal::restore(&journal::default_path(), false)?);
         }
         #[cfg(windows)]
-        "watchdog" => daemon::watchdog(&words[1..])?,
+        "watchdog" => daemon::watchdog(options, &words[1..])?,
         #[cfg(windows)]
         "query" | "subscribe" => daemon::client(&words)?,
         #[cfg(windows)]

@@ -4,7 +4,7 @@ mod update;
 use crate::{
     Options, config_path,
     handoff::{Applied, Handoff, Target, frames_match},
-    journal::{self, Journal, OriginalWindow, WorkspaceHistory},
+    journal::{self, Journal, OriginalWindow, UpdateHandoff, WorkspaceHistory},
     load_config,
     workspace_shortcuts::{self, Shortcut, WorkspaceShortcuts},
 };
@@ -107,7 +107,11 @@ impl Drop for StartupRecovery {
         if !self.armed || !self.path.exists() {
             return;
         }
-        let ours = Journal::read(&self.path).is_ok_and(|record| record.owner == process::id());
+        let record = Journal::read(&self.path);
+        if record.as_ref().is_ok_and(update::guarded_elsewhere) {
+            return;
+        }
+        let ours = record.is_ok_and(|record| record.owner == process::id());
         if let Err(error) = journal::restore(&self.path, ours) {
             eprintln!("moon: startup recovery retained for retry: {error:#}");
         }
@@ -184,10 +188,9 @@ fn forward<T: Send + 'static>(
     });
 }
 
-fn add_options(command: &mut process::Command, options: &Options) -> Result<()> {
+fn add_options(command: &mut process::Command, options: &Options) {
     if let Some(config) = &options.config {
-        // Shell activation can change the working directory of a UIAccess child.
-        command.arg("--config").arg(std::path::absolute(config)?);
+        command.arg("--config").arg(config);
     }
     if let Some(only) = &options.only {
         command.args(["--only", only]);
@@ -201,7 +204,6 @@ fn add_options(command: &mut process::Command, options: &Options) -> Result<()> 
     if options.surfaces {
         command.arg("--surfaces");
     }
-    Ok(())
 }
 
 fn surfaces_enabled(options: &Options) -> bool {
@@ -240,7 +242,7 @@ pub fn background(options: Options) -> Result<()> {
     let launch = (|| {
         let mut command = runtime::internal_command().context("prepare background Moon command")?;
         command.arg("start");
-        add_options(&mut command, &options)?;
+        add_options(&mut command, &options);
         if options.resume {
             command.arg("--resume");
         }
@@ -288,23 +290,36 @@ fn record_background_launch<T>(output: &mut impl Write, result: Result<T>) -> Re
     result
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Ordinary,
+    Update { parent: u32, birth: u64 },
+    Recovery,
+}
+
 pub fn run(options: Options) -> Result<()> {
     let _com = platform::Apartment::new()?;
     let _ = platform::enable_dpi_awareness(); // Manifest may already establish PMv2.
-    let transfer = match (options.wait_parent, options.update_ready) {
-        (Some(pid), Some(ready)) => Some((pid, update::preflight(&options, pid, ready)?)),
+    let start = match (options.wait_parent, options.update_ready) {
+        (Some(pid), Some(ready)) => {
+            Start::Update { parent: pid, birth: update::preflight(&options, pid, ready)? }
+        }
         (Some(pid), None) => {
             if let Ok(parent) = runtime::Process::open(pid) {
                 parent.wait();
             }
-            None
+            Start::Ordinary
         }
-        _ => None,
+        _ => Start::Ordinary,
     };
+    let instance = runtime::Instance::acquire()?;
+    run_session(options, start, instance)
+}
+
+fn run_session(options: Options, start: Start, _instance: runtime::Instance) -> Result<()> {
     let started = Instant::now();
-    let _instance = runtime::Instance::acquire()?;
     let path = journal::default_path();
-    let mut adoption = update::Adoption::begin(transfer, &path)?;
+    let mut adoption = update::Adoption::begin(start, &path)?;
     let mut startup_recovery = StartupRecovery { path: path.clone(), armed: true };
     let competitors = competing_managers()?;
     if options.only.is_none() && !competitors.is_empty() {
@@ -317,7 +332,11 @@ pub fn run(options: Options) -> Result<()> {
             );
         }
     }
-    let config = effective_config(&options)?;
+    let config = if start == Start::Recovery {
+        Journal::read(&path)?.restart_world()?.config
+    } else {
+        effective_config(&options)?
+    };
     let birth = runtime::process_birth(process::id())?;
     let mut record = Journal::new(birth);
     let mut world =
@@ -361,19 +380,19 @@ pub fn run(options: Options) -> Result<()> {
             // Rebuilding an unchanged configuration can reapply a configured
             // monitor preference over a live workspace the user moved by hand.
             let monitors = platform::monitors()?;
-            if transfer.is_none() || saved.monitors != monitors {
+            if start == Start::Ordinary || saved.monitors != monitors {
                 saved = world::reduce(&saved, Event::MonitorsChanged(monitors))
                     .map_err(anyhow::Error::msg)?
                     .world;
             }
-            world = if transfer.is_some() && saved.config == config {
+            world = if start != Start::Ordinary && saved.config == config {
                 saved
             } else {
                 world::reduce(&saved, Event::ConfigChanged(Box::new(config)))
                     .map_err(anyhow::Error::msg)?
                     .world
             };
-            if transfer.is_none() {
+            if !adoption.pending {
                 record.adopting_update = None;
             }
             record.owner = process::id();
@@ -407,6 +426,8 @@ pub fn run(options: Options) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // The already-loaded watcher is also our fallback manager during adoption.
+    add_options(&mut watchdog_command, &options);
     let mut watchdog = runtime::spawn_internal(&mut watchdog_command, runtime::InternalStdio::Null)
         .context("start recovery watchdog")?;
     record.save(&path)?;
@@ -499,17 +520,17 @@ pub fn run(options: Options) -> Result<()> {
         undo: moon_core::desktop::LayoutUndo::default(),
         undo_births: BTreeMap::new(),
     };
-    let mut updates = update::Monitor::default();
+    let mut updates = update::Monitor::new(watchdog.id(), start);
     let mut transferred = false;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
         daemon.sync_native_fullscreen()?;
-        daemon.adopt_existing(true)?;
+        daemon.adopt_existing(Some(start))?;
         daemon.refresh_surfaces()?;
-        if transfer.is_none() && daemon.desktop_active() {
+        if start == Start::Ordinary && daemon.desktop_active() {
             daemon.run_commands(daemon.world.config.hooks.startup.clone(), CommandSource::Hook)?;
         }
         daemon.ready_us = started.elapsed().as_micros();
-        if transfer.is_some() && watchdog.try_wait()?.is_some() {
+        if start != Start::Ordinary && watchdog.try_wait()?.is_some() {
             bail!("The replacement recovery watchdog exited during startup");
         }
         adoption.complete(&mut daemon)?;
@@ -688,6 +709,13 @@ pub fn run(options: Options) -> Result<()> {
         startup_recovery.armed = false;
         return Ok(());
     }
+    if adoption.pending {
+        // StartupRecovery leaves the journal for the previous watcher if
+        // available, or restores the desktop if the watcher is gone.
+        return outcome.unwrap_or_else(|_| {
+            Err(anyhow::anyhow!("the new Moon process panicked during adoption"))
+        });
+    }
     if daemon.restart && matches!(&outcome, Ok(Ok(()))) {
         match daemon.spawn_restart(None) {
             Ok(mut child) => match daemon.commit_successor(child.id(), None) {
@@ -736,7 +764,7 @@ impl Daemon {
         if let Some((ready, version)) = update {
             restart.args(["--update-ready", version, &ready.id().to_string()]);
         }
-        add_options(&mut restart, &self.options)?;
+        add_options(&mut restart, &self.options);
         restart.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
         Ok(runtime::spawn_internal(&mut restart, runtime::InternalStdio::Log)?)
     }
@@ -747,9 +775,9 @@ impl Daemon {
         writer.flush()
     }
 
-    fn commit_successor(&mut self, pid: u32, version: Option<String>) -> Result<()> {
+    fn commit_successor(&mut self, pid: u32, handoff: Option<UpdateHandoff>) -> Result<()> {
         self.journal.successor = Some(pid);
-        self.journal.adopting_update = version;
+        self.journal.adopting_update = handoff;
         if let Err(error) = self.checkpoint() {
             self.journal.successor = None;
             self.journal.adopting_update = None;
@@ -929,10 +957,11 @@ impl Daemon {
         Some(Event::DialogRecognized(id, native_frame))
     }
 
-    fn adopt_existing(&mut self, startup: bool) -> Result<()> {
+    fn adopt_existing(&mut self, start: Option<Start>) -> Result<()> {
+        let startup = start.is_some();
         // The foreground can be an unmanaged application. Preserve the
         // journal's logical focus without activating a window on update.
-        let keep_foreground = !startup || self.options.update_ready.is_some();
+        let keep_foreground = start != Some(Start::Ordinary);
         let started = Instant::now();
         let foreground = platform::foreground();
         let windows = platform::enumerate_window_ids()?;
@@ -2163,7 +2192,7 @@ impl Daemon {
         ))?;
         self.commit_transition(transition, "config", started)?;
         if reconcile_apps {
-            self.adopt_existing(false)?;
+            self.adopt_existing(None)?;
         }
         self.hooks.set_pointer_tracking(
             self.world.config.focus_follows_cursor && self.options.only.is_none(),
@@ -2544,7 +2573,7 @@ impl Daemon {
         }
         if !self.world.paused {
             // Some windows become eligible after the last WinEvent arrives.
-            if let Err(error) = self.adopt_existing(false) {
+            if let Err(error) = self.adopt_existing(None) {
                 self.report(error.context("discover unmanaged windows"));
             }
             if self.quit {
@@ -3220,7 +3249,7 @@ pub fn client(words: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn watchdog(words: &[String]) -> Result<()> {
+pub fn watchdog(options: Options, words: &[String]) -> Result<()> {
     if words.len() != 3 {
         bail!("watchdog requires PID, creation time and journal path");
     }
@@ -3233,7 +3262,7 @@ pub fn watchdog(words: &[String]) -> Result<()> {
         parent.wait();
     }
     let _com = platform::Apartment::new()?;
-    if !path.exists() {
+    if update::recover_handoff(&path, options)? || !path.exists() {
         return Ok(());
     }
     let record = Journal::read(&path)?;
@@ -3262,8 +3291,8 @@ pub fn watchdog(words: &[String]) -> Result<()> {
     }
     let record = Journal::read(&path)?;
     if record.owner == pid && record.owner_birth == birth {
-        if let Some(version) = &record.adopting_update {
-            update::reject(version);
+        if let Some(handoff) = &record.adopting_update {
+            update::reject(&handoff.version);
         }
         journal::restore(&path, false)?;
     }

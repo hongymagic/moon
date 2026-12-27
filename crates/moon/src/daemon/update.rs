@@ -9,9 +9,9 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
 const RETRY_INTERVAL: Duration = Duration::from_mins(30);
 
-#[derive(Default)]
 pub(super) struct Monitor {
-    next: Option<Instant>,
+    watcher: u32,
+    next: Instant,
     trial: Option<Trial>,
 }
 
@@ -55,14 +55,20 @@ fn safe_to_switch(daemon: &Daemon) -> bool {
 }
 
 impl Monitor {
+    pub(super) fn new(watcher: u32, start: Start) -> Self {
+        let now = Instant::now();
+        let next = if start == Start::Recovery { now + RETRY_INTERVAL } else { now };
+        Self { watcher, next, trial: None }
+    }
+
     /// Called at maintenance cadence, once all pending user actions (in
     /// particular Exit and emergency restore) have been dispatched.
     pub(super) fn poll(&mut self, daemon: &mut Daemon) -> bool {
         let now = Instant::now();
-        if self.trial.is_none() && self.next.is_some_and(|deadline| now < deadline) {
+        if self.trial.is_none() && now < self.next {
             return false;
         }
-        self.next = Some(now + CHECK_INTERVAL);
+        self.next = now + CHECK_INTERVAL;
         let Some(version) = installation::pending_update(VERSION) else {
             self.trial = None;
             return false;
@@ -80,7 +86,7 @@ impl Monitor {
                 // Another session may have successfully adopted this build.
                 // Give the installer a rollback window, then retry a transient
                 // failure even when the user never restarts this daemon.
-                self.next = Some(Instant::now() + RETRY_INTERVAL);
+                self.next = Instant::now() + RETRY_INTERVAL;
                 false
             }
         }
@@ -113,7 +119,16 @@ impl Monitor {
             }
             return Ok(false);
         }
-        daemon.commit_successor(trial.child.id(), Some(version.to_owned()))?;
+        let handoff = UpdateHandoff {
+            version: version.to_owned(),
+            successor_birth: runtime::process_birth(trial.child.id())?,
+            watcher: self.watcher,
+            watcher_birth: runtime::process_birth(self.watcher)?,
+        };
+        if !runtime::process_matches(handoff.watcher, handoff.watcher_birth)? {
+            bail!("The recovery watchdog exited before handoff");
+        }
+        daemon.commit_successor(trial.child.id(), Some(handoff))?;
         trial.committed = true;
         Ok(true)
     }
@@ -168,17 +183,24 @@ pub(super) fn preflight(options: &Options, parent_id: u32, ready: u128) -> Resul
 /// Rejection on unwind or startup error. A process crash is covered by the
 /// watchdog using the corresponding field in the durable checkpoint.
 pub(super) struct Adoption {
-    pending: bool,
+    pub(super) pending: bool,
 }
 
 impl Adoption {
-    pub(super) fn begin(parent: Option<(u32, u64)>, path: &std::path::Path) -> Result<Self> {
-        if let Some((id, birth)) = parent
-            && !Journal::read(path)?.is_update_successor(id, birth, process::id(), VERSION)
-        {
+    pub(super) fn begin(start: Start, path: &std::path::Path) -> Result<Self> {
+        let Start::Update { parent, birth } = start else {
+            return Ok(Self { pending: false });
+        };
+        if !Journal::read(path)?.is_update_successor(
+            parent,
+            birth,
+            process::id(),
+            runtime::process_birth(process::id())?,
+            VERSION,
+        ) {
             bail!("Moon did not commit this update handoff");
         }
-        Ok(Self { pending: parent.is_some() })
+        Ok(Self { pending: true })
     }
 
     pub(super) fn complete(&mut self, daemon: &mut Daemon) -> Result<()> {
@@ -202,4 +224,62 @@ impl Drop for Adoption {
             reject(VERSION);
         }
     }
+}
+
+/// Startup errors normally restore every window. During a transfer the
+/// previous watcher gets first chance to resume the unchanged live session.
+pub(super) fn guarded_elsewhere(record: &Journal) -> bool {
+    record.adopting_update.as_ref().is_some_and(|handoff| {
+        handoff.watcher != process::id()
+            && runtime::process_matches(handoff.watcher, handoff.watcher_birth).unwrap_or(false)
+    })
+}
+
+/// Both watchers may observe a failed launch. Only the named, already-running
+/// old watcher may become the manager. Never launch a backup executable.
+/// A missing watcher leaves normal crash recovery to the new watchdog.
+pub(super) fn recover_handoff(path: &std::path::Path, mut options: Options) -> Result<bool> {
+    if path != journal::default_path() {
+        return Ok(false);
+    }
+    while path.exists() {
+        let record = Journal::read(path)?;
+        let Some(handoff) = record.adopting_update.as_ref() else {
+            return Ok(false);
+        };
+        if handoff.watcher != process::id() {
+            if !guarded_elsewhere(&record) {
+                return Ok(false);
+            }
+        } else {
+            if runtime::process_birth(process::id())? != handoff.watcher_birth {
+                return Ok(false);
+            }
+            let successor = record.successor.unwrap_or(record.owner);
+            if !runtime::process_matches(successor, handoff.successor_birth)? {
+                let instance = match runtime::Instance::acquire() {
+                    Ok(instance) => instance,
+                    Err(error) if runtime::instance_is_running(&error) => return Ok(true),
+                    Err(error) => return Err(error.into()),
+                };
+                if !path.exists() || Journal::read(path)?.adopting_update != record.adopting_update
+                {
+                    return Ok(true);
+                }
+                reject(&handoff.version);
+                if VERSION == handoff.version {
+                    // A watchdog launched during an earlier rollback can
+                    // itself be the failed build. Restore instead of spinning.
+                    journal::restore(path, false)?;
+                } else {
+                    let _ = platform::enable_dpi_awareness();
+                    options.resume = true;
+                    run_session(options, Start::Recovery, instance)?;
+                }
+                return Ok(true);
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(true)
 }
