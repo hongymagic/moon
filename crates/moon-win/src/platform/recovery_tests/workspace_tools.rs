@@ -127,3 +127,54 @@ fn centered_tile_reflows_and_balance_can_be_undone_after_cycling() -> Result<()>
         Ok(())
     })
 }
+
+#[test]
+fn observations_distinguish_invisible_states_without_exposing_window_metadata() -> Result<()> {
+    on_private_desktop(|f| {
+        let id = f.ids[0];
+        let monitors = &f.world.monitors;
+        let frame = window_rect(id)?;
+        let check = |visible, minimized, cloaked, hidden| -> Result<()> {
+            let observation = inspect_window(id, monitors)?;
+            assert_eq!(observation.visible, visible_on_screen(id, monitors));
+            assert_eq!(
+                serde_json::to_value(observation).unwrap(),
+                serde_json::json!({
+                    "rect": window_rect(id)?,
+                    "visible": visible,
+                    "minimized": minimized,
+                    "cloaked": cloaked,
+                    "hidden": hidden,
+                })
+            );
+            Ok(())
+        };
+        unsafe { SetWindowTextW(hwnd(id), w!("Private document title"))? };
+        check(true, false, false, false)?;
+        fallback_visibility(id, true)?;
+        check(false, false, false, false)?;
+        place(id, frame)?;
+        for enabled in [true, false] {
+            let cloak = windows::core::BOOL::from(enabled);
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd(id),
+                    DWMWA_CLOAK,
+                    &cloak as *const _ as *const c_void,
+                    size_of_val(&cloak) as u32,
+                )?;
+            }
+            check(!enabled, false, enabled, false)?;
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd(id), SW_HIDE);
+            check(false, false, false, true)?;
+            let _ = ShowWindow(hwnd(id), SW_SHOWMINNOACTIVE);
+            check(false, true, false, false)?;
+            let _ = ShowWindow(hwnd(id), SW_SHOWNOACTIVATE);
+        }
+        check(true, false, false, false)?;
+        assert!(inspect_window(WindowId(0), monitors).is_err());
+        Ok(())
+    })
+}

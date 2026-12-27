@@ -100,8 +100,11 @@ first-launch assignments.
 The dedicated **Overview** page uses a separate committed desktop catalog with
 window titles, application identities and planned workspace geometry. It searches
 across workspaces and supports focus, moves, float/tile, layout Undo and rules
-created from a selected window. Rule explanations describe matches against
-current metadata, not the reason for a historical placement. Actions validate
+created from a selected window. **Options → Why this window is here** shows
+the original workspace and tiling decision, followed by later changes. Original
+rule positions refer to the effective configuration at admission. Older sessions
+may lack this history. The current matches use the window's present metadata.
+Actions validate
 the daemon generation, revision and window process birth before applying.
 The compact General overview continues to transmit counts only.
 

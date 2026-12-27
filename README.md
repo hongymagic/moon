@@ -87,6 +87,28 @@ Run `moon config validate` to check the file. See the [configuration reference](
 
 To update, run the newer setup EXE for your edition. To remove Moon, open **Settings → Apps → Installed apps → Moon → Uninstall**. Choosing **Exit** from Moon's tray menu restores managed windows to their original positions. Minimized windows stay minimized, and apps that hid their own windows keep them hidden. Removal keeps your personal configuration.
 
+## Diagnose a misplaced window
+
+Open **Overview → Options** to see why Moon chose a workspace and whether it
+later changed the placement. For a missing window, run `moon explain` while Moon
+is running. It lists managed windows and checks other ordinary and minimized
+windows for ignore rules, access restrictions and other exclusions. Its output
+includes application and workspace names. Keep that output private.
+
+Run `moon report` while the problem is visible. It prints a JSON snapshot and
+replaces the most recent report for this Windows session in
+`%LOCALAPPDATA%\moon\report-v1-session<N>.json`. Run `moon doctor --recent` to
+summarize the saved report, even after exiting Moon. Each report compares
+planned positions with native frames and visibility for up to 512 windows,
+and includes up to 256 recent transactions and 64 failed operations. A check
+during a workspace switch marks frames as pending. A mismatch is a point-in-time
+observation and can reflect a window still moving.
+
+Reports use numeric window IDs and workspace positions. They omit titles, app
+names, paths, rule text and configuration contents. They remain on your PC.
+Review the display geometry and activity before sharing. You can remove the
+report file at any time. Leave Moon's recovery journal in place.
+
 ## Project
 
 [Contribute or build from source](CONTRIBUTING.md) · [Report a bug](https://github.com/hongymagic/moon/issues/new/choose) · [Report a security issue](SECURITY.md)

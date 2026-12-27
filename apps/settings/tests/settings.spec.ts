@@ -1978,6 +1978,86 @@ test("Overview search uses exact guarded string identities and Escape clears the
   expect(host.calls.filter((c) => c.method === "save")).toHaveLength(0);
 });
 
+test("Window options distinguish original placement from current matches and later changes", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [editor, browser, second] = host.desktop.windows;
+  Object.assign(editor!, {
+    placement: {
+      initial_workspace: 4,
+      initial_floating: true,
+      workspace_source: "rule",
+      workspace_rule: 1,
+      mode_source: "rule",
+      mode_rule: 7,
+      workspace_change: "workspace-removed",
+      mode_change: "manual",
+    },
+  });
+  browser!.state.floating = true;
+  Object.assign(browser!, {
+    placement: {
+      initial_workspace: 2,
+      initial_floating: false,
+      workspace_source: "app-history",
+      workspace_rule: null,
+      mode_source: "tiled",
+      mode_rule: null,
+      workspace_change: "manual",
+      mode_change: "placement-refused",
+    },
+  });
+  Object.assign(second!, {
+    placement: {
+      initial_workspace: null,
+      initial_floating: null,
+      workspace_source: "unknown",
+      workspace_rule: null,
+      mode_source: "unknown",
+      mode_rule: null,
+      workspace_change: null,
+      mode_change: "dialog",
+    },
+  });
+  await navigate(page, "Overview");
+  const dialog = page.getByRole("dialog");
+  const show = async (title: string) => {
+    await page
+      .getByRole("button", { name: `Options for ${title}`, exact: true })
+      .click();
+    await dialog.getByText("Why this window is here", { exact: true }).click();
+  };
+  await show("Project notes");
+  await expect(dialog).toContainText("Original workspace · position 4");
+  await expect(dialog).toContainText("Rule 1 assigned this window");
+  await expect(dialog).toContainText("Rule 7 set this behavior");
+  await expect(dialog).toContainText("Original layout · Floating");
+  await expect(dialog).toContainText("previous workspace was removed");
+  await expect(dialog).toContainText("A command set the window to tile");
+  await page.screenshot({
+    path: "../../target/settings-polish/placement-history.png",
+    animations: "disabled",
+  });
+  await dialog
+    .getByText("Rules matching this window now", { exact: true })
+    .click();
+  await expect(dialog).toContainText("Rule 3: move-to-workspace 1");
+  await page.keyboard.press("Escape");
+  await show("Research browser");
+  await expect(dialog).toContainText("remembered this app’s last workspace");
+  await expect(dialog).toContainText("A move command changed the workspace");
+  await expect(dialog).toContainText("repeatedly failed to fit its tile");
+  await page.keyboard.press("Escape");
+  await show("Second project");
+  await expect(dialog).toContainText("no record");
+  await expect(dialog).toContainText("later recognized an application dialog");
+  await expect(dialog.locator(".placement-history")).not.toContainText("Rule");
+  expect(
+    host.calls.filter((c) => ["save", "window-action"].includes(c.method)),
+  ).toHaveLength(0);
+});
+
 test("Window options and internal drag use the same guarded workspace move", async ({
   page,
 }) => {
@@ -1985,6 +2065,8 @@ test("Window options and internal drag use the same guarded workspace move", asy
   await page
     .getByRole("button", { name: "Options for Project notes", exact: true })
     .click();
+  await page.getByText("Why this window is here", { exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("no record");
   await page
     .getByRole("combobox", { name: "Move Code to workspace" })
     .selectOption("3");

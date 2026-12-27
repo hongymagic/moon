@@ -1255,6 +1255,17 @@ async function checkApplication(): Promise<void> {
     renderApplicationState();
   }
 }
+type PlacementHistory = {
+  initial_workspace: number | null;
+  initial_floating: boolean | null;
+  workspace_source:
+    "unknown" | "active-workspace" | "app-history" | "invoking-dialog" | "rule";
+  workspace_rule: number | null;
+  mode_source: "unknown" | "tiled" | "dialog" | "rule";
+  mode_rule: number | null;
+  workspace_change: "manual" | "workspace-removed" | null;
+  mode_change: "manual" | "placement-refused" | "dialog" | null;
+};
 type DesktopWindow = {
   id: string;
   process_id: string;
@@ -1265,6 +1276,7 @@ type DesktopWindow = {
   workspace: string;
   monitor_id: string;
   rect: { x: number; y: number; width: number; height: number };
+  placement?: PlacementHistory | null;
   icon?: string;
   state: {
     focused: boolean;
@@ -2062,6 +2074,77 @@ function editorDialog(
   dialog.showModal();
   dialog.querySelector<HTMLElement>("input,select,button")?.focus();
 }
+function placementDetails(window: DesktopWindow): HTMLDetailsElement {
+  const history = window.placement;
+  const details = el("details");
+  details.append(el("summary", "", "Why this window is here"));
+  const list = el("dl", "placement-history");
+  const add = (label: string, value: string) =>
+    list.append(el("dt", "", label), el("dd", "", value));
+  // Historical positions and rule numbers are one-based. The current catalog
+  // can describe a different configuration, so never look them up by index.
+  if (history?.initial_workspace) {
+    const source = {
+      "active-workspace": "The workspace was active on this monitor.",
+      "app-history": "Moon remembered this app’s last workspace.",
+      "invoking-dialog": "The dialog opened where you invoked it.",
+      rule: history.workspace_rule
+        ? `Rule ${history.workspace_rule} assigned this window.`
+        : "An app rule assigned this window.",
+      unknown: "The reason was not recorded.",
+    };
+    add(
+      `Original workspace · position ${history.initial_workspace}`,
+      source[history.workspace_source],
+    );
+  }
+  if (history?.initial_floating != null) {
+    const source = {
+      tiled: "Moon used the default layout.",
+      dialog: "Moon recognized an application dialog.",
+      rule: history.mode_rule
+        ? `Rule ${history.mode_rule} set this behavior.`
+        : "An app rule set this behavior.",
+      unknown: "The reason was not recorded.",
+    };
+    add(
+      `Original layout · ${history.initial_floating ? "Floating" : "Tiled"}`,
+      source[history.mode_source],
+    );
+  }
+  if (!list.childElementCount)
+    add(
+      "Original placement",
+      "Moon has no record of how this window was first placed.",
+    );
+  else
+    details.append(
+      el(
+        "p",
+        "note",
+        "Positions and rule numbers refer to the configuration Moon used when it first managed this window.",
+      ),
+    );
+  if (history?.workspace_change) {
+    const changes = {
+      manual: "A move command changed the workspace.",
+      "workspace-removed":
+        "Moon moved the window when its previous workspace was removed.",
+    };
+    add("Last workspace change", changes[history.workspace_change]);
+  }
+  if (history?.mode_change) {
+    const changes = {
+      manual: `A command set the window to ${window.state.floating ? "float" : "tile"}.`,
+      "placement-refused":
+        "Moon switched to floating after the window repeatedly failed to fit its tile.",
+      dialog: "Moon later recognized an application dialog.",
+    };
+    add("Last layout change", changes[history.mode_change]);
+  }
+  details.append(list);
+  return details;
+}
 function windowDetails(window: DesktopWindow): void {
   const snapshot = desktop;
   if (!snapshot) return;
@@ -2106,7 +2189,7 @@ function windowDetails(window: DesktopWindow): void {
       !!desktopError;
     const controls = el("div", "actions");
     controls.append(choices, move, toggle);
-    dialog.append(controls);
+    dialog.append(controls, placementDetails(window));
     const rules = el("details");
     rules.append(
       el("summary", "", "Rules matching this window now"),

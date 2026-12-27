@@ -4,6 +4,8 @@ use std::{fs, path::PathBuf};
 
 #[cfg(windows)]
 mod daemon;
+#[cfg(any(windows, test))]
+mod diagnostics;
 #[cfg(windows)]
 mod gaming;
 #[cfg(windows)]
@@ -341,6 +343,9 @@ fn print_help() {
         "moon {} — Windows 11 window manager\n\n\
 moon [start] [--background] [--only PROCESS] [--hook|--no-hook] [--no-surfaces] [--takeover]\n\
 moon doctor                  Check capabilities and competing managers\n\
+moon report                  Save a local, redacted placement snapshot\n\
+moon doctor --recent         Summarize the last saved report\n\
+moon explain                 Explain window assignments and exclusions\n\
 moon settings                Open Moon Settings\n\
 moon overview                Search and arrange managed windows\n\
 moon undo                    Undo the last deliberate layout change\n\

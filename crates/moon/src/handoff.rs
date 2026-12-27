@@ -61,10 +61,7 @@ impl Target {
 }
 
 pub fn frames_match(actual: Rect, target: Rect) -> bool {
-    actual.x.abs_diff(target.x) <= 1
-        && actual.y.abs_diff(target.y) <= 1
-        && actual.width.abs_diff(target.width) <= 1
-        && actual.height.abs_diff(target.height) <= 1
+    actual.approx_eq(target, 1)
 }
 
 struct Job {

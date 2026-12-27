@@ -177,7 +177,7 @@ impl Journal {
     }
 }
 
-fn save_atomic(path: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn save_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let parent = path.parent().context("state file has no parent directory")?;
     fs::create_dir_all(parent)?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));

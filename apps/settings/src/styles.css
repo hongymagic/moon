@@ -1162,6 +1162,19 @@ textarea[aria-invalid="true"] {
   margin: 18px 0;
   overflow-wrap: anywhere;
 }
+.placement-history {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.placement-history dt {
+  font-weight: 600;
+}
+.placement-history dd {
+  margin: 0 0 8px;
+  color: var(--muted);
+}
 .editor-dialog > .actions {
   margin-top: 20px;
   justify-content: flex-end;

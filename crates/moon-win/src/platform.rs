@@ -1,5 +1,6 @@
 //! Checked Win32 effects. Coordinates describe the visible DWM frame in pixels.
 
+pub use moon_core::desktop::WindowObservation;
 use moon_core::{
     geometry::Rect,
     ids::{MonitorId, WindowId},
@@ -1419,9 +1420,24 @@ pub fn visible_uncloaked(id: WindowId) -> bool {
 pub fn visible_on_screen(id: WindowId, monitors: &[Monitor]) -> bool {
     visible_uncloaked(id)
         && !is_minimized(id)
-        && window_rect(id).is_ok_and(|frame| {
-            !frame.is_empty() && monitors.iter().any(|m| frame.intersects(&m.bounds))
-        })
+        && window_rect(id).is_ok_and(|frame| intersects_screen(frame, monitors))
+}
+
+fn intersects_screen(frame: Rect, monitors: &[Monitor]) -> bool {
+    !frame.is_empty() && monitors.iter().any(|m| frame.intersects(&m.bounds))
+}
+
+/// Sample a managed top-level HWND once per property. An unreadable window is
+/// an error, not evidence that the application hid it.
+pub fn inspect_window(id: WindowId, monitors: &[Monitor]) -> Result<WindowObservation> {
+    let mut info = WINDOWINFO { cbSize: size_of::<WINDOWINFO>() as u32, ..Default::default() };
+    unsafe { GetWindowInfo(hwnd(id), &mut info)? };
+    let hidden = info.dwStyle.0 & WS_VISIBLE.0 == 0;
+    let minimized = info.dwStyle.0 & WS_MINIMIZE.0 != 0;
+    let cloaked = cloaked(id)? != 0;
+    let rect = window_rect(id)?;
+    let visible = !hidden && !minimized && !cloaked && intersects_screen(rect, monitors);
+    Ok(WindowObservation { rect, visible, minimized, cloaked, hidden })
 }
 
 pub fn cloaked(id: WindowId) -> Result<u32> {

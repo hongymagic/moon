@@ -63,7 +63,7 @@ struct Daemon {
     values: BTreeMap<String, String>,
     error: Option<String>,
     last_focus_refusal: Option<String>,
-    transactions: VecDeque<Value>,
+    diagnostics: crate::diagnostics::History,
     subscribers: Vec<(Value, SyncSender<Value>)>,
     started: Instant,
     config_modified: Option<SystemTime>,
@@ -442,7 +442,7 @@ pub fn run(options: Options) -> Result<()> {
         values: BTreeMap::new(),
         error: None,
         last_focus_refusal: None,
-        transactions: VecDeque::new(),
+        diagnostics: Default::default(),
         subscribers: Vec::new(),
         started,
         config_modified,
@@ -734,6 +734,37 @@ impl Daemon {
             self.dispatch_shortcut(shortcut);
         }
     }
+    fn exclusion(
+        &self,
+        world: &World,
+        info: &WindowInfo,
+        foreground: Option<WindowId>,
+    ) -> Option<&'static str> {
+        let id = info.id;
+        if !self.in_scope(&info.process) {
+            Some("outside-scope")
+        } else if self.gaming.excluded(world, info) {
+            Some("game")
+        } else if foreground != Some(id)
+            && platform::fullscreen_monitor(id).ok().flatten().is_some()
+        {
+            Some("background-fullscreen")
+        } else if platform::cloaked(id).unwrap_or(0) != 0 {
+            Some("cloaked")
+        } else if !platform::can_manage_process(info.process_id) {
+            Some("insufficient-access")
+        } else if self
+            .journal
+            .windows
+            .get(&id)
+            .is_some_and(|original| original.process_id == info.process_id)
+        {
+            Some("already-released")
+        } else {
+            None
+        }
+    }
+
     fn window_admission(
         &self,
         world: &World,
@@ -741,14 +772,7 @@ impl Daemon {
         foreground: Option<WindowId>,
     ) -> Result<Option<world::Transition>> {
         let id = info.id;
-        if !self.in_scope(&info.process)
-            || self.gaming.excluded(world, &info)
-            || (foreground != Some(id) && platform::fullscreen_monitor(id).ok().flatten().is_some())
-            || platform::cloaked(id).unwrap_or(0) != 0
-            || !platform::can_manage_process(info.process_id)
-            // Original placements also mark deliberately released windows until they close.
-            || self.journal.windows.get(&id).is_some_and(|original| original.process_id == info.process_id)
-        {
+        if self.exclusion(world, &info, foreground).is_some() {
             return Ok(None);
         }
         let event = if platform::application_dialog(id) {
@@ -912,7 +936,7 @@ impl Daemon {
         }
         Ok(())
     }
-    fn commit(&mut self, event: Event, kind: &str) -> Result<()> {
+    fn commit(&mut self, event: Event, kind: &'static str) -> Result<()> {
         let started = Instant::now();
         let invalidates_undo = moon_core::desktop::LayoutUndo::invalidates(&event);
         let label = match &event {
@@ -932,7 +956,7 @@ impl Daemon {
     fn commit_edit(
         &mut self,
         transition: world::Transition,
-        kind: &str,
+        kind: &'static str,
         started: Instant,
         label: Option<&str>,
     ) -> Result<()> {
@@ -959,7 +983,7 @@ impl Daemon {
     fn commit_transition(
         &mut self,
         mut transition: world::Transition,
-        kind: &str,
+        kind: &'static str,
         started: Instant,
     ) -> Result<()> {
         // Activation can be the first (and only) event that admits a window.
@@ -1139,10 +1163,15 @@ impl Daemon {
         {
             self.hooks.update_bindings(bindings(&self.world))?;
         }
-        self.transactions.push_back(json!({"revision":self.world.revision,"event":kind,"elapsed_us":started.elapsed().as_micros(),"reduce_us":reduce_us,"journal_us":journal_us,"apply_us":apply_us,"windows":self.world.windows.len()}));
-        if self.transactions.len() > 256 {
-            self.transactions.pop_front();
-        }
+        self.diagnostics.record(crate::diagnostics::Transaction {
+            revision: self.world.revision,
+            event: kind,
+            elapsed_us: started.elapsed().as_micros(),
+            reduce_us,
+            journal_us,
+            apply_us,
+            windows: self.world.windows.len(),
+        });
         let revision = self.world.revision;
         if !self.subscribers.is_empty() {
             let state = serde_json::to_value(&self.world)?;
@@ -1156,7 +1185,7 @@ impl Daemon {
         &self,
         next: &World,
         plan: &Plan,
-        kind: &str,
+        kind: &'static str,
     ) -> Vec<CarouselTransition> {
         if !self.desktop_active()
             || self.handoff.slow()
@@ -1275,6 +1304,11 @@ impl Daemon {
                 self.applied.insert(placement.id, placement);
             }
             Err(error) => {
+                self.diagnostics.failed(
+                    self.world.revision,
+                    Some(placement.id),
+                    if placement.visible { "place-or-reveal" } else { "hide" },
+                );
                 self.error = Some(format!("Window {} could not be placed: {error}", placement.id));
             }
         }
@@ -1394,6 +1428,7 @@ impl Daemon {
         {
             // Windows may keep the foreground even between ordinary applications.
             // This is diagnostic history, not an error a config reload can fix.
+            self.diagnostics.failed(self.world.revision, Some(id), "focus");
             self.last_focus_refusal = Some(format!("Windows declined to focus window {id}"));
         }
     }
@@ -1623,6 +1658,7 @@ impl Daemon {
             result.unwrap_or_else(|error| Applied { error: Some(error), ..Default::default() });
         let confirmed: BTreeSet<_> = applied.confirmed.into_iter().collect();
         if let Some(error) = applied.error {
+            self.diagnostics.failed(self.world.revision, None, "workspace-switch");
             self.handoff_retry = true;
             let message = format!("{error:#}");
             if self.handoff_error.as_ref() != Some(&message) {
@@ -2314,6 +2350,11 @@ impl Daemon {
                         let attempts = self.refusals.entry(placement.id).or_default();
                         *attempts += 1;
                         if *attempts >= 3 {
+                            self.diagnostics.failed(
+                                self.world.revision,
+                                Some(placement.id),
+                                "frame-refused",
+                            );
                             self.commit(
                                 Event::PlacementRejected(placement.id),
                                 "placement-refused",
@@ -2637,8 +2678,63 @@ impl Daemon {
         })();
         let _ = request.reply.try_send(response(id, result, self.world.revision));
     }
+    fn diagnostic_snapshot(&self, explain: bool) -> Result<Value> {
+        self.check_session_action()?;
+        let mut data = self.diagnostics.snapshot(&self.world, self.handoff_pending(), |id| {
+            if !self.desktop_active() || !self.owns_native_window(id) {
+                return None;
+            }
+            let o = platform::inspect_window(id, &self.world.monitors).ok()?;
+            self.owns_native_window(id).then_some(o)
+        });
+        if explain {
+            let mut excluded = Vec::new();
+            let foreground = platform::foreground();
+            for id in platform::enumerate_window_ids()? {
+                if self.world.windows.contains_key(&id) {
+                    continue;
+                }
+                if excluded.len() >= crate::diagnostics::WINDOW_LIMIT {
+                    data["truncated"] = json!(true);
+                    break;
+                }
+                let minimized = platform::is_minimized(id);
+                if !minimized && !platform::is_manageable(id) {
+                    continue;
+                }
+                let Ok(info) = platform::window_info(id) else {
+                    excluded.push(json!({"id":id,"reason":"metadata-unavailable"}));
+                    continue;
+                };
+                let reason = if minimized {
+                    Some("minimized")
+                } else {
+                    self.exclusion(&self.world, &info, foreground)
+                };
+                let rule = reason.is_none().then(|| self.world.ignoring_rule(&info)).flatten();
+                excluded.push(json!({"id":id,"app":info.process,"reason":reason.unwrap_or(if rule.is_some() {"ignore-rule"} else {"awaiting-admission"}),"rule":rule}));
+            }
+            if let Some(rows) = data["windows"].as_array_mut() {
+                for row in rows {
+                    if let Some(window) =
+                        row["id"].as_u64().and_then(|id| self.world.windows.get(&WindowId(id)))
+                    {
+                        row["app"] = json!(window.info.process);
+                        row["workspace_name"] =
+                            json!(self.world.workspaces[window.workspace.index()].name);
+                    }
+                }
+            }
+            data["excluded"] = json!(excluded);
+            data.as_object_mut().unwrap().remove("recent_transactions");
+        }
+        self.check_session_action()?;
+        Ok(data)
+    }
+
     fn query(&self, query: &str) -> Result<Value> {
         Ok(match query {
+            "report" | "explain" => self.diagnostic_snapshot(query == "explain")?,
             "world" => serde_json::to_value(&self.world)?,
             "games" => {
                 json!({"foreground": self.world.games.foreground, "sessions":self.world.games.sessions, "observed_foreground": self.gaming.observed_foreground,
@@ -2666,9 +2762,9 @@ impl Daemon {
                 self.undo.status(&self.world, self.session_suspended),
             ))?,
             "undo" => serde_json::to_value(self.undo.status(&self.world, self.session_suspended))?,
-            "transactions" => serde_json::to_value(&self.transactions)?,
+            "transactions" => serde_json::to_value(&self.diagnostics.transactions)?,
             "stats" => {
-                json!({"process_id":process::id(),"executable":std::env::current_exe()?,"config_path":config_path(&self.options),"config_explicit":self.options.config.is_some(),"carousel_active":self.carousel.is_active(),"workspace_handoff":{"pending":self.handoff_pending(),"retry":self.handoff_retry,"last_duration_us":self.handoff.last_duration.as_micros(),"error":self.handoff_error},"session_suspended":!self.desktop_active(),"input_desktop_generation":self.hooks.desktop().generation(),"credential_prompt_foreground":self.hooks.credential_prompt_foreground(),"paused":self.world.paused,"token":platform::token_capabilities(process::id())?,"uptime_seconds":self.started.elapsed().as_secs_f64(),"ready_us":self.ready_us,"revision":self.world.revision,"managed_windows":self.world.windows.len(),"resources":runtime::resource_stats()?,"surface_pixel_bytes":self.surfaces.as_ref().map_or(0, Surfaces::surface_pixel_bytes),"renderer":self.surfaces.as_ref().map(Surfaces::diagnostics),"hooks":hooks::stats(),"pointer_tracking_active":self.hooks.pointer_tracking_active(),"key_to_placed_us":self.key_latencies,"key_to_dispatch_us":self.dispatch_latencies,"recent_transactions":self.transactions,"last_error":self.error,"last_focus_refusal":self.last_focus_refusal})
+                json!({"process_id":process::id(),"executable":std::env::current_exe()?,"config_path":config_path(&self.options),"config_explicit":self.options.config.is_some(),"carousel_active":self.carousel.is_active(),"workspace_handoff":{"pending":self.handoff_pending(),"retry":self.handoff_retry,"last_duration_us":self.handoff.last_duration.as_micros(),"error":self.handoff_error},"session_suspended":!self.desktop_active(),"input_desktop_generation":self.hooks.desktop().generation(),"credential_prompt_foreground":self.hooks.credential_prompt_foreground(),"paused":self.world.paused,"token":platform::token_capabilities(process::id())?,"uptime_seconds":self.started.elapsed().as_secs_f64(),"ready_us":self.ready_us,"revision":self.world.revision,"managed_windows":self.world.windows.len(),"resources":runtime::resource_stats()?,"surface_pixel_bytes":self.surfaces.as_ref().map_or(0, Surfaces::surface_pixel_bytes),"renderer":self.surfaces.as_ref().map(Surfaces::diagnostics),"hooks":hooks::stats(),"pointer_tracking_active":self.hooks.pointer_tracking_active(),"key_to_placed_us":self.key_latencies,"key_to_dispatch_us":self.dispatch_latencies,"recent_transactions":self.diagnostics.transactions,"last_error":self.error,"last_focus_refusal":self.last_focus_refusal})
             }
             _ => bail!("unknown query {query:?}"),
         })
@@ -2811,6 +2907,12 @@ fn response(id: Value, result: Result<Value>, revision: u64) -> Value {
 pub fn client(words: &[String]) -> Result<()> {
     let first = words.first().map(String::as_str).unwrap_or("query");
     let mut request = match first {
+        "report" | "explain" => {
+            if words.len() != 1 {
+                bail!("moon {first} takes no arguments");
+            }
+            json!({"version":1,"id":1,"method":"query","query":first})
+        }
         "query" => {
             json!({"version":1,"id":1,"method":"query","query":words.get(1).map(String::as_str).unwrap_or("world")})
         }
@@ -2846,6 +2948,9 @@ pub fn client(words: &[String]) -> Result<()> {
             .context("connect to moon; start it first with `moon start`")?;
         if reply.get("ok").and_then(Value::as_bool) != Some(true) {
             bail!("{}", reply.get("error").and_then(Value::as_str).unwrap_or("IPC request failed"));
+        }
+        if first == "report" {
+            crate::diagnostics::save(&report_path()?, &reply["result"])?;
         }
         println!("{}", serde_json::to_string_pretty(&reply["result"])?);
     }
@@ -2932,7 +3037,18 @@ fn takeover(competitors: &[String]) -> Result<()> {
     bail!("previous manager did not exit within five seconds")
 }
 
+fn report_path() -> Result<PathBuf> {
+    Ok(journal::data_dir().join(format!("report-v1-session{}.json", runtime::session_id()?)))
+}
+
 pub fn doctor(options: &Options, words: &[String]) -> Result<()> {
+    if words == ["--recent"] {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&crate::diagnostics::recent(&report_path()?)?)?
+        );
+        return Ok(());
+    }
     if words == ["--token"] {
         println!(
             "{}",

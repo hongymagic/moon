@@ -79,6 +79,13 @@ impl Rect {
         self.width <= 0 || self.height <= 0
     }
 
+    pub fn approx_eq(self, other: Self, tolerance: u32) -> bool {
+        self.x.abs_diff(other.x) <= tolerance
+            && self.y.abs_diff(other.y) <= tolerance
+            && self.width.abs_diff(other.width) <= tolerance
+            && self.height.abs_diff(other.height) <= tolerance
+    }
+
     pub const fn contains(&self, point: Point) -> bool {
         point.x >= self.x && point.x < self.right() && point.y >= self.y && point.y < self.bottom()
     }

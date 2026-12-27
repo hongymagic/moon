@@ -30,9 +30,68 @@ pub struct WindowInfo {
     pub rect: Rect,
     pub monitor: MonitorId,
 }
+
+/// Admission facts survive title changes and config reloads. Ordinals are one-based
+/// positions in the effective configuration *at admission*. No user text is stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlacementReason {
+    pub initial_workspace: Option<usize>,
+    pub workspace_source: WorkspaceSource,
+    pub workspace_rule: Option<usize>,
+    pub initial_floating: Option<bool>,
+    pub mode_source: ModeSource,
+    pub mode_rule: Option<usize>,
+    pub workspace_change: Option<WorkspaceChange>,
+    pub mode_change: Option<ModeChange>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceSource {
+    #[default]
+    Unknown,
+    ActiveWorkspace,
+    AppHistory,
+    InvokingDialog,
+    Rule,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModeSource {
+    #[default]
+    Unknown,
+    Tiled,
+    Dialog,
+    Rule,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceChange {
+    Manual,
+    WorkspaceRemoved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModeChange {
+    Manual,
+    PlacementRefused,
+    Dialog,
+}
+
+struct RuleCommand {
+    number: usize,
+    command: Command,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
     pub info: WindowInfo,
+    #[serde(default)]
+    pub placement: PlacementReason,
     pub workspace: WorkspaceId,
     pub floating: bool,
     /// An ownerless application dialog still participates in Moon workspaces.
@@ -294,16 +353,25 @@ impl World {
     pub fn workspace_visible(&self, id: WorkspaceId) -> bool {
         self.active.values().any(|&active| active == id)
     }
-    fn window_commands(&self, info: &WindowInfo) -> Result<Vec<Command>, String> {
+    fn window_commands(&self, info: &WindowInfo) -> Result<Vec<RuleCommand>, String> {
         let mut commands = Vec::new();
-        for rule in &self.config.rules {
+        for (index, rule) in self.config.rules.iter().enumerate() {
             if rule.matches.iter().any(|m| m.matches(&info.process, &info.class, &info.title)) {
-                for command in &rule.commands {
-                    commands.extend(self.config.commands(command)?);
+                for text in &rule.commands {
+                    for command in self.config.commands(text)? {
+                        commands.push(RuleCommand { number: index + 1, command });
+                    }
                 }
             }
         }
         Ok(commands)
+    }
+    /// First matching ignore rule, including aliases, evaluated on current metadata.
+    pub fn ignoring_rule(&self, info: &WindowInfo) -> Option<usize> {
+        self.window_commands(info)
+            .ok()?
+            .into_iter()
+            .find_map(|rule| (rule.command == Command::Ignore).then_some(rule.number))
     }
     fn add_window(
         &mut self,
@@ -313,31 +381,43 @@ impl World {
         effects: &mut Plan,
     ) -> Result<(), String> {
         let commands = self.window_commands(&info)?;
-        if commands.contains(&Command::Ignore) {
+        if commands.iter().any(|rule| rule.command == Command::Ignore) {
             return Ok(());
         }
         let app_dialog = invoking_monitor.is_some();
         let monitor = invoking_monitor.unwrap_or(info.monitor);
         let monitor = self.monitor(monitor).map_or(self.active_monitor, |monitor| monitor.id);
         let app = if app_dialog { None } else { unassigned_app(&info, &commands) };
-        let workspace = app
+        let remembered = app
             .as_ref()
             .and_then(|app| self.app_workspaces.get(app))
-            .and_then(|name| self.workspace_named(name).ok())
-            .unwrap_or(self.active[&monitor]);
+            .and_then(|name| self.workspace_named(name).ok());
+        let workspace = remembered.unwrap_or(self.active[&monitor]);
         info.monitor = self.workspaces[workspace.index()].monitor;
         let area = self.monitor(info.monitor).unwrap().work_area;
         let id = info.id;
         let rect = info.rect;
         let floating = app_dialog && rule_floating(&commands).is_none();
+        let mut placement = PlacementReason {
+            workspace_source: if app_dialog {
+                WorkspaceSource::InvokingDialog
+            } else if remembered.is_some() {
+                WorkspaceSource::AppHistory
+            } else {
+                WorkspaceSource::ActiveWorkspace
+            },
+            mode_source: if floating { ModeSource::Dialog } else { ModeSource::Tiled },
+            ..Default::default()
+        };
         let dialog_geometry_rule = app_dialog
             && commands
                 .iter()
-                .any(|command| matches!(command, Command::Move(_) | Command::Resize { .. }));
+                .any(|rule| matches!(rule.command, Command::Move(_) | Command::Resize { .. }));
         self.windows.insert(
             id,
             WindowState {
                 info,
+                placement,
                 workspace,
                 floating,
                 app_dialog,
@@ -354,11 +434,33 @@ impl World {
             let anchor = self.workspaces[workspace.index()].focused;
             self.workspaces[workspace.index()].tree.insert(id, anchor);
         }
-        for command in commands {
+        for RuleCommand { number, command } in commands {
+            let before = self.windows[&id].workspace;
+            let route = matches!(command, Command::MoveToWorkspace { .. });
+            if matches!(
+                command,
+                Command::SetTiling | Command::SetFloating | Command::ToggleFloating
+            ) {
+                placement.mode_source = ModeSource::Rule;
+                placement.mode_rule = Some(number);
+            }
             self.command(command, effects, Some(id))?;
+            // A named assignment applies even on the active workspace. A directional
+            // monitor move, however, can fail to find a neighboring display.
+            if route || self.windows[&id].workspace != before {
+                placement.workspace_source = WorkspaceSource::Rule;
+                placement.workspace_rule = Some(number);
+            }
         }
+        // Admission shares the normal move and toggle implementations. Discard
+        // transient manual marks from those calls and record the actual result.
+        let window = self.windows.get_mut(&id).expect("ignore rules return before admission");
+        placement.initial_workspace = Some(window.workspace.index() + 1);
+        placement.initial_floating = Some(window.floating);
+        window.placement = placement;
         if let Some(app) = app {
-            self.remember_app_workspace(app, self.windows[&id].workspace);
+            let workspace = window.workspace;
+            self.remember_app_workspace(app, workspace);
         }
         if let Some(window) = self.windows.get(&id)
             && window.floating
@@ -421,6 +523,7 @@ impl World {
                 window.original_rect
             };
             if explicit != Some(false) {
+                window.placement.mode_change = Some(ModeChange::Dialog);
                 self.set_floating(id, true);
             }
         }
@@ -758,6 +861,7 @@ impl World {
         let monitor = self.workspaces[target.index()].monitor;
         let window = self.windows.get_mut(&id).unwrap();
         window.workspace = target;
+        window.placement.workspace_change = Some(WorkspaceChange::Manual);
         window.native_dialog_geometry = false;
         window.info.monitor = monitor;
         window.remap_floating_rect(from, to);
@@ -961,6 +1065,11 @@ impl World {
                         Command::SetFloating => true,
                         _ => false,
                     };
+                    let before = &self.windows[&id];
+                    if before.floating != floating || before.explicit_floating != Some(floating) {
+                        self.windows.get_mut(&id).unwrap().placement.mode_change =
+                            Some(ModeChange::Manual);
+                    }
                     self.set_floating(id, floating);
                     let window = self.windows.get_mut(&id).unwrap();
                     window.explicit_floating = Some(floating);
@@ -1033,9 +1142,9 @@ fn dialog_rect(rect: Rect, area: Rect) -> Rect {
     }
 }
 
-fn rule_floating(commands: &[Command]) -> Option<bool> {
+fn rule_floating(commands: &[RuleCommand]) -> Option<bool> {
     // Rules historically run against a tiled window, including toggle-floating.
-    commands.iter().fold(None, |state, command| match command {
+    commands.iter().fold(None, |state, rule| match rule.command {
         Command::ToggleFloating => Some(!state.unwrap_or(false)),
         Command::SetFloating => Some(true),
         Command::SetTiling => Some(false),
@@ -1043,12 +1152,12 @@ fn rule_floating(commands: &[Command]) -> Option<bool> {
     })
 }
 
-fn unassigned_app(info: &WindowInfo, commands: &[Command]) -> Option<String> {
+fn unassigned_app(info: &WindowInfo, commands: &[RuleCommand]) -> Option<String> {
     let process = crate::config::executable_stem(&info.process);
     (!process.is_empty()
-        && !commands.iter().any(|command| {
+        && !commands.iter().any(|rule| {
             matches!(
-                command,
+                rule.command,
                 Command::Ignore | Command::MoveToWorkspace { .. } | Command::MoveToMonitor(_)
             )
         }))
@@ -1160,7 +1269,14 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             next.fullscreen_presenters = presenters;
             next.games = games;
         }
-        Event::PlacementRejected(id) => next.set_floating(id, true),
+        Event::PlacementRejected(id) => {
+            if let Some(window) = next.windows.get_mut(&id)
+                && !window.floating
+            {
+                window.placement.mode_change = Some(ModeChange::PlacementRefused);
+                next.set_floating(id, true);
+            }
+        }
         Event::Command(command) => next.command(command, &mut effects, None)?,
         Event::WindowAction { id, action } => {
             use crate::command::WindowAction;
@@ -1212,7 +1328,10 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             for (&id, window) in &next.windows {
                 let mut window = window.clone();
                 let old = &next.workspaces[window.workspace.index()];
-                window.workspace = rebuilt.workspace_named(&old.name).unwrap_or(WorkspaceId(0));
+                window.workspace = rebuilt.workspace_named(&old.name).unwrap_or_else(|_| {
+                    window.placement.workspace_change = Some(WorkspaceChange::WorkspaceRemoved);
+                    WorkspaceId(0)
+                });
                 let monitor = rebuilt.workspaces[window.workspace.index()].monitor;
                 if monitor != old.monitor {
                     let from = next.monitor(old.monitor).unwrap().work_area;
@@ -1370,6 +1489,97 @@ mod tests {
     }
     fn apply(world: &mut World, event: Event) {
         *world = reduce(world, event).unwrap().world;
+    }
+
+    #[test]
+    fn admission_reasons_capture_effective_rule_numbers_without_capturing_user_text() {
+        let config = Config::load(
+            r#"
+[aliases]
+send = ["move-to-workspace 3", "set-floating"]
+skip = ["ignore"]
+[[rules]]
+matches = [{title={equals="Private document"}}]
+commands = ["move-to-workspace 2", "set-tiling"]
+[[rules]]
+matches = [{title={equals="Private document"}}]
+commands = ["send", "move-to-monitor right"]
+[[rules]]
+matches = [{title={equals="Ignored document"}}]
+commands = ["skip"]
+"#,
+        )
+        .unwrap();
+        let n = config.rules.len();
+        let mut w = World::new(config, vec![monitor(1, 0)]).unwrap();
+        let mut info = window(1);
+        info.title = "Ignored document".into();
+        assert_eq!(w.ignoring_rule(&info), Some(n));
+        apply(&mut w, Event::WindowAdded(info.clone()));
+        assert!(w.windows.is_empty());
+        info.title = "Private document".into();
+        assert_eq!(w.ignoring_rule(&info), None);
+        apply(&mut w, Event::WindowAdded(info.clone()));
+        let reason = w.windows[&info.id].placement;
+        assert_eq!(
+            serde_json::to_value(reason).unwrap(),
+            serde_json::json!({
+                "initial_workspace": 3, "workspace_source":"rule", "workspace_rule": n - 1,
+                "initial_floating":true, "mode_source":"rule", "mode_rule": n - 1,
+                "workspace_change":null, "mode_change":null
+            })
+        );
+        info.title = "New title".into();
+        apply(&mut w, Event::WindowChanged(info.clone()));
+        apply(&mut w, Event::ConfigChanged(Box::default()));
+        let mut saved = serde_json::to_value(&w).unwrap();
+        let restored: World = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(restored.windows[&info.id].placement, reason);
+        saved["windows"]["1"].as_object_mut().unwrap().remove("placement");
+        let legacy: World = serde_json::from_value(saved).unwrap();
+        assert_eq!(legacy.windows[&info.id].placement, PlacementReason::default());
+        assert_eq!(legacy.plan(), restored.plan());
+    }
+
+    #[test]
+    fn admission_reasons_distinguish_history_dialog_and_later_reclassification() {
+        let mut w = world();
+        let id = WindowId(1);
+        apply(&mut w, Event::WindowAdded(window(1)));
+        assert_eq!(w.windows[&id].placement.workspace_source, WorkspaceSource::ActiveWorkspace);
+        apply(
+            &mut w,
+            Event::Command(Command::MoveToWorkspace { workspace: "2".into(), follow: false }),
+        );
+        apply(&mut w, Event::WindowRemoved(id));
+        apply(&mut w, Event::WindowAdded(window(1)));
+        let reason = w.windows[&id].placement;
+        assert_eq!(reason.workspace_source, WorkspaceSource::AppHistory);
+        assert_eq!(reason.initial_workspace, Some(2));
+        assert_eq!(reason.mode_source, ModeSource::Tiled);
+        apply(&mut w, Event::DialogRecognized(id, None));
+        assert_eq!(w.windows[&id].placement.mode_change, Some(ModeChange::Dialog));
+        let config = Config::load("workspaces = [{name = '1'}]").unwrap();
+        apply(&mut w, Event::ConfigChanged(Box::new(config)));
+        assert_eq!(
+            w.windows[&id].placement.workspace_change,
+            Some(WorkspaceChange::WorkspaceRemoved)
+        );
+        assert_eq!(w.windows[&id].placement.initial_workspace, Some(2));
+        apply(
+            &mut w,
+            Event::DialogAdded { info: window(2), monitor: MonitorId(1), activate: false },
+        );
+        let dialog = w.windows[&WindowId(2)].placement;
+        assert_eq!(dialog.workspace_source, WorkspaceSource::InvokingDialog);
+        assert_eq!(dialog.mode_source, ModeSource::Dialog);
+        assert_eq!(dialog.initial_floating, Some(true));
+        apply(&mut w, Event::WindowAdded(window(3)));
+        apply(&mut w, Event::PlacementRejected(WindowId(3)));
+        assert_eq!(
+            w.windows[&WindowId(3)].placement.mode_change,
+            Some(ModeChange::PlacementRefused)
+        );
     }
 
     #[test]

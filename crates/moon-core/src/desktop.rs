@@ -5,12 +5,22 @@ use crate::{
     config::Matcher,
     geometry::Rect,
     ids::{MonitorId, WindowId, WorkspaceId},
-    world::{Event, Transition, WindowState, Workspace, World},
+    world::{Event, PlacementReason, Transition, WindowState, Workspace, World},
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
 
 pub const MAX_CATALOG_BYTES: usize = 1_048_576;
+
+/// Only geometry and visibility may leave the native diagnostics probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct WindowObservation {
+    pub rect: Rect,
+    pub visible: bool,
+    pub minimized: bool,
+    pub cloaked: bool,
+    pub hidden: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UndoStatus {
@@ -52,6 +62,7 @@ pub struct CatalogWindow {
     pub monitor_id: String,
     pub rect: Rect,
     pub state: WindowStatus,
+    pub placement: PlacementReason,
     pub rules: Vec<RuleExplanation>,
 }
 #[derive(Debug, Serialize)]
@@ -254,6 +265,7 @@ pub fn catalog(
                 fullscreen: window.fullscreen || world.fullscreen_on(monitor.id) == Some(id),
                 suspended: window.suspended,
             },
+            placement: window.placement,
             rules,
         };
         let size = serde_json::to_vec(&item).expect("finite catalog item").len() + 1;
@@ -278,6 +290,7 @@ pub fn catalog(
 #[derive(Clone, Debug, PartialEq)]
 struct WindowLayout {
     workspace: WorkspaceId,
+    placement: PlacementReason,
     floating: bool,
     explicit_floating: Option<bool>,
     native_dialog_geometry: bool,
@@ -288,6 +301,7 @@ impl From<&WindowState> for WindowLayout {
     fn from(window: &WindowState) -> Self {
         Self {
             workspace: window.workspace,
+            placement: window.placement,
             floating: window.floating,
             explicit_floating: window.explicit_floating,
             native_dialog_geometry: window.native_dialog_geometry,
@@ -444,6 +458,7 @@ impl LayoutUndo {
                 || window.fullscreen != saved.fullscreen
                 || window.floating_rect != saved.floating_rect;
             window.workspace = saved.workspace;
+            window.placement = saved.placement;
             window.floating = saved.floating;
             window.explicit_floating = saved.explicit_floating;
             // Undo requests a native move. A dialog's current HWND can still
@@ -510,6 +525,39 @@ mod tests {
     }
     fn births(world: &World) -> BTreeMap<WindowId, u64> {
         world.windows.keys().map(|&id| (id, 134391580679147114 + id.0)).collect()
+    }
+    #[test]
+    fn catalog_and_undo_distinguish_manual_overrides_from_admission() {
+        use crate::world::{ModeChange, WorkspaceChange};
+        let original = fixture();
+        let id = WindowId(1);
+        let moved = action(
+            &original,
+            1,
+            WindowAction::MoveToWorkspace { workspace: "2".into(), follow: false },
+        )
+        .world;
+        let floated = action(&moved, 1, WindowAction::Float).world;
+        let mut undo = LayoutUndo::default();
+        assert!(undo.record(&moved, &floated, "Float window"));
+        let catalog = catalog(
+            &floated,
+            &births(&floated),
+            "test".into(),
+            false,
+            undo.status(&floated, false),
+        );
+        assert_eq!(
+            catalog.windows[0].placement,
+            PlacementReason {
+                workspace_change: Some(WorkspaceChange::Manual),
+                mode_change: Some(ModeChange::Manual),
+                ..original.windows[&id].placement
+            }
+        );
+        let restored = undo.transition(&floated).unwrap().world;
+        assert_eq!(restored.windows[&id].placement, moved.windows[&id].placement);
+        assert_eq!(restored.windows[&id].placement.mode_change, None);
     }
     #[test]
     fn typed_actions_activate_containing_workspace_without_refocusing_unrelated_moves() {
