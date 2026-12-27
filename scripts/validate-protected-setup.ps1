@@ -9,6 +9,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'install-common.ps1')
+. (Join-Path $PSScriptRoot 'validate-setup-updates.ps1')
 if (!(Test-MoonAdministrator)) { throw 'Run the protected installer test on an elevated, clean Windows runner.' }
 $setup = (Get-Item -LiteralPath $Installer).FullName
 $version = (Get-Item -LiteralPath $Binary).VersionInfo.ProductVersion
@@ -55,6 +56,9 @@ $ownedCertificates = @()
 $passed = $false
 $note = Join-Path $install ('test-' + [guid]::NewGuid().ToString('N') + '.txt')
 try {
+    Assert-MoonSetupUpdates $install $appKey $version -Protected -Absent
+    Invoke-Setup $setup 'reject-new' @('/MOONUPDATE') -MustReject
+    if (Test-Path -LiteralPath $appKey) { throw 'Automatic update created a machine installation.' }
     $other = Join-Path $work.FullName 'alternate'
     Invoke-Setup $setup 'reject-directory' @("/DIR=$other") -MustReject
     if (Test-Path -LiteralPath $other) { throw 'The protected installer accepted an alternate directory.' }
@@ -69,6 +73,8 @@ try {
     [void](New-ItemProperty -LiteralPath $appKey -Name PreparingDirectory -Value $install -PropertyType String)
     foreach ($phase in 'install','upgrade') {
         Invoke-Setup $setup $phase
+        Assert-MoonSetupUpdates $install $appKey $version -Protected
+        Invoke-Setup $setup "reject-replay-$phase" @('/MOONUPDATE') -MustReject
         if ((Get-ItemPropertyValue -LiteralPath $appKey -Name Directory) -ine $install -or
             (Get-Item -LiteralPath $appKey).GetValue('PreparingDirectory') -or
             !(Test-Path -LiteralPath $shortcut) -or !(Test-Path -LiteralPath $uninstallKey) -or
@@ -90,7 +96,7 @@ try {
         $signature = Get-AuthenticodeSignature -LiteralPath $daemon
         if ($signature.Status -ne 'Valid') { throw "Windows rejected the installed UIAccess signature: $($signature.StatusMessage)" }
         if ($Signed) {
-            foreach ($file in $setup,$daemon,$settings,$uninstaller,(Join-Path $install 'MoonTrust.exe')) {
+            foreach ($file in $setup,$daemon,$settings,$uninstaller,(Join-Path $install 'MoonTrust.exe'),(Join-Path $install 'MoonUpdate.exe')) {
                 $publisher = Get-AuthenticodeSignature -LiteralPath $file
                 if ($publisher.Status -ne 'Valid' -or !$publisher.TimeStamperCertificate) { throw "Invalid publisher signature on $file." }
             }
@@ -120,6 +126,7 @@ try {
         if ($createdDir -and ![IO.Directory]::GetFileSystemEntries($journalDir).Length) { [IO.Directory]::Delete($journalDir, $false) }
     }
     Invoke-Setup $uninstaller 'uninstall'
+    Assert-MoonSetupUpdates $install $appKey $version -Protected -Absent
     foreach ($item in $shortcut,$appKey,$trustKey,$uninstallKey,$daemon,$settings,$uninstaller,(Join-Path $install 'MoonTrust.exe')) {
         if (Test-Path -LiteralPath $item) { throw "Machine uninstall left $item." }
     }
