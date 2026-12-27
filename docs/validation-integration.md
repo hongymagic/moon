@@ -1,5 +1,52 @@
 # Windows integration validation
 
+## Workspace tools
+
+The following results cover code revision `7052ded` on the review branch.
+The later integration history on this page describes other revisions.
+
+| Check | Observed result |
+|---|---|
+| Portable Rust on x86-64 Linux | `just check` passed. The 230 tests included reverse launch order, failed and expired slots, duplicate selection, Undo, session changes, persistence, excluded windows, and malformed saved layouts. Dependency policy and audit passed. |
+| Embedded Settings | `just settings-test` passed 102 Chromium tests. Regenerating the embedded files and configuration and protocol references left the checkout clean. The browser tests simulate the host bridge. |
+| Windows x64 | Debug build and all-target Clippy passed. A selected native run passed 29 moon-win, 17 moon, 6 moon-settings and 33 moon-core tests. These overlap with portable coverage. |
+| Windows Arm64 | Cross-built the debug workspace and passed all-target Clippy. No Arm64 runtime or input test ran. |
+
+The x64 [private-desktop tests](../crates/moon-win/src/platform/recovery_tests/workspace_tools.rs)
+created four ordinary windows on a disposable, non-input desktop. Three
+participated in placement tests. The fourth kept its original frame. The
+checks covered centering, reflow, balance, cycling, diagnostics, swap and
+split outlines, Undo, hover previews, pinning, the scratchpad and launch
+reservations. The launch fixture assigned synthetic process names to real
+windows and submitted the deadline event directly. Windows arriving in
+reverse order filled the planned rectangles. The remaining two expanded
+when the missing app's slot expired.
+
+Fixture cleanup called Moon's native restoration routine. All three managed
+frames returned to their original positions and sizes. All four windows
+were visible and the active window was unchanged. To repeat these tests on
+Windows, run
+
+```powershell
+cargo test --locked -p moon-win --lib platform::recovery_tests::workspace_tools:: -- --test-threads=1
+```
+
+An additional local x64 check used a temporary windowless executable in a
+directory with spaces. The production Explorer launch function rejected a
+missing file and honored cancellation immediately before dispatch. An
+allowed launch produced one child with no arguments, elevation or UIAccess.
+The foreground window stayed unchanged. The helper and its temporary files
+were removed after the check.
+
+The session already had a running Moon installation. The full desktop
+suite's process guard prevented running another daemon there. The private
+fixture verifies restoration at teardown. Live daemon exit, restart and
+watchdog recovery remain unverified on this revision, as do foreground
+keyboard input, physical pointer drags, Windows Snap, cross-DPI hardware,
+the WebView2 host and the native file picker. Neither architecture has
+[foreground game-switching evidence](gaming-mode.md#verification) for this
+revision. Use the disposable desktop suite below for those checks.
+
 ## Application dialogs
 
 On a disposable Windows desktop, run `scripts/prompt-integration.ps1` with the release build directory and a JSON report path. The fixture opens two resizable documents from one process, then opens and dismisses fixed-size and layered dialogs. It checks native frame bounds, tiled document positions, workspace history, owner enablement and, on interactive runners, foreground focus.
