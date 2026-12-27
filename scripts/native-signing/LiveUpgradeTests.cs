@@ -15,7 +15,7 @@ using System.Runtime.InteropServices;
 
 internal static class UpdateBuild
 {
-    internal static readonly bool Protected = false;
+    internal static bool Protected;
     internal static readonly string Architecture = "x64";
     internal static string Version = "2026.01.02-1";
     internal static string Sequence = "2";
@@ -94,6 +94,50 @@ internal static class LiveUpgradeTests
         Refuse("prepare");
     }
 
+    static void TestHealth(RegistryKey key)
+    {
+        long since = long.Parse((string)key.GetValue("PendingSince"));
+        string version = UpdateBuild.Version;
+        const string health = @"Software\MoonWM\UpdateHealth";
+        bool confirmed;
+        using (var current = Registry.CurrentUser.CreateSubKey(health))
+        {
+            current.SetValue("User", version + ":confirmed");
+            Assert(!TrialHealth.Rejected(Install, version, since, out confirmed) && confirmed, "Missing user health.");
+            current.SetValue("User", version + ":rejected");
+            Assert(TrialHealth.Rejected(Install, version, since, out confirmed) && !confirmed, "Missing user rejection.");
+            current.SetValue("User", new string('x', 4096));
+            Assert(!TrialHealth.Rejected(Install, version, since, out confirmed) && !confirmed, "Unexpected malformed result.");
+        }
+
+        var users = new IntPtr(unchecked((int)0x80000003));
+        using (var accounts = Registry.CurrentUser.CreateSubKey("Accounts"))
+        {
+            Assert(RegOverridePredefKey(users, accounts.Handle.DangerousGetHandle()) == 0, "Failed to isolate HKU.");
+            UpdateBuild.Protected = true;
+            try
+            {
+                string sid = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+                using (var other = accounts.CreateSubKey(@"S-1-5-21-1-2-3-1234\" + health))
+                using (var owner = accounts.CreateSubKey(sid + "\\" + health))
+                {
+                    other.SetValue("Machine", version + ":rejected");
+                    Assert(!TrialHealth.Rejected(Install, version, since, out confirmed), "Unrelated account rejected an update.");
+                    owner.SetValue("Machine", version + ":rejected");
+                    Assert(TrialHealth.Rejected(Install, version, since, out confirmed), "Previous owner could not reject.");
+                    Assert(!TrialHealth.Rejected(Install, version, 0, out confirmed), "Newly launched process rejected an update.");
+                    owner.SetValue("Machine", version + ":confirmed");
+                    Assert(!TrialHealth.Rejected(Install, version, since, out confirmed) && confirmed, "Machine receipt mismatch.");
+                }
+            }
+            finally
+            {
+                UpdateBuild.Protected = false;
+                Assert(RegOverridePredefKey(users, IntPtr.Zero) == 0, "HKU cleanup failed.");
+            }
+        }
+    }
+
     static void Test(RegistryKey key)
     {
         Directory.CreateDirectory(Install);
@@ -131,6 +175,7 @@ internal static class LiveUpgradeTests
             Run("recover");
             AssertInstalled(key, FirstVersion, "1", "1");
             Trial(key);
+            TestHealth(key);
             key.DeleteValue("PendingUpdate");
             Run("recover");
             Run("finalize");
@@ -193,7 +238,7 @@ internal static class LiveUpgradeTests
                 }
                 finally { Assert(RegOverridePredefKey(hkcu, IntPtr.Zero) == 0, "Registry cleanup failed."); }
             }
-            Console.WriteLine("Verified live activation, mapped-image rollback, interrupted moves, replay and three Settings generations.");
+            Console.WriteLine("Verified health ownership, live activation, mapped-image rollback, interrupted moves, replay and three Settings generations.");
             return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }

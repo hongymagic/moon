@@ -49,7 +49,8 @@ function New-Fixture([string]$Version, [string]$Sequence, [string]$Commit, [stri
         $Binary = Join-Path $FixtureBuildRoot "$Version\moon.exe"
         $SettingsBinary = Join-Path $FixtureBuildRoot "$Version\moon-settings.exe"
     } else {
-        $features = if ($Protected) { @('--features','moon/uiaccess') }
+        $features = @()
+        if ($Protected) { $features = @('--features','moon/uiaccess') }
         cargo build --locked --release --target $Target -p moon -p moon-settings @features
         if ($LASTEXITCODE) { throw "Fixture build failed ($LASTEXITCODE)." }
     }
@@ -130,7 +131,7 @@ try {
         Start-Sleep -Milliseconds 250
         if ([DateTime]::UtcNow -gt $deadline) { throw 'The updater did not finalize its trial.' }
     } while ((Test-Path -LiteralPath "$registration\LiveUpgrade") -or (Test-Path -LiteralPath "$install\.moon-previous") -or
-             (Test-Path -LiteralPath "$install\.moon-update") -or (Get-ScheduledTask -TaskName $task).State -eq 'Running')
+             (Test-Path -Path "$install\.moon-update-*") -or (Get-ScheduledTask -TaskName $task).State -eq 'Running')
     foreach ($name in 'moon.exe','moon-settings.exe') {
         if ((Get-Item -LiteralPath (Join-Path $install $name)).VersionInfo.ProductVersion -cne $targetVersion) {
             throw "Incorrect version after updating $name."

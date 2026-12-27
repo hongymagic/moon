@@ -14,7 +14,6 @@ internal static class MoonUpdate
     static readonly bool Machine = UpdateBuild.Protected;
     static readonly RegistryKey Hive = Machine ? Registry.LocalMachine : Registry.CurrentUser;
     static readonly string Registration = @"Software\MoonWM\" + (Machine ? "MachineInstall" : "UserInstall");
-    const string Health = @"Software\MoonWM\UpdateHealth";
     const string LockName = @"Global\MoonWM.InstallOrRemove";
 
     static string Value(RegistryKey key, string field)
@@ -36,15 +35,26 @@ internal static class MoonUpdate
         return path;
     }
 
-    static string Cache(string path) { return Path.Combine(path, ".moon-update"); }
-
-    static void Clean(string path)
+    static string Cache(string path, string id)
     {
-        string cache = Cache(path);
-        if (!Directory.Exists(cache)) return;
-        if ((File.GetAttributes(cache) & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("Update cache");
-        File.Delete(Path.Combine(cache, "setup.exe"));
-        if (Directory.GetFileSystemEntries(cache).Length == 0) Directory.Delete(cache);
+        return Path.Combine(path, ".moon-update-" + Guid.ParseExact(id, "N").ToString("N"));
+    }
+
+    // Clean only a directory reserved by this installation. Never treat an
+    // unrelated setup.exe, including one in a pre-existing folder, as ours.
+    static void Clean(RegistryKey key, string path)
+    {
+        string id = Value(key, "UpdateCache");
+        if (id == null) return;
+        string cache = Cache(path, id);
+        if (Directory.Exists(cache))
+        {
+            if ((File.GetAttributes(cache) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Update cache");
+            File.Delete(Path.Combine(cache, "setup.exe"));
+            if (Directory.GetFileSystemEntries(cache).Length == 0) Directory.Delete(cache);
+        }
+        key.DeleteValue("UpdateCache");
     }
 
     static bool IsCurrent(RegistryKey key, string path)
@@ -54,43 +64,13 @@ internal static class MoonUpdate
             String.Equals(Path.GetFileName(Environment.GetCommandLineArgs()[0]), "MoonUpdate.exe", StringComparison.OrdinalIgnoreCase);
     }
 
-    // A session can only report the result of a specific, already installed
-    // trial. There is no channel to select files, commands or rollback versions.
-    static bool Rejected(string version, out bool confirmed)
-    {
-        confirmed = false;
-        bool rejected = false;
-        string[] accounts = Machine ? Registry.Users.GetSubKeyNames() : new[] { "" };
-        foreach (string account in accounts)
-        {
-            if (Machine && (!account.StartsWith("S-1-", StringComparison.Ordinal) ||
-                account.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))) continue;
-            try
-            {
-                using (var key = Machine ? Registry.Users.OpenSubKey(account + "\\" + Health) :
-                    Registry.CurrentUser.OpenSubKey(Health))
-                {
-                    if (key == null) continue;
-                    string state = Value(key, Machine ? "Machine" : "User");
-                    confirmed |= state == version + ":confirmed";
-                    rejected |= state == version + ":rejected";
-                }
-            }
-            catch (UnauthorizedAccessException) { }
-            catch (System.Security.SecurityException) { }
-            catch (IOException) { }
-        }
-        return rejected && !confirmed;
-    }
-
     static bool ResolveTrial(RegistryKey key, string path)
     {
         string version = Value(key, "PendingUpdate");
         if (version == null) return true;
         bool confirmed;
-        bool rejected = Rejected(version, out confirmed);
         long since = long.Parse(Value(key, "PendingSince"), Invariant);
-        if (rejected)
+        if (TrialHealth.Rejected(path, version, since, out confirmed))
         {
             LiveUpgrade.Run("live-reject", path);
             key.SetValue("UpdateStatus", "rejected");
@@ -126,9 +106,14 @@ internal static class MoonUpdate
             feed.version != Value(key, "UpdateVersion") && feed.commit != Value(key, "UpdateCommit");
     }
 
-    static void Install(RegistryKey key, string path, UpdateFeed feed, MemoryStream download)
+    static void Install(RegistryKey key, string path, UpdateFeed feed, MemoryStream download, Mutex gate)
     {
-        var directory = Directory.CreateDirectory(Cache(path));
+        string id = Guid.NewGuid().ToString("N");
+        string cache = Cache(path, id);
+        if (Directory.Exists(cache) || File.Exists(cache)) throw new IOException("Occupied update directory");
+        key.SetValue("UpdateCache", id);
+        key.Flush();
+        var directory = Directory.CreateDirectory(cache);
         if (Machine) InstallationSecurity.CheckAccess(directory);
         if ((directory.Attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("Update cache");
         string file = Path.Combine(directory.FullName, "setup.exe");
@@ -145,6 +130,9 @@ internal static class MoonUpdate
             if (FileVersionInfo.GetVersionInfo(file).ProductVersion.TrimEnd() != feed.version)
                 throw new InvalidDataException("Installer version");
             Next(key, "installing", true);
+            // Setup performs another sequence and registration check under
+            // this same lock. Retain the pinned file handle across the launch.
+            gate.Dispose();
             using (var child = Process.Start(new ProcessStartInfo {
                 FileName = file,
                 Arguments = "/MOONUPDATE /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS",
@@ -188,7 +176,7 @@ internal static class MoonUpdate
                     path = DirectoryOf(key);
                     if (!IsCurrent(key, path)) return;
                     LiveUpgrade.Run("live-recover", path);
-                    Clean(path);
+                    Clean(key, path);
                     if (!ResolveTrial(key, path)) return;
                     long next;
                     long now = DateTime.UtcNow.Ticks;
@@ -214,7 +202,7 @@ internal static class MoonUpdate
                         {
                             if (gate == null || DirectoryOf(key) != path || !IsCurrent(key, path) ||
                                 !Newer(key, feed) || Value(key, "PendingUpdate") != null) return;
-                            Install(key, path, feed, bytes);
+                            Install(key, path, feed, bytes, gate);
                         }
                     }
                 }
@@ -235,7 +223,7 @@ internal static class MoonUpdate
             if (args.Length != 1) return 2;
             string action = args[0];
             if (action == "check") { Check(); return 0; }
-            using (RegistryKey key = Hive.OpenSubKey(Registration))
+            using (RegistryKey key = Hive.OpenSubKey(Registration, action == "unregister"))
             {
                 if (key == null)
                 {
@@ -247,7 +235,7 @@ internal static class MoonUpdate
                 else if (action == "unregister")
                 {
                     Schedule.Configure(directory, false);
-                    Clean(directory);
+                    Clean(key, directory);
                 }
                 else if (action.StartsWith("live-", StringComparison.Ordinal)) LiveUpgrade.Run(action, directory);
                 else return 2;
