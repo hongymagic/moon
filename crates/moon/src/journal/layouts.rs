@@ -22,48 +22,135 @@ struct Store {
     layouts: Layouts,
 }
 
-pub(super) fn read(path: &Path) -> Result<Layouts> {
+fn read_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Layouts::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= LIMIT, "workspace layout file exceeds 1 MiB");
-    let mut data: Store = serde_json::from_slice(&bytes).context("decode workspace layouts")?;
+    Ok(Some(serde_json::from_slice(&bytes).context("decode workspace layouts")?))
+}
+
+pub(super) fn read(path: &Path) -> Result<Layouts> {
+    let Some(mut data) = read_file::<Store>(path)? else { return Ok(Layouts::new()) };
     ensure!(data.version == 1, "unsupported workspace layout format");
-    // A malformed slot on one workspace cannot affect other workspaces.
     data.layouts.retain(|name, layout| !name.trim().is_empty() && layout.valid());
     Ok(data.layouts)
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Changes {
+    set: Layouts,
+    // Undo must not remove a layout edited in a different session.
+    remove_if_unchanged: Layouts,
+}
+
+impl Changes {
+    fn between(old: &Layouts, new: &Layouts) -> Self {
+        Self {
+            set: new
+                .iter()
+                .filter(|(name, layout)| old.get(*name) != Some(layout))
+                .map(|(name, layout)| (name.clone(), layout.clone()))
+                .collect(),
+            remove_if_unchanged: old
+                .iter()
+                .filter(|(name, _)| !new.contains_key(*name))
+                .map(|(name, layout)| (name.clone(), layout.clone()))
+                .collect(),
+        }
+    }
+
+    fn apply(self, layouts: &mut Layouts) -> Result<()> {
+        for (name, previous) in self.remove_if_unchanged {
+            if layouts.get(&name) == Some(&previous) {
+                layouts.remove(&name);
+            }
+        }
+        for (name, layout) in self.set {
+            ensure!(!name.trim().is_empty() && layout.valid(), "invalid workspace layout");
+            layouts.insert(name, layout);
+        }
+        Ok(())
+    }
+}
+
 impl WorkspaceHistory {
+    pub(super) fn open_layouts(&mut self) -> Result<Layouts> {
+        let path = self.path.with_extension("layouts.json");
+        let pending = self.layout_pending.files()?;
+        if pending.is_empty() {
+            return read(&path);
+        }
+        self.retry_layouts = true;
+        if let Some(_lock) = self.try_lock()? {
+            return self.merge_layouts(None);
+        }
+        // Another session publishes the base before removing a pending file.
+        // If it retires a file during the read, start at the new base.
+        for _ in 0..3 {
+            let files = self.layout_pending.files()?;
+            if let Some(layouts) = self.layout_snapshot(&files)? {
+                return Ok(layouts);
+            }
+        }
+        read(&path)
+    }
+
+    fn layout_snapshot(&self, files: &[(u64, std::path::PathBuf)]) -> Result<Option<Layouts>> {
+        let mut layouts = read(&self.path.with_extension("layouts.json"))?;
+        for (_, path) in files {
+            let Some(changes) = read_file::<Changes>(path)? else { return Ok(None) };
+            changes.apply(&mut layouts)?;
+        }
+        Ok(Some(layouts))
+    }
+
+    fn merge_layouts(&mut self, changes: Option<Changes>) -> Result<Layouts> {
+        let files = self.layout_pending.files()?;
+        let mut layouts = self.layout_snapshot(&files)?.context("missing pending layout edit")?;
+        if changes.is_some() || !files.is_empty() {
+            if let Some(changes) = changes {
+                changes.apply(&mut layouts)?;
+            }
+            let data = Store { version: 1, layouts };
+            let bytes = serde_json::to_vec(&data)?;
+            ensure!(bytes.len() as u64 <= LIMIT, "workspace layouts exceed 1 MiB");
+            save_atomic(&self.path.with_extension("layouts.json"), &bytes)?;
+            self.layout_pending.retire(files)?;
+            layouts = data.layouts;
+        }
+        self.retry_layouts = false;
+        Ok(layouts)
+    }
+
     pub(super) fn save_layouts(&mut self, updated: &Arc<Layouts>) -> Result<bool> {
-        if self.layouts == *updated {
+        if !self.retry_layouts && self.layouts == *updated {
             return Ok(false);
         }
-        let Some(_lock) = self.try_lock()? else { return Ok(true) };
-        let path = self.path.with_extension("layouts.json");
-        // Merge only this session's edits under the history lock. Another
-        // session may have rearranged a different workspace since we opened it.
-        let mut layouts = read(&path)?;
-        for (name, old) in self.layouts.iter() {
-            if !updated.contains_key(name) && layouts.get(name) == Some(old) {
-                layouts.remove(name);
-            }
+        let mut changes =
+            (self.layouts != *updated).then(|| Changes::between(&self.layouts, updated));
+        let lock = self.try_lock()?;
+        if (lock.is_none() || !self.layout_pending.files()?.is_empty())
+            && let Some(edit) = changes.take()
+        {
+            // A restart can follow this checkpoint immediately. Publish edits
+            // even if the writer will never get another chance to merge them.
+            let bytes = serde_json::to_vec(&edit)?;
+            ensure!(bytes.len() as u64 <= LIMIT, "pending layout edits exceed 1 MiB");
+            self.layout_pending.defer(&bytes)?;
+            self.retry_layouts = true;
+            self.layouts = updated.clone();
         }
-        for (name, layout) in updated.iter() {
-            if self.layouts.get(name) != Some(layout) {
-                ensure!(layout.valid(), "invalid workspace layout");
-                layouts.insert(name.clone(), layout.clone());
-            }
+        if lock.is_some() {
+            self.merge_layouts(changes)?;
+            self.layouts = updated.clone();
         }
-        let bytes = serde_json::to_vec(&Store { version: 1, layouts })?;
-        ensure!(bytes.len() as u64 <= LIMIT, "workspace layouts exceed 1 MiB");
-        save_atomic(&path, &bytes)?;
-        self.layouts = updated.clone();
-        Ok(false)
+        Ok(self.retry_layouts)
     }
 }
 
@@ -105,6 +192,33 @@ mod tests {
         assert_eq!(reopened.layouts.len(), 2);
         assert_eq!(reopened.layouts["Writing"], layout());
         assert_eq!(reopened.layouts["Reading"], layout());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exit_with_a_busy_history_lock_preserves_layout_edits_and_undo() {
+        let dir = std::env::temp_dir().join(format!("moon-queued-layouts-{}", std::process::id()));
+        let path = dir.join("history.json");
+        let owner = WorkspaceHistory::open(path.clone());
+        let lock = owner.try_lock().unwrap().unwrap();
+        let checkpoint = |name: &str, layouts: Layouts| {
+            let writer =
+                JournalWriter::start(dir.join(name), Some(WorkspaceHistory::open(path.clone())))
+                    .unwrap();
+            let mut journal = Journal::new(42);
+            journal.saved_layouts = Arc::new(layouts);
+            writer.submit(journal).unwrap();
+            writer.flush().unwrap();
+        };
+        let first = Layouts::from([("Work".into(), layout()), ("Play".into(), layout())]);
+        checkpoint("first.json", first.clone());
+        assert_eq!(*WorkspaceHistory::open(path.clone()).layouts, first);
+        let second = Layouts::from([("Play".into(), layout())]);
+        checkpoint("second.json", second.clone());
+        drop(lock);
+        let reopened = WorkspaceHistory::open(path.clone());
+        assert_eq!(*reopened.layouts, second);
+        assert_eq!(read(&path.with_extension("layouts.json")).unwrap(), second);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -201,33 +201,135 @@ fn publish_file(tmp: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A durable ordered suffix for either preference store when another session
+/// holds the lock. Readers see only published, fully synchronized updates.
+struct PendingFiles {
+    directory: PathBuf,
+    last_sequence: u64,
+}
+
+impl PendingFiles {
+    fn new(path: &Path) -> Self {
+        Self { directory: path.with_extension("pending"), last_sequence: 0 }
+    }
+
+    fn files(&self) -> Result<Vec<(u64, PathBuf)>> {
+        let entries = match fs::read_dir(&self.directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(sequence) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            if sequence.len() == 16
+                && let Ok(sequence) = u64::from_str_radix(sequence, 16)
+                && entry.file_type()?.is_file()
+            {
+                files.push((sequence, entry.path()));
+            }
+        }
+        files.sort_unstable();
+        Ok(files)
+    }
+
+    fn merged_through(&self) -> Result<u64> {
+        let mut file = match File::open(self.directory.join("merged-through")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = [0u8; 8];
+        file.read_exact(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn defer(&mut self, contents: &[u8]) -> Result<()> {
+        let directory = &self.directory;
+        fs::create_dir_all(directory)?;
+        let mut sequence = self.last_sequence.max(self.merged_through()?);
+        loop {
+            sequence = sequence.checked_add(1).context("workspace history sequence exhausted")?;
+            let dest = directory.join(format!("{sequence:016x}.json"));
+            if dest.try_exists()? {
+                continue;
+            }
+            let stage = dest.with_extension("tmp");
+            // Reserve a name even when different machines share this config or a
+            // previous writer crashed. A partial file is never visible to readers.
+            let mut file = match File::create_new(&stage) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            };
+            // A merger may have retired this sequence since our first read. Its
+            // watermark is durable before it frees any name. A failed new write
+            // leaves only an ignored reservation, so later writers cannot fill a
+            // gap before an already published update.
+            let retired = self.merged_through()?;
+            if sequence <= retired || dest.try_exists()? {
+                drop(file);
+                fs::remove_file(&stage)?;
+                sequence = sequence.max(retired);
+                continue;
+            }
+            file.write_all(contents)?;
+            file.sync_all()?;
+            drop(file);
+            publish_file(&stage, &dest)?;
+            self.last_sequence = sequence;
+            return Ok(());
+        }
+    }
+
+    fn retire(&self, files: Vec<(u64, PathBuf)>) -> Result<()> {
+        let Some(&(highest, _)) = files.last() else { return Ok(()) };
+        if highest > self.merged_through()? {
+            save_atomic(&self.directory.join("merged-through"), &highest.to_le_bytes())?;
+        }
+        // If interrupted midway, replaying the remaining suffix produces the same result.
+        for (_, file) in files {
+            fs::remove_file(file)?;
+        }
+        Ok(())
+    }
+}
+
 pub struct WorkspaceHistory {
     path: PathBuf,
     pub saved: Arc<AppWorkspaces>,
     pub layouts: Arc<Layouts>,
     retry: bool,
-    last_sequence: u64,
+    pending: PendingFiles,
+    layout_pending: PendingFiles,
+    retry_layouts: bool,
 }
 
 impl WorkspaceHistory {
     pub fn open(path: PathBuf) -> Self {
-        let layouts = layouts::read(&path.with_extension("layouts.json")).unwrap_or_else(|error| {
-            eprintln!("moon: read workspace layouts: {error:#}");
-            Layouts::default()
-        });
         let mut history = Self {
+            pending: PendingFiles::new(&path),
+            layout_pending: PendingFiles::new(&path.with_extension("layouts.json")),
+            retry_layouts: false,
             path,
-            layouts: Arc::new(layouts),
+            layouts: Arc::default(),
             saved: Arc::default(),
             retry: false,
-            last_sequence: 0,
         };
+        history.layouts = Arc::new(history.open_layouts().unwrap_or_else(|error| {
+            eprintln!("moon: read workspace layouts: {error:#}");
+            layouts::read(&history.path.with_extension("layouts.json")).unwrap_or_default()
+        }));
         let opened = (|| -> Result<AppWorkspaces> {
-            let mut pending = history.pending_files()?;
+            let mut pending = history.pending.files()?;
             if pending.is_empty() {
                 return read_app_workspaces(&history.path);
             }
-            history.last_sequence = pending.last().unwrap().0;
+            history.pending.last_sequence = pending.last().unwrap().0;
             history.retry = true;
             if let Some(_lock) = history.try_lock()? {
                 let merged = history.merge_pending()?;
@@ -240,7 +342,7 @@ impl WorkspaceHistory {
                 if let Some(values) = history.read_snapshot(&pending)? {
                     return Ok(values);
                 }
-                pending = history.pending_files()?;
+                pending = history.pending.files()?;
             }
             // With sustained concurrent merges use one complete, newly published
             // base. Any outstanding delta remains durable for the worker to retry.
@@ -281,100 +383,19 @@ impl WorkspaceHistory {
         }
     }
 
-    fn pending_files(&self) -> Result<Vec<(u64, PathBuf)>> {
-        let entries = match fs::read_dir(self.path.with_extension("pending")) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut files = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(sequence) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
-                continue;
-            };
-            if sequence.len() == 16
-                && let Ok(sequence) = u64::from_str_radix(sequence, 16)
-                && entry.file_type()?.is_file()
-            {
-                files.push((sequence, entry.path()));
-            }
-        }
-        files.sort_unstable();
-        Ok(files)
-    }
-
-    fn merged_through(&self) -> Result<u64> {
-        let mut file = match File::open(self.path.with_extension("pending").join("merged-through"))
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => return Err(error.into()),
-        };
-        let mut bytes = [0u8; 8];
-        file.read_exact(&mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
-    }
-
     fn defer(&mut self, changes: &AppWorkspaces) -> Result<()> {
-        let directory = self.path.with_extension("pending");
-        fs::create_dir_all(&directory)?;
-        let contents = workspace_bytes(changes)?;
-        let mut sequence = self.last_sequence.max(self.merged_through()?);
-        loop {
-            sequence = sequence.checked_add(1).context("workspace history sequence exhausted")?;
-            let dest = directory.join(format!("{sequence:016x}.json"));
-            if dest.try_exists()? {
-                continue;
-            }
-            let stage = dest.with_extension("tmp");
-            // Reserve a name even when different machines share this config or a
-            // previous writer crashed. A partial file is never visible to readers.
-            let mut file = match File::create_new(&stage) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            };
-            // A merger may have retired this sequence since our first read. Its
-            // watermark is durable before it frees any name. A failed new write
-            // leaves only an ignored reservation, so later writers cannot fill a
-            // gap before an already published update.
-            let retired = self.merged_through()?;
-            if sequence <= retired || dest.try_exists()? {
-                drop(file);
-                fs::remove_file(&stage)?;
-                sequence = sequence.max(retired);
-                continue;
-            }
-            file.write_all(&contents)?;
-            file.sync_all()?;
-            drop(file);
-            publish_file(&stage, &dest)?;
-            self.last_sequence = sequence;
-            return Ok(());
-        }
+        self.pending.defer(&workspace_bytes(changes)?)
     }
 
     fn merge_pending(&self) -> Result<AppWorkspaces> {
-        let files = self.pending_files()?;
+        let files = self.pending.files()?;
         let mut merged = read_app_workspaces(&self.path)?;
         if !files.is_empty() {
             for (_, file) in &files {
                 merged.extend(read_app_workspaces(file)?);
             }
             save_app_workspaces(&self.path, &merged)?;
-            let highest = files.last().unwrap().0;
-            if highest > self.merged_through()? {
-                save_atomic(
-                    &self.path.with_extension("pending").join("merged-through"),
-                    &highest.to_le_bytes(),
-                )?;
-            }
-            // If interrupted midway, replaying the remaining suffix produces the same result.
-            for (_, file) in files {
-                fs::remove_file(file)?;
-            }
+            self.pending.retire(files)?;
         }
         Ok(merged)
     }
@@ -397,7 +418,7 @@ impl WorkspaceHistory {
             self.saved = updated.clone();
             return Ok(());
         }
-        let pending = self.pending_files()?;
+        let pending = self.pending.files()?;
         if !changes.is_empty() {
             if pending.is_empty() {
                 let mut merged = read_app_workspaces(&self.path)?;
@@ -474,7 +495,7 @@ impl JournalWriter {
         let mut layout_error = false;
         let mut layouts =
             history.as_ref().map_or_else(Arc::default, |history| history.layouts.clone());
-        let retry = history.as_ref().is_some_and(|history| history.retry);
+        let retry = history.as_ref().is_some_and(|history| history.retry || history.retry_layouts);
         let mut desired =
             history.as_ref().map_or_else(Arc::default, |history| history.saved.clone());
         Self::worker(retry, move |checkpoint| {
@@ -950,7 +971,7 @@ mod tests {
         assert_eq!(persisted["editor"], "4");
         assert_eq!(persisted["mail"], "9");
         assert_eq!(persisted["browser"], "1");
-        assert!(reopened.pending_files().unwrap().is_empty());
+        assert!(reopened.pending.files().unwrap().is_empty());
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1000,11 +1021,11 @@ mod tests {
             second_writer.defer(&second).unwrap();
             first.join().unwrap().unwrap();
         });
-        let files = history.pending_files().unwrap();
+        let files = history.pending.files().unwrap();
         assert_eq!(files.len(), 2);
         fs::write(&path, b"invalid").unwrap();
         assert!(history.merge_pending().is_err());
-        assert_eq!(history.pending_files().unwrap(), files);
+        assert_eq!(history.pending.files().unwrap(), files);
         // Simulate interruption after publishing a repaired base and retiring the first
         // delta. Replaying the remainder is idempotent, including for an older-format base.
         let mut committed = first;
@@ -1013,11 +1034,11 @@ mod tests {
         fs::remove_file(&files[0].1).unwrap();
         assert!(history.read_snapshot(&files).unwrap().is_none());
         assert_eq!(*WorkspaceHistory::open(path.clone()).saved, committed);
-        assert!(history.pending_files().unwrap().is_empty());
+        assert!(history.pending.files().unwrap().is_empty());
         // A publisher whose local sequence predates the merge skips every retired slot.
-        first_writer.last_sequence = 0;
+        first_writer.pending.last_sequence = 0;
         first_writer.defer(&committed).unwrap();
-        let next = history.pending_files().unwrap();
+        let next = history.pending.files().unwrap();
         assert!(next[0].0 > files[1].0);
         assert!(history.read_snapshot(&files).unwrap().is_none());
         assert_eq!(*WorkspaceHistory::open(path).saved, committed);
