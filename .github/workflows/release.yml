@@ -170,6 +170,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.build.outputs.artifact }}
           digest-mismatch: error
+          merge-multiple: true
           path: dist
       - name: Verify all installers before signing the feed
         if: steps.plan.outputs.state != 'published'
@@ -247,10 +248,15 @@ jobs:
           set -euo pipefail
           for delay in 0 5 15 30; do
             sleep "$delay"
+            latest=$(gh release view --json tagName,assets) || continue
+            digest=$(jq -er '.assets[] | select(.name == "moon-update-v1.json") | .digest' <<< "$latest") || continue
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || continue
+            url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/moon-update-v1.json"
+            curl -fsSL --max-time 30 --max-filesize 32768 -o feed.json "$url" || continue
+            echo "${digest#sha256:}  feed.json" | sha256sum --check - || continue
             if [[ -f dist/moon-update-v1.json ]]; then
-              url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/moon-update-v1.json"
-              curl -fsSL --max-time 30 "$url" | cmp dist/moon-update-v1.json - || continue
+              cmp dist/moon-update-v1.json feed.json || continue
             fi
-            if gh release view --json tagName,assets | bun scripts/verify-website-downloads.ts; then exit 0; fi
+            if bun scripts/verify-website-downloads.ts <<< "$latest"; then exit 0; fi
           done
           exit 1
