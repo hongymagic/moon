@@ -134,4 +134,3 @@ function Test-WorkspaceTools {
     }
     Record-Pass 'pinned and scratchpad windows follow their expected visibility on both pages'
 }
-

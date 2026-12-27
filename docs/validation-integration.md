@@ -2,6 +2,31 @@
 
 ## Workspace tools
 
+Run the focused daemon checks on a disposable desktop with a release build.
+Use an explicit report path to keep the ordinary desktop suite's evidence.
+
+```powershell
+./scripts/integration.ps1 -BuildDirectory ./target/x86_64-pc-windows-msvc/release -WorkspaceToolsOnly -ReportPath "$PWD/target/workspace-tools-results.json"
+cargo test --locked -p moon-settings --bin moon-settings native::webview_test::private_desktop_loads_bundled_settings_and_validates_draft -- --ignored --exact
+```
+
+The daemon manages four owned test windows. The script checks cycling,
+balance, report redaction, placement history, swap and split previews, stale
+requests, Undo, the width cap, pins and scratchpad visibility. On exit it
+compares all four original frames and checks for leftover cloaks and a
+recovery journal. Only the GitHub-hosted Windows jobs send pointer input for
+the title-bar drag. Inspect the drag result in `workspace-tools-results.json`
+separately from the [game keyboard result](gaming-mode.md#verification).
+
+The Settings test creates a private desktop and runs the embedded frontend
+in WebView2 with a temporary profile. It checks native file dialog options,
+supplies a synthetic file selection, then validates the edited draft. It
+doesn't open an interactive file picker. The scoped daemon disables app
+launching, so use the private launch and reservation tests below for that
+path.
+
+### Earlier local run
+
 The following results cover code revision `7052ded` on the review branch.
 The later integration history on this page describes other revisions.
 
