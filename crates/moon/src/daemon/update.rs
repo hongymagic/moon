@@ -7,12 +7,12 @@ use moon_win::installation;
 const VERSION: &str = env!("MOON_VERSION");
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
+const RETRY_INTERVAL: Duration = Duration::from_mins(30);
 
 #[derive(Default)]
 pub(super) struct Monitor {
     next: Option<Instant>,
     trial: Option<Trial>,
-    rejected: Option<String>,
 }
 
 struct Trial {
@@ -67,7 +67,7 @@ impl Monitor {
             self.trial = None;
             return false;
         };
-        if self.rejected.as_ref() == Some(&version) || !safe_to_switch(daemon) {
+        if !safe_to_switch(daemon) {
             self.trial = None;
             return false;
         }
@@ -77,7 +77,10 @@ impl Monitor {
                 self.trial = None;
                 reject(&version);
                 daemon.report(error.context(format!("Moon {version} could not take over")));
-                self.rejected = Some(version);
+                // Another session may have successfully adopted this build.
+                // Give the installer a rollback window, then retry a transient
+                // failure even when the user never restarts this daemon.
+                self.next = Some(Instant::now() + RETRY_INTERVAL);
                 false
             }
         }
