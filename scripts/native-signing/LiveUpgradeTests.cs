@@ -56,11 +56,16 @@ internal static class LiveUpgradeTests
     {
         using (var child = Process.Start(new ProcessStartInfo {
             FileName = image, Arguments = "hold", UseShellExecute = false,
-            RedirectStandardInput = true, CreateNoWindow = true
+            RedirectStandardInput = true, RedirectStandardOutput = true, CreateNoWindow = true
         }))
         {
             try
             {
+                // Process.Start can return before the CLR has opened the assembly.
+                // Do not rename it until the child has entered its hold loop.
+                var ready = child.StandardOutput.ReadLineAsync();
+                if (!ready.Wait(10000)) throw new TimeoutException("Mapped test image did not start.");
+                Assert(ready.Result == "ready" && !child.HasExited, "Mapped test image exited during startup.");
                 test();
                 Assert(!child.HasExited, "Setup stopped a mapped image.");
             }
@@ -244,7 +249,12 @@ internal static class LiveUpgradeTests
 
     static int Main(string[] args)
     {
-        if (args.Length > 0 && args[0] == "hold") { Console.ReadLine(); return 0; }
+        if (args.Length > 0 && args[0] == "hold")
+        {
+            Console.WriteLine("ready");
+            Console.ReadLine();
+            return 0;
+        }
         var hkcu = new IntPtr(unchecked((int)0x80000001));
         string scratch = @"Software\MoonUpgradeTest-" + Guid.NewGuid().ToString("N");
         try
