@@ -107,11 +107,14 @@ Run `just integration` to reproduce the scenario. On a Windows build machine:
 ./scripts/integration.ps1 -BuildDirectory ./target/x86_64-pc-windows-msvc/release
 ```
 
-The hosted Arm64 job uses `-AllowBackgroundDesktop`. If Windows refuses to
-activate the suite's own test window, the suite records the foreground-only
-scenarios it could not run. The job checks window placement, workspace
-changes, restart, recovery and the installer on native Arm64. The background
-suite closes an owned window directly and verifies that Moon reflows the survivors.
+Both Windows jobs require interactive foreground input. On older Arm64
+images, the runner first dismisses the image's
+[first-sign-in overlays](https://github.com/actions/runner-images/issues/14069).
+`scripts/ci/test-foreground-results.ps1` checks the architecture, revision,
+game switch, drag, prompts, startup assignments, binding effects and carousel
+results. The keyboard hook tests also exercise a second keyboard layout and
+verify that the unhooked control switches layouts. Use `-AllowBackgroundDesktop`
+only for a partial local run. A skipped foreground check fails the hosted job.
 
 The script writes `target/integration-results.json` when `-BuildDirectory` is
 used. Process logs are retained in the printed temporary directory. The recorded
@@ -195,7 +198,7 @@ visit. These results verify the current startup behavior. The earlier observatio
 of only two managed windows lacks window identities and admission-state evidence,
 so it does not establish a cause for the reported first-start failure.
 
-## Focused binding-effect fixture: prepared, native run pending
+## Focused binding effects
 
 `-BindingEffectsOnly` reuses four owned helper windows on one monitor. It checks
 both horizontal and vertical neighbor focus and slot exchanges; deferred split
@@ -210,11 +213,28 @@ Before/after state and native frames are retained in `binding-effects.json`.
 ```
 
 This mode requires other managers to be stopped and uses the isolated fixture
-configuration with hooks and surfaces disabled. It covers CLI/IPC command effects,
-not no-config startup, complete shortcut-to-effect acceptance, monitor transfers,
-or opening the cheat sheet. Its nine planned checks, including background startup,
-have **not run natively**: execution is held while Windows is at LockApp. The
-previous fourteen-case results belong to the unchanged default scenario.
+configuration with hooks and surfaces disabled. It covers CLI/IPC command effects.
+Read `binding-effects-results.json` for command results and `keyboard-hooks.log`
+for the separate native routing tests.
+
+## Mixed-DPI displays
+
+Each push to main runs a separate, disposable GitHub-hosted job per architecture.
+The job stages the signed [Virtual Display Driver 26.12.3](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3)
+after checking the archive SHA-256, catalog, library and signer. It temporarily
+trusts the verified publisher leaf for staging, then opens a handle-scoped
+software display. The driver is confined to this job and never ships with Moon.
+The job removes the device and driver after the test.
+
+Read `mixed-dpi-results.json` in `mixed-dpi-x64-results` and
+`mixed-dpi-arm64-results`. Windows must expose two different effective scales.
+The fixture verifies the actual window DPI, centered width, split preview and
+both directions of a title-bar drag. It checks the outline before release, both
+swapped frames, the untouched siblings and Undo. On exit all four windows must
+recover their original DPI, visibility and bounds within one physical pixel,
+with no journal left behind. This exercises Windows display topology and DWM
+with a virtual second monitor. Physical panel and cable behavior requires
+separate hardware testing.
 
 ## Defects found and verified during integration
 

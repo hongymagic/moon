@@ -1,7 +1,7 @@
 # Dot-sourced by integration.ps1. No input or window changes outside a disposable hosted runner.
-function Test-WorkspaceDrag {
+function Test-WorkspaceDrag([long]$Source, [long]$Target) {
     $check = 'desktop title-bar drag, native outline, center swap and Undo'
-    if (!$WorkspaceToolsOnly -or $env:GITHUB_ACTIONS -ne 'true' -or
+    if ((!$WorkspaceToolsOnly -and !$MixedDpiOnly) -or $env:GITHUB_ACTIONS -ne 'true' -or
         $env:MOON_TEST_RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
         $reason = 'Pointer input is restricted to the GitHub-hosted Windows workspace fixture.'
         $results.Add([pscustomobject]@{name=$check;skipped=$true;reason=$reason})
@@ -17,8 +17,13 @@ function Test-WorkspaceDrag {
         Assert-HelperIdentity $tile.id
         if (!$tile.visible -or $tile.floating -or $tile.fullscreen) { throw 'Expected ordinary visible tiles.' }
     }
-    $source = [long]$tiles[1].id
-    $target = [long]$tiles[2].id
+    if (!$MixedDpiOnly) {
+        $source = [long]$tiles[1].id
+        $target = [long]$tiles[2].id
+    }
+    if ($source -eq $target -or $tiles.id -notcontains $source -or $tiles.id -notcontains $target) {
+        throw 'Expected two distinct owned drag endpoints.'
+    }
     # Pass 1 to testwin's activation message to disable its fallback click.
     # A refusal must end this check before any pointer movement or button input.
     $granted = [MoonTestForeground]::Request($source, $helper.Id, 0x8060, 1)
@@ -52,7 +57,6 @@ public static class MoonWorkspaceDrag {
     [DllImport("user32.dll")] static extern uint SendInput(uint count,Input[] inputs,int size);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
-    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
@@ -104,7 +108,12 @@ public static class MoonWorkspaceDrag {
     $to = $original[$target]
     $centerX = [int](($to.Left+$to.Right)/2)
     $centerY = [int](($to.Top+$to.Bottom)/2)
-    $dpi = [MoonWorkspaceDrag]::GetDpiForWindow([IntPtr]$source) / 96.0
+    $sourceDpi = [MoonIntegrationNative]::GetDpiForWindow([IntPtr]$source)
+    $targetDpi = [MoonIntegrationNative]::GetDpiForWindow([IntPtr]$target)
+    if ($MixedDpiOnly -and (!$sourceDpi -or !$targetDpi -or $sourceDpi -eq $targetDpi)) {
+        throw 'Drag endpoints must have different native DPI.'
+    }
+    $dpi = $sourceDpi / 96.0
     $x = $from.Left + [int][Math]::Min(56 * $dpi, ($from.Right - $from.Left) / 4)
     $y = $from.Top + [int](15 * $dpi)
     $saved = [MoonWorkspaceDrag]::Cursor()
@@ -131,6 +140,11 @@ public static class MoonWorkspaceDrag {
             [MoonWorkspaceDrag]::Move(($centerX - 8), $centerY)
             Start-Sleep -Milliseconds 80
             [MoonWorkspaceDrag]::Move($centerX, $centerY)
+            if ($MixedDpiOnly) {
+                Wait-Until -Seconds 5 -Description 'the moving HWND adopts the destination DPI' -Condition {
+                    [MoonIntegrationNative]::GetDpiForWindow([IntPtr]$source) -eq $targetDpi
+                }
+            }
             Wait-Until -Seconds 5 -Description 'daemon-owned outline exactly covers the destination before release' -Condition {
                 $outline = [MoonWorkspaceDrag]::FindWindow('moon.drop-preview', $null)
                 $outline -ne [IntPtr]::Zero -and [MoonIntegrationNative]::Owner($outline.ToInt64()) -eq $ownedDaemon -and
@@ -149,16 +163,20 @@ public static class MoonWorkspaceDrag {
                 (Invoke-Moon query undo).label -eq 'Swap tiles'
         }
         Wait-WorkspaceLayout
-        foreach ($other in @([long]$tiles[0].id,[long]$tiles[3].id)) {
+        if ($MixedDpiOnly) { Assert-SwappedDpi $source $target $targetDpi $sourceDpi }
+        foreach ($other in $original.Keys) {
+            if ($other -eq $source -or $other -eq $target) { continue }
             if (!(Test-EffectFrame ([MoonIntegrationNative]::Frame($other)) $original[$other])) {
                 throw 'An uninvolved tile moved during the swap.'
             }
         }
         $null = Invoke-Moon undo
         Wait-WorkspaceLayout
+        if ($MixedDpiOnly) { Assert-SwappedDpi $source $target $sourceDpi $targetDpi }
         if ((@(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress) -ne $before) {
             throw 'Undo did not restore the original drag layout.'
         }
+        if ($MixedDpiOnly) { $check = "$check ($sourceDpi to $targetDpi DPI)" }
         Record-Pass $check
     } finally {
         try { [MoonWorkspaceDrag]::Move($saved.X, $saved.Y) }

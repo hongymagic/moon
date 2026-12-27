@@ -9,12 +9,18 @@ param(
     [switch]$StartupAssignmentOnly,
     [switch]$BindingEffectsOnly,
     [switch]$WorkspaceToolsOnly,
+    [switch]$MixedDpiOnly,
     [switch]$AllowBackgroundDesktop
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'test-window-foreground.ps1')
-if (@($GuardOnly,$StartupAssignmentOnly,$BindingEffectsOnly,$WorkspaceToolsOnly | Where-Object { $_ }).Count -gt 1) { throw 'Choose only one focused integration mode.' }
+if (@($GuardOnly,$StartupAssignmentOnly,$BindingEffectsOnly,$WorkspaceToolsOnly,$MixedDpiOnly | Where-Object { $_ }).Count -gt 1) { throw 'Choose only one focused integration mode.' }
+if ($MixedDpiOnly) {
+    . (Join-Path $PSScriptRoot 'ci/require-hosted-desktop.ps1')
+    if ($AllowBackgroundDesktop) { throw 'Mixed-DPI tests require a foreground desktop.' }
+    . (Join-Path $PSScriptRoot 'test-mixed-dpi.ps1')
+}
 if (!$ExtensionPath) { $ExtensionPath = Join-Path $PSScriptRoot '..\examples\workspace-state.ps1' }
 if ($BuildDirectory) {
     $MoonPath = Join-Path $BuildDirectory 'moon.exe'
@@ -28,7 +34,7 @@ $testDirectory = Join-Path ([IO.Path]::GetTempPath()) ('moon-integration-' + [gu
 $configFile = Join-Path $testDirectory 'config with spaces.toml'
 $utf8 = New-Object Text.UTF8Encoding($false)
 [IO.File]::WriteAllText($configFile, "config-version = 1`n", $utf8)
-if ($WorkspaceToolsOnly) {
+if ($WorkspaceToolsOnly -or $MixedDpiOnly) {
     . (Join-Path $PSScriptRoot 'test-workspace-tools.ps1')
     . (Join-Path $PSScriptRoot 'test-workspace-drag.ps1')
     [IO.File]::WriteAllText($configFile, @'
@@ -70,6 +76,7 @@ $helper = $null
 $daemon = $null
 $ownedDaemon = $null
 $originals = @{}
+$originalDpi = @{}
 
 Add-Type -TypeDefinition @'
 using System;
@@ -86,6 +93,7 @@ public static class MoonIntegrationNative {
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll",SetLastError=true)] public static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll",SetLastError=true)] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
@@ -507,9 +515,12 @@ try {
     if ($StartupAssignmentOnly) { $helperStart.EnvironmentVariables['MOON_TESTWIN_SHUTDOWN_VISIBILITY'] = '1' }
     $helper = [Diagnostics.Process]::Start($helperStart)
     Wait-Until -Description 'four helper windows open' -Condition { @([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -eq 4 }
-    foreach ($handle in [MoonIntegrationNative]::Windows([uint32]$helper.Id)) { $originals[[string]$handle] = [MoonIntegrationNative]::Frame($handle) }
+    foreach ($handle in [MoonIntegrationNative]::Windows([uint32]$helper.Id)) {
+        $originals[[string]$handle] = [MoonIntegrationNative]::Frame($handle)
+        if ($MixedDpiOnly) { $originalDpi[$handle] = [MoonIntegrationNative]::GetDpiForWindow([IntPtr]$handle) }
+    }
     $startOptions = @('start','--background','--only','testwin','--no-hook','--config',$configFile)
-    if ($WorkspaceToolsOnly) { $startOptions += '--surfaces' }
+    if ($WorkspaceToolsOnly -or $MixedDpiOnly) { $startOptions += '--surfaces' }
     $background = Invoke-Moon -TimeoutSeconds 20 @startOptions
     $ownedDaemon = [int]$background.process_id
     $daemon = [Diagnostics.Process]::GetProcessById($ownedDaemon)
@@ -518,6 +529,21 @@ try {
     Record-Pass 'background launcher exits with a ready independent daemon'
     Wait-Until -Description 'daemon adopts four test windows' -Condition { (Invoke-Moon query stats).managed_windows -eq 4 }
     if ($BindingEffectsOnly) { Invoke-BindingEffects;return }
+    if ($MixedDpiOnly) {
+        Test-MixedDpi
+        $null = Invoke-Moon exit
+        Wait-Until -Description 'original DPI, frames and visibility after exiting across displays' -Condition {
+            if (!$daemon.HasExited -or @([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -ne 4 -or
+                !(Test-OriginalsRestored)) { return $false }
+            foreach ($id in $originalDpi.Keys) {
+                if ([MoonIntegrationNative]::GetDpiForWindow([IntPtr]$id) -ne $originalDpi[$id]) { return $false }
+            }
+            return $true
+        }
+        $ownedDaemon = $null
+        Record-Pass 'exit restores all four original frames, DPI and visibility and clears the journal'
+        return
+    }
     if ($StartupAssignmentOnly) {
         $state = Invoke-Moon query world
         $stats = Invoke-Moon query stats

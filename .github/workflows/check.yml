@@ -104,8 +104,10 @@ jobs:
           echo "$RUNNER_TEMP/moon-tools" >> "$GITHUB_PATH"
       - run: cargo deny check
       - run: cargo audit
-  windows:
-    strategy:
+  mixed-dpi:
+    # Driver staging runs in its own read-only, disposable job on main.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    strategy: &windows-strategy
       fail-fast: false
       matrix:
         include:
@@ -115,6 +117,38 @@ jobs:
           - arch: arm64
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      WINDOWS_TARGET: ${{ matrix.target }}
+      MOON_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build native Moon and testwin
+        run: cargo build --locked --release --target $env:WINDOWS_TARGET -p moon -p testwin
+      - name: Exercise both directions across two Windows display scales
+        env:
+          MOON_TEST_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if ($env:MOON_ARCH -eq 'arm64') { ./scripts/ci/prepare-arm-desktop.ps1 }
+          ./scripts/ci/run-mixed-dpi.ps1 -BuildDirectory "$PWD/target/$env:WINDOWS_TARGET/release" -ReportPath "$PWD/target/mixed-dpi-results.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mixed-dpi-${{ matrix.arch }}-results
+          path: |
+            target/mixed-dpi-results.json
+            target/integration-logs/
+          retention-days: 7
+          if-no-files-found: error
+
+  windows:
+    strategy: *windows-strategy
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     defaults:
@@ -287,7 +321,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [settings, website, core, dependencies, windows, fuzz]
+    needs: [settings, website, core, dependencies, windows, mixed-dpi, fuzz]
     permissions:
       contents: write
       id-token: write

@@ -49,10 +49,11 @@ For a given revision, read `game-mode-results.json` in each CI artifact
 (`windows-x64-test-results` and `windows-arm64-test-results`). The two-press
 round trip has a named entry in `passed`:
 `Two separate native Alt+Tab presses take focus from game to desktop and back`.
-If `skipped` reports no interactive foreground, the round trip was not tested on
-that architecture, even if its job succeeded. A non-empty `error` means the run
-failed. This fixture uses two `testwin` windows; it does not verify a particular
-game title.
+Check `architecture` and `revision` against the build. The three native window
+handles in `foreground_round_trip` must identify the game, a different desktop
+window, then the original game again. The hosted checks reject missing evidence,
+a non-empty `error` or any skip. A local background-only run leaves the round
+trip untested. The fixture uses two `testwin` windows.
 
 ## Prior art
 
