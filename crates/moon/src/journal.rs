@@ -131,6 +131,9 @@ pub struct Journal {
     pub owner: u32,
     pub owner_birth: u64,
     pub successor: Option<u32>,
+    /// Set by the previous owner until the new manager has a working desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopting_update: Option<String>,
     pub windows: BTreeMap<WindowId, OriginalWindow>,
     pub world: serde_json::Value,
     #[serde(skip)]
@@ -149,6 +152,7 @@ impl Journal {
             owner: std::process::id(),
             owner_birth,
             successor: None,
+            adopting_update: None,
             windows: BTreeMap::new(),
             world: serde_json::Value::Null,
             app_workspaces: Arc::default(),
@@ -156,6 +160,22 @@ impl Journal {
             #[cfg(windows)]
             game_overrides: Default::default(),
         }
+    }
+
+    pub fn is_update_successor(&self, parent: u32, birth: u64, child: u32, version: &str) -> bool {
+        self.owner == parent
+            && self.owner_birth == birth
+            && self.successor == Some(child)
+            && self.adopting_update.as_deref() == Some(version)
+    }
+
+    pub fn restart_world(&self) -> Result<moon_core::world::World> {
+        let mut saved: moon_core::world::World =
+            serde_json::from_value(self.world.clone()).context("read restart state")?;
+        saved.config.remove_retired_workspace_commands();
+        saved.config.validate().map_err(anyhow::Error::msg)?;
+        saved.check().map_err(anyhow::Error::msg)?;
+        Ok(saved)
     }
 
     pub fn read(path: &Path) -> Result<Self> {
@@ -784,6 +804,27 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     #[test]
+    fn update_adoption_requires_exact_owners_and_release() {
+        let mut record = Journal::new(123);
+        let pid = record.owner;
+        let previous = serde_json::to_value(&record).unwrap();
+        assert!(previous.get("adopting_update").is_none());
+        let old: Journal = serde_json::from_value(previous).unwrap();
+        assert!(!old.is_update_successor(pid, 123, 55, "new"));
+        record.successor = Some(55);
+        assert!(!record.is_update_successor(pid, 123, 55, "new"));
+        record.adopting_update = Some("new".to_owned());
+        let restored: Journal =
+            serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
+        assert!(restored.is_update_successor(pid, 123, 55, "new"));
+        assert!(!restored.is_update_successor(pid, 123, 54, "new"));
+        assert!(!restored.is_update_successor(pid, 124, 55, "new"));
+        assert!(!restored.is_update_successor(pid.wrapping_add(1), 123, 55, "new"));
+        assert!(!restored.is_update_successor(pid, 123, 55, "old"));
+        assert!(restored.restart_world().is_err());
+    }
+
+    #[test]
     fn a_sleeping_tile_can_be_identified_without_resuming_its_world() {
         use moon_core::{
             config::Config,
@@ -823,7 +864,13 @@ mod tests {
         let mut paused =
             world::reduce(&w, Event::WindowSuspended { id, suspended: true }).unwrap().world;
         paused.paused = true;
-        assert_eq!(original.saved_tile(&paused), Some(tile));
+        let mut record = Journal::new(1);
+        record.world = serde_json::to_value(&paused).unwrap();
+        let restored = record.restart_world().unwrap();
+        assert_eq!(restored.workspaces, paused.workspaces);
+        assert_eq!(restored.active, paused.active);
+        assert_eq!(restored.focused, paused.focused);
+        assert_eq!(original.saved_tile(&restored), Some(tile));
         assert!(paused.paused && paused.windows[&id].suspended);
         original.process_id += 1;
         assert!(original.saved_tile(&paused).is_none());

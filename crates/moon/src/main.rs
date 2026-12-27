@@ -29,6 +29,7 @@ pub struct Options {
     pub background: bool,
     pub internal_stdio: Option<String>,
     pub wait_parent: Option<u32>,
+    pub update_ready: Option<u128>,
 }
 
 impl Options {
@@ -164,12 +165,34 @@ fn parse_args(arguments: Vec<String>) -> Result<(Options, Vec<String>)> {
                 }
                 options.internal_stdio = Some(value);
             }
+            "--update-ready" => {
+                if options.update_ready.is_some()
+                    || args.next().as_deref() != Some(env!("MOON_VERSION"))
+                {
+                    bail!("Unexpected Moon update version");
+                }
+                options.update_ready = Some(
+                    args.next()
+                        .context("Missing update signal")?
+                        .parse::<u128>()
+                        .context("Invalid update signal")?,
+                );
+            }
             "--wait-parent" => {
                 options.wait_parent =
                     Some(args.next().context("--wait-parent requires a PID")?.parse()?)
             }
             _ => words.push(argument),
         }
+    }
+    if options.update_ready.is_some()
+        && (words != ["start"]
+            || !options.resume
+            || options.wait_parent.is_none()
+            || options.takeover
+            || options.background)
+    {
+        bail!("An update must resume directly from its running parent");
     }
     if options.internal_stdio.is_some()
         && (options.background
@@ -386,6 +409,32 @@ Emergency recovery: Ctrl+Alt+Shift+F12.",
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_launch_requires_matching_build_version_and_direct_resume() {
+        let update = ["--update-ready", env!("MOON_VERSION"), "234"];
+        let parse =
+            |args: &[&str]| parse_args(args.iter().chain(&update).map(|s| s.to_string()).collect());
+        let direct = ["start", "--resume", "--wait-parent", "100"];
+        assert_eq!(parse(&direct).unwrap().0.update_ready, Some(234));
+        assert!(parse(&["start", "--wait-parent", "100"]).is_err());
+        assert!(parse(&["start", "--resume"]).is_err());
+        assert!(parse(&["watchdog", "--resume", "--wait-parent", "100"]).is_err());
+        for arg in ["--takeover", "--background"] {
+            assert!(parse(&[direct.as_slice(), &[arg]].concat()).is_err());
+        }
+        assert!(parse(&[direct.as_slice(), &update].concat()).is_err());
+        assert!(
+            parse_args(
+                direct
+                    .into_iter()
+                    .chain(["--update-ready", "another-build", "234"])
+                    .map(str::to_owned)
+                    .collect()
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn internal_stdio_preserves_child_arguments_and_requires_a_direct_child_role() {
         for mode in ["log", "null"] {
