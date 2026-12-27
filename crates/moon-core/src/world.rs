@@ -1465,6 +1465,13 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                     | Command::MoveToWorkspace { follow: true, .. }
             )
     );
+    // Native focus may have moved to an unmanaged app. A repeated show can
+    // refocus its scratchpad window, never an unrelated remembered selection.
+    if matches!(&event, Event::Command(Command::ScratchpadShow)) {
+        focus_requested = world.focused.is_some_and(|id| {
+            world.can_stash(id) && world.windows[&id].scratchpad.is_some_and(|s| s.shown)
+        });
+    }
     let visible_dialog_change = matches!(&event, Event::VisibleDialogChanged(_));
     let mut next = world.clone();
     next.revision = next.revision.saturating_add(1);
@@ -1962,7 +1969,9 @@ commands = [{commands}]
         assert_eq!(reduce(&w, show()).unwrap().plan.focus, None);
         apply(&mut w, Event::Command(Command::ScratchpadStash));
         let first = reduce(&w, show()).unwrap().world;
-        let again = reduce(&first, show()).unwrap().world;
+        let repeated = reduce(&first, show()).unwrap();
+        assert_eq!(repeated.plan.focus, Some(WindowId(1)));
+        let again = repeated.world;
         let mut undo = crate::desktop::LayoutUndo::default();
         assert!(undo.record(&w, &first, "Show"));
         assert!(!undo.record(&first, &again, "Show"));
