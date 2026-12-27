@@ -29,8 +29,16 @@ impl Drag {
         self.active.as_ref().is_some_and(|drag| !drag.gesture.active())
     }
 }
-fn destination(destinations: &[Placement], point: Point) -> Option<(WindowId, DropZone)> {
-    destinations.iter().find_map(|p| DropZone::at(p.rect, point).map(|zone| (p.id, zone)))
+fn destination(
+    destinations: &[Placement],
+    point: Point,
+    monitors: &[world::Monitor],
+) -> Option<(WindowId, DropZone)> {
+    destinations.iter().find_map(|p| {
+        let zone = DropZone::at(p.rect, point)?;
+        let actual = platform::TileDrag::target_frame(p.id, point, monitors)?;
+        frames_match(actual, p.rect).then_some((p.id, zone))
+    })
 }
 
 impl Daemon {
@@ -128,10 +136,9 @@ impl Daemon {
         match kind {
             LOCATION => {
                 let active = self.drag.active.as_mut().expect("source checked");
-                let next = active
-                    .gesture
-                    .update()
-                    .and_then(|point| destination(&active.destinations, point));
+                let next = active.gesture.update().and_then(|point| {
+                    destination(&active.destinations, point, &self.world.monitors)
+                });
                 if active.last != next {
                     active.last = next;
                     if let Some((target, zone)) = next
@@ -155,7 +162,9 @@ impl Daemon {
                 let Some(point) = active.gesture.finish() else {
                     return Ok(false);
                 };
-                let Some((target, zone)) = destination(&active.destinations, point) else {
+                let Some((target, zone)) =
+                    destination(&active.destinations, point, &self.world.monitors)
+                else {
                     return Ok(false);
                 };
                 let result = self.tile_drop(

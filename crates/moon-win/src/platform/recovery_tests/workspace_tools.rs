@@ -128,6 +128,18 @@ fn centered_tile_reflows_and_balance_can_be_undone_after_cycling() -> Result<()>
     })
 }
 
+fn set_app_cloak(id: WindowId, enabled: bool) -> Result<()> {
+    let cloak = windows::core::BOOL::from(enabled);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd(id),
+            DWMWA_CLOAK,
+            (&raw const cloak).cast(),
+            size_of_val(&cloak) as u32,
+        )
+    }
+}
+
 #[test]
 fn observations_distinguish_invisible_states_without_exposing_window_metadata() -> Result<()> {
     on_private_desktop(|f| {
@@ -155,15 +167,7 @@ fn observations_distinguish_invisible_states_without_exposing_window_metadata() 
         check(false, false, false, false)?;
         place(id, frame)?;
         for enabled in [true, false] {
-            let cloak = windows::core::BOOL::from(enabled);
-            unsafe {
-                DwmSetWindowAttribute(
-                    hwnd(id),
-                    DWMWA_CLOAK,
-                    &cloak as *const _ as *const c_void,
-                    size_of_val(&cloak) as u32,
-                )?;
-            }
+            set_app_cloak(id, enabled)?;
             check(!enabled, false, enabled, false)?;
         }
         unsafe {
@@ -199,6 +203,35 @@ fn check_outline(outline: HWND, frame: Rect, translucent: bool) -> Result<()> {
         assert!(!PtInRegion(*rgn, frame.width / 2, frame.height / 2).as_bool());
     }
     Ok(())
+}
+
+#[test]
+fn drag_destination_must_still_be_visible_under_the_pointer() -> Result<()> {
+    on_private_desktop(|f| {
+        let [a, b, _] = f.ids;
+        f.add(a)?;
+        f.add(b)?;
+        let monitors = &f.world.monitors;
+        let target = window_rect(a)?;
+        let at_pointer = || TileDrag::target_frame(a, target.center(), monitors);
+        assert_eq!(at_pointer(), Some(target));
+        place(a, window_rect(b)?)?;
+        assert_eq!(at_pointer(), None);
+        place(a, target)?;
+        unsafe {
+            let _ = ShowWindow(hwnd(a), SW_HIDE);
+        }
+        assert_eq!(at_pointer(), None);
+        unsafe {
+            let _ = ShowWindow(hwnd(a), SW_SHOWNOACTIVATE);
+        }
+        assert_eq!(at_pointer(), Some(target));
+        set_app_cloak(a, true)?;
+        assert_eq!(at_pointer(), None);
+        set_app_cloak(a, false)?;
+        assert_eq!(at_pointer(), Some(target));
+        Ok(())
+    })
 }
 
 #[test]

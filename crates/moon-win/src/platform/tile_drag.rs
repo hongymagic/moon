@@ -70,7 +70,14 @@ fn in_move_loop(thread: u32, id: WindowId) -> bool {
         && info.hwndMoveSize == hwnd(id)
 }
 
-fn pointer_matches(held: bool) -> bool {
+#[derive(PartialEq)]
+enum Pointer {
+    Held,
+    Released,
+    Cancelled,
+}
+
+fn pointer() -> Pointer {
     // GetAsyncKeyState reports physical buttons. Only the high bit describes
     // the current state, independent of other applications reading it.
     let (primary, secondary) = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } == 0 {
@@ -79,22 +86,23 @@ fn pointer_matches(held: bool) -> bool {
         (VK_RBUTTON, VK_LBUTTON)
     };
     let down = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 };
-    down(primary) == held && !down(secondary) && !down(VK_ESCAPE)
-}
-
-fn outside_snap_edges(point: Point, dpi: u32) -> bool {
-    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let handle =
-        unsafe { MonitorFromPoint(POINT { x: point.x, y: point.y }, MONITOR_DEFAULTTONULL) };
-    if handle.is_invalid() || !unsafe { GetMonitorInfoW(handle, &mut monitor).as_bool() } {
-        return false;
+    if down(secondary) || down(VK_ESCAPE) {
+        Pointer::Cancelled
+    } else if down(primary) {
+        Pointer::Held
+    } else {
+        Pointer::Released
     }
-    in_drop_area(point, rect(monitor.rcWork), dpi)
 }
 
-fn in_drop_area(point: Point, bounds: Rect, dpi: u32) -> bool {
-    // Leave the perimeter and top Snap Layouts affordance to Windows.
-    let edge = dpi.div_ceil(6).max(1) as i32;
+fn in_drop_area(point: Point, monitors: &[Monitor]) -> bool {
+    // Snap belongs to the pointer's monitor. The moving window can still be
+    // on the source display or report a fixed DPI for its entire lifetime.
+    let Some(monitor) = monitors.iter().find(|m| m.bounds.contains(point)) else {
+        return false;
+    };
+    let bounds = monitor.work_area;
+    let edge = (16.0 * monitor.scale).ceil().max(1.0) as i32;
     point.x >= bounds.x + edge
         && point.x < bounds.right() - edge
         && point.y >= bounds.y + 3 * edge
@@ -105,6 +113,7 @@ pub struct TileDrag {
     id: WindowId,
     thread: u32,
     initial: Sample,
+    cancelled: bool,
 }
 
 impl TileDrag {
@@ -114,7 +123,7 @@ impl TileDrag {
         if thread == 0
             || !input_desktop_available().ok()?
             || foreground() != Some(id)
-            || !pointer_matches(true)
+            || pointer() != Pointer::Held
             || !in_move_loop(thread, id)
         {
             return None;
@@ -123,7 +132,7 @@ impl TileDrag {
         if !initial.frame.contains(initial.point) {
             return None;
         }
-        Some(Self { id, thread, initial })
+        Some(Self { id, thread, initial, cancelled: false })
     }
 
     fn same_window(&self) -> bool {
@@ -133,16 +142,29 @@ impl TileDrag {
 
     /// Allows maintenance to recover if Windows drops a move-end event.
     pub fn active(&self) -> bool {
-        self.same_window() && pointer_matches(true) && in_move_loop(self.thread, self.id)
+        !self.cancelled
+            && self.same_window()
+            && pointer() == Pointer::Held
+            && in_move_loop(self.thread, self.id)
     }
 
     pub fn update(&mut self) -> Option<Point> {
-        self.active().then_some(())?;
+        let state = pointer();
+        // A queued location can arrive after the button goes up. Only an actual
+        // cancellation or lost identity should invalidate the following end event.
+        self.cancelled |= state == Pointer::Cancelled || !self.same_window();
+        if self.cancelled || state != Pointer::Held || !in_move_loop(self.thread, self.id) {
+            return None;
+        }
         self.sample(false)
     }
 
     pub fn finish(self) -> Option<Point> {
-        if !self.same_window() || !pointer_matches(false) || !input_desktop_available().ok()? {
+        if self.cancelled
+            || !self.same_window()
+            || pointer() != Pointer::Released
+            || !input_desktop_available().ok()?
+        {
             return None;
         }
         self.sample(true)
@@ -150,8 +172,15 @@ impl TileDrag {
 
     fn sample(&self, releasing: bool) -> Option<Point> {
         let sample = Sample::read(self.id)?;
-        (sample.moved_from(self.initial, releasing) && outside_snap_edges(sample.point, sample.dpi))
-            .then_some(sample.point)
+        sample.moved_from(self.initial, releasing).then_some(sample.point)
+    }
+
+    /// Revalidate the one candidate under the pointer for both preview and
+    /// release. Its last committed plan can predate a hide or a native move.
+    pub fn target_frame(id: WindowId, point: Point, monitors: &[Monitor]) -> Option<Rect> {
+        in_drop_area(point, monitors).then_some(())?;
+        let target = inspect_window(id, monitors).ok()?;
+        (target.visible && target.rect.contains(point)).then_some(target.rect)
     }
 }
 
@@ -162,16 +191,27 @@ mod tests {
     #[test]
     fn leaves_snap_edges_and_top_snap_layouts_to_windows_at_scaled_coordinates() {
         let bounds = Rect::new(-1920, 40, 1920, 1080);
+        let monitor = |x, scale| Monitor {
+            id: MonitorId(if x < 0 { 1 } else { 2 }),
+            name: "fixture".into(),
+            bounds: Rect::new(x, 0, 1920, 1120),
+            work_area: Rect::new(x, 40, 1920, 1080),
+            scale,
+        };
+        let monitors = [monitor(-1920, 1.5), monitor(0, 1.0)];
         for point in [
             Point::new(-1900, 540),
             Point::new(-1, 540),
             Point::new(-1100, 105),
             Point::new(-1100, 1100),
         ] {
-            assert!(!in_drop_area(point, bounds, 144));
+            assert!(!in_drop_area(point, &monitors));
         }
-        assert!(in_drop_area(Point::new(-1896, 112), bounds, 144));
-        assert!(in_drop_area(bounds.center(), bounds, 144));
+        assert!(in_drop_area(Point::new(-1896, 112), &monitors));
+        assert!(in_drop_area(bounds.center(), &monitors));
+        assert!(!in_drop_area(Point::new(-20, 540), &monitors));
+        assert!(in_drop_area(Point::new(20, 540), &monitors));
+        assert!(!in_drop_area(Point::new(1950, 540), &monitors));
     }
 
     #[test]
