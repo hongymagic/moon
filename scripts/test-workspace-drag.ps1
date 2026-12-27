@@ -19,7 +19,13 @@ function Test-WorkspaceDrag {
     }
     $source = [long]$tiles[1].id
     $target = [long]$tiles[2].id
-    if (!(Try-Set-MoonTestForeground $source $helper.Id)) {
+    # Pass 1 to testwin's activation message to disable its fallback click.
+    # A refusal must end this check before any pointer movement or button input.
+    $granted = [MoonTestForeground]::Request($source, $helper.Id, 0x8060, 1)
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ($granted -and [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $source -and
+        [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+    if (!$granted -or [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $source) {
         $reason = 'Windows did not grant foreground activation to the owned drag source.'
         if (!$AllowBackgroundDesktop) { throw $reason }
         $results.Add([pscustomobject]@{name=$check;skipped=$true;reason=$reason})
@@ -27,7 +33,8 @@ function Test-WorkspaceDrag {
         return
     }
     Wait-Until -Description 'owned drag source receives logical focus' -Condition {
-        (Invoke-Moon query world).focused -eq $source
+        [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -eq $source -and
+            (Invoke-Moon query world).focused -eq $source
     }
     if (!('MoonWorkspaceDrag' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -95,6 +102,8 @@ public static class MoonWorkspaceDrag {
     $before = @($tiles | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
     $from = $original[$source]
     $to = $original[$target]
+    $centerX = [int](($to.Left+$to.Right)/2)
+    $centerY = [int](($to.Top+$to.Bottom)/2)
     $dpi = [MoonWorkspaceDrag]::GetDpiForWindow([IntPtr]$source) / 96.0
     $x = $from.Left + [int][Math]::Min(56 * $dpi, ($from.Right - $from.Left) / 4)
     $y = $from.Top + [int](15 * $dpi)
@@ -111,7 +120,7 @@ public static class MoonWorkspaceDrag {
         try {
             Start-Sleep -Milliseconds 80
             # First cross the system drag threshold, then wait until the move loop is observable.
-            [MoonWorkspaceDrag]::Move(($x + 8), ($y + 8))
+            [MoonWorkspaceDrag]::Move(($x + 10), ($y + 10))
             Wait-Until -Seconds 4 -Description 'testwin enters its native move loop' -Condition {
                 [MoonWorkspaceDrag]::Moving($source)
             }
@@ -119,7 +128,9 @@ public static class MoonWorkspaceDrag {
             Assert-HelperIdentity $target
             if ([MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $source -or
                 ![MoonWorkspaceDrag]::Moving($source)) { throw 'The owned source lost its native move loop.' }
-            [MoonWorkspaceDrag]::Move([int](($to.Left+$to.Right)/2), [int](($to.Top+$to.Bottom)/2))
+            [MoonWorkspaceDrag]::Move(($centerX - 8), $centerY)
+            Start-Sleep -Milliseconds 80
+            [MoonWorkspaceDrag]::Move($centerX, $centerY)
             Wait-Until -Seconds 5 -Description 'daemon-owned outline exactly covers the destination before release' -Condition {
                 $outline = [MoonWorkspaceDrag]::FindWindow('moon.drop-preview', $null)
                 $outline -ne [IntPtr]::Zero -and [MoonIntegrationNative]::Owner($outline.ToInt64()) -eq $ownedDaemon -and
