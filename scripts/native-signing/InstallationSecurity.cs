@@ -1,11 +1,15 @@
+using Microsoft.Win32;
 using System;
 using System.IO;
 using System.Security.AccessControl;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 
 // Shared by the setup and update helpers. All machine writes target this protected directory.
 internal static class InstallationSecurity
 {
+    internal const string RegistryPath = @"SOFTWARE\MoonWM\LocalSigning";
+    internal const string SubjectPrefix = "CN=Moon UIAccess ";
     static readonly string ProgramFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
     internal static readonly string InstallDirectory = Path.Combine(ProgramFiles, "Moon");
 
@@ -55,5 +59,41 @@ internal static class InstallationSecurity
         // Enumerating the directory entry also detects dangling reparse points.
         foreach (var item in new DirectoryInfo(ProgramFiles).EnumerateFileSystemInfos("Moon"))
             CheckTree(item);
+    }
+
+    internal static void RemoveReceipt(RegistryKey receipts, X509Store roots, string name)
+    {
+        var bytes = receipts.GetValue(name) as byte[];
+        if (bytes == null) throw new InvalidDataException("Unreadable Moon signing receipt.");
+        using (var cert = new X509Certificate2(bytes))
+        {
+            if (cert.Thumbprint != name || !cert.Subject.StartsWith(SubjectPrefix, StringComparison.Ordinal))
+                throw new InvalidDataException("Mismatched Moon signing receipt.");
+            roots.Remove(cert);
+        }
+        receipts.DeleteValue(name);
+        receipts.Flush();
+    }
+
+    // Once a live update is accepted or reverted, retain only the signer of
+    // the active daemon. Only certificates with a matching Moon receipt qualify.
+    internal static void RetirePreviousSigners()
+    {
+        using (var receipts = Registry.LocalMachine.OpenSubKey(RegistryPath, true))
+        {
+            if (receipts == null) return;
+            string keep;
+            using (var signer = new X509Certificate2(X509Certificate.CreateFromSignedFile(Path.Combine(InstallDirectory, "moon.exe"))))
+                keep = signer.Thumbprint;
+            using (var roots = new X509Store(StoreName.Root, StoreLocation.LocalMachine))
+            {
+                roots.Open(OpenFlags.ReadWrite | OpenFlags.OpenExistingOnly);
+                foreach (string name in receipts.GetValueNames())
+                    if (name != "Pending" && name != keep) RemoveReceipt(receipts, roots, name);
+            }
+            receipts.DeleteValue("Pending", false);
+            if (receipts.ValueCount != 0) return;
+        }
+        Registry.LocalMachine.DeleteSubKey(RegistryPath, false);
     }
 }

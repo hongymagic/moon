@@ -13,8 +13,6 @@ using System.Security.Principal;
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 internal static class MoonTrust
 {
-    const string RegistryPath = @"SOFTWARE\MoonWM\LocalSigning";
-    const string SubjectPrefix = "CN=Moon UIAccess ";
     const string CodeSigning = "1.3.6.1.5.5.7.3.3";
     [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool WTSQuerySessionInformation(IntPtr server, int session, int info, out IntPtr value, out int bytes);
@@ -179,26 +177,12 @@ internal static class MoonTrust
 
     internal static X509Certificate2 CreateSigner(RSA key)
     {
-        var request = new CertificateRequest(SubjectPrefix + Guid.NewGuid().ToString("N"), key,
+        var request = new CertificateRequest(InstallationSecurity.SubjectPrefix + Guid.NewGuid().ToString("N"), key,
             HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
         request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid(CodeSigning) }, true));
         return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddYears(3));
-    }
-
-    static void RemoveReceipt(RegistryKey receipts, X509Store roots, string name)
-    {
-        var bytes = receipts.GetValue(name) as byte[];
-        if (bytes == null) throw new InvalidDataException("Unreadable Moon signing receipt.");
-        using (var cert = new X509Certificate2(bytes))
-        {
-            if (cert.Thumbprint != name || !cert.Subject.StartsWith(SubjectPrefix, StringComparison.Ordinal))
-                throw new InvalidDataException("Mismatched Moon signing receipt.");
-            roots.Remove(cert);
-        }
-        receipts.DeleteValue(name);
-        receipts.Flush();
     }
 
     static void Stage(RegistryKey receipts, X509Store roots)
@@ -230,7 +214,7 @@ internal static class MoonTrust
             }
             catch
             {
-                RemoveReceipt(receipts, roots, leaf.Thumbprint);
+                InstallationSecurity.RemoveReceipt(receipts, roots, leaf.Thumbprint);
                 receipts.DeleteValue("Pending", false);
                 throw;
             }
@@ -246,6 +230,13 @@ internal static class MoonTrust
             return;
         }
         if (operation == "check") { InstallationSecurity.CheckInstallationPath(); return; }
+        if (operation == "check-removal") { CheckSessionJournal(); return; }
+        if (operation == "commit-live")
+        {
+            // The previous signer must remain trusted until the successor is accepted.
+            Verify(Path.Combine(InstallationSecurity.InstallDirectory, "moon.exe"));
+            return;
+        }
         if (operation == "verify-publisher")
         {
             Verify(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "moon.exe"));
@@ -271,8 +262,8 @@ internal static class MoonTrust
                 catch (CryptographicException) { if (operation == "commit") throw; }
             }
         }
-        using (var receipts = operation == "stage" ? Registry.LocalMachine.CreateSubKey(RegistryPath)
-                                                    : Registry.LocalMachine.OpenSubKey(RegistryPath, true))
+        using (var receipts = operation == "stage" ? Registry.LocalMachine.CreateSubKey(InstallationSecurity.RegistryPath)
+                                                    : Registry.LocalMachine.OpenSubKey(InstallationSecurity.RegistryPath, true))
         {
             if (receipts == null) return;
             using (var roots = new X509Store(StoreName.Root, StoreLocation.LocalMachine))
@@ -283,14 +274,14 @@ internal static class MoonTrust
                 {
                     bool pendingOnly = operation == "stage" || operation == "rollback";
                     if (name == "Pending" || name == keep || (pendingOnly && name != pending)) continue;
-                    RemoveReceipt(receipts, roots, name);
+                    InstallationSecurity.RemoveReceipt(receipts, roots, name);
                 }
                 receipts.DeleteValue("Pending", false);
                 if (operation == "stage") { Stage(receipts, roots); return; }
                 if (receipts.ValueCount != 0) return;
             }
         }
-        Registry.LocalMachine.DeleteSubKey(RegistryPath, false);
+        Registry.LocalMachine.DeleteSubKey(InstallationSecurity.RegistryPath, false);
     }
 
     private static int Main(string[] args)
