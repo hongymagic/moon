@@ -54,6 +54,8 @@ internal static class UpdateBuild
 
     static void Test(string directory, string modulus)
     {
+        Require(System.Net.ServicePointManager.SecurityProtocol == System.Net.SecurityProtocolType.SystemDefault,
+            "Moon must use the OS TLS policy for GitHub releases.");
         Modulus = modulus;
         byte[] envelope = File.ReadAllBytes(Path.Combine(directory, "moon-update-v1.json"));
         var release = UpdateFeed.Verify(envelope, DateTime.UtcNow);

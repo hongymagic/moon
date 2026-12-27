@@ -3,6 +3,10 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 
+// Windows 11 includes .NET Framework 4.8 or later. An unversioned csc
+// executable otherwise defaults to the legacy SSL 3.0 / TLS 1.0 policy.
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
+
 internal static class UpdateTransport
 {
     internal static void Download(string source, Stream output, long limit)
