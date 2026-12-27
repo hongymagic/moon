@@ -7,7 +7,7 @@ $work = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('
 try {
     $compiler = Join-Path ([Environment]::GetFolderPath('Windows')) 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     $probe = Join-Path $work.FullName 'FeedTests.exe'
-    & $compiler /nologo /warnaserror+ /optimize+ /platform:anycpu /target:exe /reference:System.Runtime.Serialization.dll "/out:$probe" (Join-Path $PSScriptRoot 'update\Feed.cs') (Join-Path $PSScriptRoot 'update\FeedTests.cs')
+    & $compiler /nologo /warnaserror+ /optimize+ /platform:anycpu /target:exe /reference:System.Runtime.Serialization.dll "/out:$probe" (Join-Path $PSScriptRoot 'update\Feed.cs') (Join-Path $PSScriptRoot 'update\Transport.cs') (Join-Path $PSScriptRoot 'update\FeedTests.cs')
     if ($LASTEXITCODE) { throw "Update verifier test compilation failed ($LASTEXITCODE)." }
 
     $generate = @'
@@ -41,6 +41,7 @@ console.log(JSON.stringify({
     [IO.File]::WriteAllBytes((Join-Path $work.FullName 'payload.json'), [Convert]::FromBase64String($feed.payload))
     & $probe $work.FullName $pair.modulus
     if ($LASTEXITCODE) { throw "Update verification checks failed ($LASTEXITCODE)." }
+    & (Join-Path $PSScriptRoot 'ci\test-update-signing.ps1') -Directory $work.FullName -Compiler $compiler -Fixture $pair
 } finally {
     $work.Delete($true)
 }
