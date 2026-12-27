@@ -392,6 +392,14 @@ fn bar_targets(bar: &BarScene) -> Vec<BarTarget> {
     targets
 }
 
+#[derive(Default, PartialEq)]
+enum PreviewHover {
+    #[default]
+    Idle,
+    Waiting,
+    Ready,
+}
+
 #[derive(Default)]
 struct WindowData {
     hit_regions: Vec<(Rect, String)>,
@@ -404,7 +412,7 @@ struct WindowData {
     tray: bool,
     hovered: Option<Rect>,
     workspace_previews: bool,
-    preview_ready: bool,
+    preview: PreviewHover,
     pressed: Option<(Rect, String)>,
     interaction_dirty: bool,
     preferences_dirty: bool,
@@ -423,7 +431,7 @@ impl WindowData {
     }
 
     fn press(&mut self, point: Point) {
-        self.preview_ready = false;
+        self.preview = PreviewHover::Idle;
         self.pressed = self.hit_regions.iter().find(|(rect, _)| rect.contains(point)).cloned();
     }
     fn release(&mut self, point: Point) -> Option<String> {
@@ -569,7 +577,7 @@ unsafe extern "system" fn window_proc(
             match message {
                 WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_DPICHANGED => {
                     let mut data = state.borrow_mut();
-                    data.preview_ready = false;
+                    data.preview = PreviewHover::Idle;
                     data.preferences_dirty = true;
                     data.interaction_dirty = true;
                 }
@@ -585,10 +593,14 @@ unsafe extern "system" fn window_proc(
                         let changed = hovered != data.hovered;
                         if changed {
                             data.hovered = hovered;
-                            data.preview_ready = false;
+                            data.preview = if data.hovered_workspace().is_some() {
+                                PreviewHover::Waiting
+                            } else {
+                                PreviewHover::Idle
+                            };
                             data.interaction_dirty = true;
                         }
-                        changed && data.hovered_workspace().is_some()
+                        changed && data.preview == PreviewHover::Waiting
                     };
                     let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -599,14 +611,19 @@ unsafe extern "system" fn window_proc(
                 }
                 WM_MOUSEHOVER if is_appbar => {
                     let mut data = state.borrow_mut();
-                    data.preview_ready = data
-                        .hovered_workspace()
-                        .is_some_and(|(rect, _)| rect.contains(mouse_point(lparam)));
+                    // A queued hover can outlive a click, a settings change or a bar hide.
+                    if data.preview == PreviewHover::Waiting
+                        && data
+                            .hovered_workspace()
+                            .is_some_and(|(rect, _)| rect.contains(mouse_point(lparam)))
+                    {
+                        data.preview = PreviewHover::Ready;
+                    }
                 }
                 WM_MOUSELEAVE if is_appbar => {
                     let mut data = state.borrow_mut();
                     data.hovered = None;
-                    data.preview_ready = false;
+                    data.preview = PreviewHover::Idle;
                     data.interaction_dirty = true;
                 }
                 WM_SETCURSOR if is_appbar => {
@@ -1343,7 +1360,7 @@ impl Canvas {
                 let mut data = self.data.borrow_mut();
                 data.hit_regions.clear();
                 data.hovered = None;
-                data.preview_ready = false;
+                data.preview = PreviewHover::Idle;
                 data.pressed = None;
             }
             let resized = self.rect.width != rect.width || self.rect.height != rect.height;
@@ -1513,7 +1530,7 @@ impl Canvas {
                 let mut data = self.data.borrow_mut();
                 data.workspace_previews = workspace_previews;
                 if !workspace_previews {
-                    data.preview_ready = false;
+                    data.preview = PreviewHover::Idle;
                 }
                 data.hit_regions = targets
                     .iter()
@@ -2167,7 +2184,7 @@ impl Surfaces {
                         !data.hit_regions.iter().any(|(rect, _)| *rect == hover)
                     }) {
                         data.hovered = None;
-                        data.preview_ready = false;
+                        data.preview = PreviewHover::Idle;
                     }
                     (data.hovered, data.pressed.is_some())
                 };

@@ -41,7 +41,7 @@ impl WindowData {
         monitor: MonitorId,
         bar: Rect,
     ) -> Option<Request> {
-        if !self.preview_ready || world.paused || world.presenting_on(monitor) {
+        if self.preview != PreviewHover::Ready || world.paused || world.presenting_on(monitor) {
             return None;
         }
         let (rect, command) = self.hovered_workspace()?;
@@ -317,6 +317,17 @@ pub(crate) fn check_workspace_hover(world: &World) -> Result<()> {
         assert!(state.borrow_mut().release(Point::new(12, 15)).is_some());
         send(WM_MOUSELEAVE, 0);
         assert!(request().is_none());
+        // A click can finish while a hover notification is already queued.
+        send(WM_MOUSEMOVE, 12);
+        state.borrow_mut().press(Point::new(12, 15));
+        assert_eq!(state.borrow_mut().release(Point::new(12, 15)).as_deref(), Some("workspace 1"));
+        send(WM_MOUSEHOVER, 12);
+        assert!(request().is_none(), "queued hover reopened the clicked workspace");
+        send(WM_MOUSELEAVE, 0);
+        send(WM_MOUSEMOVE, 12);
+        send(WM_MOUSEHOVER, 12);
+        assert!(request().is_some());
+        send(WM_MOUSELEAVE, 0);
         state.borrow_mut().workspace_previews = false;
         send(WM_MOUSEMOVE, 12);
         send(WM_MOUSEHOVER, 12);
