@@ -696,9 +696,9 @@ pub fn shell_execute(file: &str, arguments: &str) -> Result<()> {
     shell_execute_desktop(BSTR::from(file), VARIANT::from(arguments), || true)
 }
 
-/// Run on the workspace launch worker. Recheck the input desktop and the
-/// reservation after potentially slow file operations and COM setup.
-pub fn open_workspace_app(file: &str, active: impl Fn() -> bool) -> bool {
+/// Verify the resolved DOS path before constructing any Explorer COM objects.
+/// A reservation can expire while Windows resolves a reparse point.
+fn workspace_executable(file: &str, active: &impl Fn() -> bool) -> Option<BSTR> {
     use windows::Win32::{
         Storage::FileSystem::GetDriveTypeW,
         System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
@@ -714,19 +714,63 @@ pub fn open_workspace_app(file: &str, active: impl Fn() -> bool) -> bool {
         )
     }
     if !active() || !local(file) {
-        return false;
+        return None;
     }
-    let Ok(resolved) = Path::new(file).canonicalize() else { return false };
-    let Some(name) = resolved.to_str() else { return false };
+    let resolved = Path::new(file).canonicalize().ok()?;
+    let name = resolved.to_str()?;
     let name = name.strip_prefix(r"\\?\").unwrap_or(name);
     if !local(name)
         || !resolved.is_file()
         || moon_core::config::launch_process(name) != moon_core::config::launch_process(file)
+        || !active()
     {
-        return false;
+        return None;
     }
+    Some(BSTR::from(name))
+}
+
+/// Run on the workspace launch worker. Check the ticket again after apartment
+/// initialization and immediately before dispatch through the desktop shell.
+pub fn open_workspace_app(file: &str, active: impl Fn() -> bool) -> bool {
+    let Some(name) = workspace_executable(file, &active) else { return false };
     let Ok(_apartment) = crate::platform::Apartment::new() else { return false };
-    active() && shell_execute_desktop(BSTR::from(name), VARIANT::from(""), active).is_ok()
+    active() && shell_execute_desktop(name, VARIANT::from(""), active).is_ok()
+}
+
+#[cfg(test)]
+mod workspace_launch_tests {
+    use super::*;
+    use std::{
+        cell::Cell,
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn local_executable_resolution_checks_file_kind_and_cancellation_without_dispatch() {
+        // File lookup only. Nothing in this fixture starts Explorer or an executable.
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("moon launch {}-{unique}.exe", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("Test 窓.EXE");
+        let file = path.to_str().unwrap();
+        let missing = workspace_executable(file, &|| true);
+        fs::write(&path, b"fixture").unwrap();
+        let directory_result = workspace_executable(directory.to_str().unwrap(), &|| true);
+        let valid = workspace_executable(file, &|| true);
+        let cancelled = workspace_executable(file, &|| false);
+        let first = Cell::new(true);
+        let expired = workspace_executable(file, &|| first.replace(false));
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&directory).unwrap();
+
+        assert!(missing.is_none() && directory_result.is_none());
+        assert!(cancelled.is_none() && expired.is_none());
+        let resolved = String::from_utf16(&valid.unwrap()).unwrap();
+        assert!(moon_core::config::validate_launch_path(&resolved).is_ok());
+        assert_eq!(moon_core::config::launch_process(&resolved), "test 窓");
+    }
 }
 
 pub fn shell_execute_args(file: &Path, arguments: &[std::ffi::OsString]) -> std::io::Result<()> {
