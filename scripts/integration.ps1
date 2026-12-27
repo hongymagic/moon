@@ -6,6 +6,7 @@ param(
     [string]$TestwinPath = (Join-Path $env:LOCALAPPDATA 'moon-dev\testwin.exe'),
     [string]$ReportPath = (Join-Path $env:LOCALAPPDATA 'moon-dev\integration-results.json'),
     [string]$LiveUpdateVersion,
+    [string]$ProtectedCompanion,
     [switch]$GuardOnly,
     [switch]$StartupAssignmentOnly,
     [switch]$BindingEffectsOnly,
@@ -17,6 +18,12 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'test-window-foreground.ps1')
 if (@($GuardOnly,$StartupAssignmentOnly,$BindingEffectsOnly,$WorkspaceToolsOnly,$MixedDpiOnly,$LiveUpdateVersion | Where-Object { $_ }).Count -gt 1) { throw 'Choose only one focused integration mode.' }
+if ($ProtectedCompanion) {
+    . (Join-Path $PSScriptRoot 'ci/require-hosted-desktop.ps1')
+    if (!$LiveUpdateVersion -or $ProtectedCompanion -ine (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Moon\moon.exe')) {
+        throw 'A protected handoff requires the installed UIAccess companion.'
+    }
+}
 if ($MixedDpiOnly) {
     . (Join-Path $PSScriptRoot 'ci/require-hosted-desktop.ps1')
     if ($AllowBackgroundDesktop) { throw 'Mixed-DPI tests require a foreground desktop.' }
@@ -522,12 +529,28 @@ try {
     }
     $startOptions = @('start','--background','--only','testwin','--no-hook','--config',$configFile)
     if ($WorkspaceToolsOnly -or $MixedDpiOnly) { $startOptions += '--surfaces' }
-    $background = Invoke-Moon -TimeoutSeconds 20 @startOptions
-    $ownedDaemon = [int]$background.process_id
-    $daemon = [Diagnostics.Process]::GetProcessById($ownedDaemon)
-    if (!$background.ready -or $daemon.HasExited) { throw 'Background launcher returned before its daemon was ready' }
-    [IO.File]::WriteAllText((Join-Path $testDirectory 'background-start.json'), ($background | ConvertTo-Json), $utf8)
-    Record-Pass 'background launcher exits with a ready independent daemon'
+    if ($ProtectedCompanion) {
+        # UIAccess starts through the shell broker. A separate ordinary Moon
+        # CLI queries the verified Program Files server through the public pipe.
+        $launch = [Diagnostics.ProcessStartInfo]::new($ProtectedCompanion)
+        $launch.UseShellExecute = $true
+        $launch.WindowStyle = 'Hidden'
+        $launch.Arguments = 'start --only testwin --no-hook --config "' + $configFile + '"'
+        $daemon = [Diagnostics.Process]::Start($launch)
+        $ownedDaemon = $daemon.Id
+        Wait-Until -Seconds 20 -Description 'brokered UIAccess owner is ready' -Condition {
+            $stats = Invoke-Moon query stats
+            $stats.process_id -eq $ownedDaemon -and $stats.token.ui_access
+        }
+        Record-Pass 'brokered UIAccess daemon owns the desktop fixture'
+    } else {
+        $background = Invoke-Moon -TimeoutSeconds 20 @startOptions
+        $ownedDaemon = [int]$background.process_id
+        $daemon = [Diagnostics.Process]::GetProcessById($ownedDaemon)
+        if (!$background.ready -or $daemon.HasExited) { throw 'Background launcher returned before its daemon was ready' }
+        [IO.File]::WriteAllText((Join-Path $testDirectory 'background-start.json'), ($background | ConvertTo-Json), $utf8)
+        Record-Pass 'background launcher exits with a ready independent daemon'
+    }
     Wait-Until -Description 'daemon adopts four test windows' -Condition { (Invoke-Moon query stats).managed_windows -eq 4 }
     if ($LiveUpdateVersion) {
         $null = Invoke-Moon -Words @('move-to-workspace','2','--follow')
@@ -540,14 +563,14 @@ try {
         if ($oldOwner -ne $ownedDaemon -or (Invoke-Moon query stats).version -eq $LiveUpdateVersion) {
             throw 'Unexpected original daemon identity.'
         }
-        $task = 'MoonWM.Update.' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $task = if ($ProtectedCompanion) { 'MoonWM.Update.Machine' } else { 'MoonWM.Update.' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
         Start-ScheduledTask -TaskName $task
         Wait-Until -Seconds 120 -Description 'newly installed release adopts all four windows' -Condition {
             $record = Read-Recovery
             if ($record.owner -eq $oldOwner) { return $false }
             $script:ownedDaemon = $record.owner
             $stats = Invoke-Moon query stats
-            $stats.version -ceq $LiveUpdateVersion -and $stats.managed_windows -eq 4 -and $stats.config_path -eq $configFile
+            $stats.token.ui_access -eq [bool]$ProtectedCompanion -and $stats.version -ceq $LiveUpdateVersion -and $stats.managed_windows -eq 4 -and $stats.config_path -eq $configFile
         }
         $after = State-Signature
         [IO.File]::WriteAllText((Join-Path $testDirectory 'after-update.json'), $after, $utf8)
@@ -893,7 +916,8 @@ try {
     throw $failure
 } finally {
     $cleanupDaemon = if ($ownedDaemon) { Get-Process -Id $ownedDaemon -ErrorAction SilentlyContinue }
-    if ($cleanupDaemon -and [string]::Equals($cleanupDaemon.Path, $MoonPath, [StringComparison]::OrdinalIgnoreCase)) {
+    $ownerPath = if ($ProtectedCompanion) { $ProtectedCompanion } else { $MoonPath }
+    if ($cleanupDaemon -and [string]::Equals($cleanupDaemon.Path, $ownerPath, [StringComparison]::OrdinalIgnoreCase)) {
         try {
             try { $null = Invoke-Moon exit } catch { Write-Warning $_.Exception.Message }
             if (!$cleanupDaemon.WaitForExit(5000)) {

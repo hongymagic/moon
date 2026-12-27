@@ -106,20 +106,10 @@ fn registered_update() -> Option<(&'static str, String)> {
 }
 
 /// Only the installed daemon can initiate a handoff. The version is data, never
-/// part of a path or command. Settings may have an unsaved local draft.
+/// part of a path or command. Open Settings windows keep their own drafts.
 pub fn pending_update(running_version: &str) -> Option<String> {
     let (_, version) = registered_update()?;
-    if version == running_version {
-        return None;
-    }
-    let session = crate::runtime::session_id().ok()?;
-    if crate::platform::running_processes().ok()?.into_iter().any(|(pid, name)| {
-        name.eq_ignore_ascii_case("moon-settings.exe")
-            && crate::platform::process_session(pid).ok() == Some(session)
-    }) {
-        return None;
-    }
-    Some(version)
+    (version != running_version).then_some(version)
 }
 
 fn report_health(version: &str, result: &str) -> Result<(), String> {

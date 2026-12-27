@@ -7,6 +7,7 @@ param(
     [Parameter(Mandatory,ParameterSetName='Desktop')][string]$TestWindow,
     [Parameter(Mandatory,ParameterSetName='Offline')][string]$FixtureBuildRoot,
     [Parameter(Mandatory,ParameterSetName='Offline')][switch]$PackageOnly,
+    [switch]$Protected,
     [Parameter(Mandatory)][string]$Compiler,
     [Parameter(Mandatory)][string]$RustLibraryNotices,
     [Parameter(Mandatory)][string]$Target
@@ -17,11 +18,15 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'package-target.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 $arch = (Get-MoonPackageTarget $Target).arch
-$registration = 'HKCU:\Software\MoonWM\UserInstall'
-$task = 'MoonWM.Update.' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$scope = if ($Protected) { 'Machine' } else { 'User' }
+$editionName = if ($Protected) { 'uiaccess' } else { 'user-setup' }
+$registration = if ($Protected) { 'HKLM:\Software\MoonWM\MachineInstall' } else { 'HKCU:\Software\MoonWM\UserInstall' }
+$task = if ($Protected) { 'MoonWM.Update.Machine' } else { 'MoonWM.Update.' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+$programFiles = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Moon'
 if (!$PackageOnly) {
     . (Join-Path $PSScriptRoot 'ci/require-hosted-desktop.ps1')
-    if ((Test-Path -LiteralPath $registration) -or (Test-Path -LiteralPath 'HKLM:\Software\MoonWM\MachineInstall') -or
+    if ((Test-Path -LiteralPath 'HKCU:\Software\MoonWM\UserInstall') -or (Test-Path -LiteralPath 'HKLM:\Software\MoonWM\MachineInstall') -or
+        ($Protected -and (!(Test-MoonAdministrator) -or (Test-Path -LiteralPath $programFiles))) -or
         (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) {
         throw 'Live update checks require an unoccupied disposable desktop.'
     }
@@ -44,10 +49,11 @@ function New-Fixture([string]$Version, [string]$Sequence, [string]$Commit, [stri
         $Binary = Join-Path $FixtureBuildRoot "$Version\moon.exe"
         $SettingsBinary = Join-Path $FixtureBuildRoot "$Version\moon-settings.exe"
     } else {
-        cargo build --locked --release --target $Target -p moon -p moon-settings
+        $features = if ($Protected) { @('--features','moon/uiaccess') }
+        cargo build --locked --release --target $Target -p moon -p moon-settings @features
         if ($LASTEXITCODE) { throw "Fixture build failed ($LASTEXITCODE)." }
     }
-    $package = & (Join-Path $source 'scripts\build-user-setup.ps1') -Compiler $Compiler -Target $Target -Binary $Binary -SettingsBinary $SettingsBinary -RustLibraryNotices $RustLibraryNotices -OutputDirectory $Destination -Version $Version
+    $package = & (Join-Path $source 'scripts\build-user-setup.ps1') -Compiler $Compiler -Target $Target -Binary $Binary -SettingsBinary $SettingsBinary -RustLibraryNotices $RustLibraryNotices -OutputDirectory $Destination -Version $Version -Protected:$Protected
     if ((Get-Item -LiteralPath $package.installer).VersionInfo.ProductVersion.TrimEnd() -cne $Version) {
         throw 'Unexpected setup version.'
     }
@@ -58,7 +64,7 @@ $original = @($env:MOON_RELEASE_VERSION,$env:MOON_UPDATE_SEQUENCE,$env:MOON_UPDA
 $work = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('Moon update QA ' + [guid]::NewGuid().ToString('N'))))
 $source = Join-Path $work.FullName 'source'
 $feed = Join-Path $work.FullName 'feed'
-$install = Join-Path $work.FullName 'Moon'
+$install = if ($Protected) { $programFiles } else { Join-Path $work.FullName 'Moon' }
 $uninstaller = Join-Path $install 'unins000.exe'
 $targetVersion = '2026.01.02-0'
 $key = [Security.Cryptography.RSA]::Create(3072)
@@ -76,13 +82,17 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ci\FixtureTransport.cs') -Destination (Join-Path $source 'scripts\update\Transport.cs') -Force
     $publicKey = Join-Path $source 'scripts\update-public.pem'
     [IO.File]::WriteAllText($publicKey, $key.ExportSubjectPublicKeyInfoPem())
+    if (!$PackageOnly -and $Protected) {
+        $client = Join-Path $work.FullName 'moon.exe'
+        Copy-Item -LiteralPath $Binary -Destination $client
+    }
     $initial = New-Fixture '2026.01.01-0' '1' ('a'*40) $work.FullName
     $next = New-Fixture $targetVersion '2' ('b'*40) $feed
     # The publisher requires the complete release matrix. Only the native user
     # installer may be selected. Selecting a sentinel can never pass verification.
     foreach ($cpu in 'x64','arm64') {
         foreach ($edition in 'user-setup','uiaccess') {
-            if ($cpu -eq $arch -and $edition -eq 'user-setup') { continue }
+            if ($cpu -eq $arch -and $edition -eq $editionName) { continue }
             [IO.File]::WriteAllText((Join-Path $feed "moon-$targetVersion-windows-$cpu-$edition.exe"), 'unavailable')
         }
     }
@@ -92,21 +102,27 @@ try {
         if ($LASTEXITCODE) { throw "Fixture feed signing failed ($LASTEXITCODE)." }
     } finally { $env:MOON_UPDATE_SIGNING_KEY = $null }
     $metadata = Join-Path $feed 'moon-update-v1.json'
-    Write-Host "Built and signed two-version $arch update fixture."
+    Write-Host "Built and signed two-version $arch $scope update fixture."
     if ($PackageOnly) { return }
 
     Invoke-FixtureSetup $initial @("/DIR=$install")
     $definition = Get-ScheduledTask -TaskName $task
+    $runLevel = if ($Protected) { 'Highest' } else { 'Limited' }
     if ($definition.Actions.Execute -ine (Join-Path $install 'MoonUpdate.exe') -or $definition.Actions.Arguments -cne 'check' -or
-        $definition.Principal.RunLevel -ne 'Limited' -or $definition.Triggers.Repetition.Interval -ne 'PT15M') {
-        throw 'Incorrect per-user update task.'
+        $definition.Principal.RunLevel -ne $runLevel -or $definition.Triggers.Repetition.Interval -ne 'PT15M') {
+        throw 'Incorrect update task.'
     }
     $offline = [IO.Directory]::CreateDirectory((Join-Path $install '.feed'))
     Copy-Item -LiteralPath $next,$metadata -Destination $offline.FullName
-    $report = Join-Path $root 'target\live-update-results.json'
-    & (Join-Path $PSScriptRoot 'integration.ps1') -MoonPath (Join-Path $install 'moon.exe') -TestwinPath $TestWindow -LiveUpdateVersion $targetVersion -ReportPath $report
+    $daemon = Join-Path $install 'moon.exe'
+    $parameters = @{ MoonPath=$daemon; ReportPath=(Join-Path $root 'target\live-update-results.json') }
+    if ($Protected) {
+        $parameters = @{ MoonPath=$client; ProtectedCompanion=$daemon; ReportPath=(Join-Path $root 'target\live-update-machine-results.json') }
+        $firstSigner = (Get-AuthenticodeSignature -LiteralPath $daemon).SignerCertificate.Thumbprint
+    }
+    & (Join-Path $PSScriptRoot 'integration.ps1') @parameters -TestwinPath $TestWindow -LiveUpdateVersion $targetVersion
 
-    $health = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\MoonWM\UpdateHealth' -Name User
+    $health = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\MoonWM\UpdateHealth' -Name $scope
     if ($health -cne ($targetVersion + ':confirmed')) { throw 'The replacement daemon did not report a healthy startup.' }
     Start-ScheduledTask -TaskName $task
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
@@ -120,6 +136,12 @@ try {
             throw "Incorrect version after updating $name."
         }
     }
+    if ($Protected) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $daemon
+        if ($signature.Status -ne 'Valid' -or (Test-Path -LiteralPath "Cert:\LocalMachine\Root\$firstSigner")) {
+            throw 'The previous signer was retained or the replacement UIAccess signature is invalid.'
+        }
+    }
     $offline.Delete($true)
     Invoke-FixtureSetup $uninstaller @()
     if ((Test-Path -LiteralPath $registration) -or (Test-Path -LiteralPath $install) -or
@@ -129,6 +151,6 @@ try {
 } finally {
     $key.Dispose()
     $env:MOON_RELEASE_VERSION,$env:MOON_UPDATE_SEQUENCE,$env:MOON_UPDATE_COMMIT = $original
-    if (!$PackageOnly -and (Test-Path -LiteralPath $uninstaller)) { Invoke-FixtureSetup $uninstaller @() }
+    if ($PSCmdlet.ParameterSetName -eq 'Desktop' -and (Test-Path -LiteralPath $uninstaller)) { Invoke-FixtureSetup $uninstaller @() }
     $work.Delete($true)
 }
