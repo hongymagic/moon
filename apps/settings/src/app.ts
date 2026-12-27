@@ -687,6 +687,7 @@ let nextField = 0;
 type FieldOptions = {
   type?: "text" | "number" | "checkbox" | "color";
   min?: number;
+  minWhenEnabled?: number;
   max?: number;
   step?: "any";
   choices?: string[];
@@ -736,14 +737,25 @@ function field(
   }
   if (!(input instanceof HTMLInputElement && input.type === "checkbox"))
     input.value = value === null ? "" : String(value);
+  const validateRange = () => {
+    if (!(input instanceof HTMLInputElement) || !options.minWhenEnabled) return;
+    const width = input.valueAsNumber;
+    input.setCustomValidity(
+      width > 0 && width < options.minWhenEnabled
+        ? `Enter 0 for no limit or at least ${options.minWhenEnabled} logical pixels.`
+        : "",
+    );
+  };
   if (invalidFields.has(fieldKey)) {
     input.value = invalidFields.get(fieldKey)!;
+    validateRange();
     input.setAttribute("aria-invalid", "true");
     if (input instanceof HTMLInputElement)
       desc.textContent = input.validationMessage;
   }
   input.addEventListener("input", () => {
     rememberDraft();
+    validateRange();
     if (input instanceof HTMLInputElement && !input.checkValidity()) {
       invalidFields.set(JSON.stringify(path), input.value);
       input.setAttribute("aria-invalid", "true");
@@ -847,8 +859,14 @@ function readableChord(chord: string): string {
     .map((key) => names[key.toLowerCase()] ?? key.toUpperCase())
     .join(" + ");
 }
+const layoutActions = [
+  ["balance", "Balance splits on this workspace"],
+  ["focus next", "Focus the next window on this workspace"],
+  ["focus previous", "Focus the previous window on this workspace"],
+] as const;
 function describeCommand(command: string): string {
   const names: Record<string, string> = {
+    ...Object.fromEntries(layoutActions),
     "toggle-direction": "Change the next split direction",
     "toggle-floating": "Switch between floating and tiled",
     "toggle-fullscreen": "Toggle fullscreen",
@@ -2925,6 +2943,13 @@ function renderGeneral(): void {
     ["gaps", "outer"],
     { type: "number", min: 0, max: 512 },
   );
+  field(
+    space,
+    "Maximum width for a single tile",
+    "Center a lone tile with a width limit of 320–16,384 logical pixels. Enter 0 to use the full available width.",
+    ["single-window-max-width"],
+    { type: "number", min: 0, minWhenEnabled: 320, max: 16384 },
+  );
   const note = el("div", "notice");
   note.append(
     el("strong", "", "Always a way back"),
@@ -3582,6 +3607,7 @@ const barActions = [
   ["settings", "Open Settings"],
   ["pause", "Pause or resume Moon"],
   ["toggle-direction", "Change split direction"],
+  ...layoutActions,
 ] as const;
 function renderBar(): void {
   content.append(
@@ -3940,14 +3966,42 @@ function renderShortcuts(): void {
       const panel = el("div", "card list-card");
       const fields = el("div", "fields");
       let chord = "";
-      let commands = "focus left";
+      const choices = [
+        ["focus left", "Focus the window on the left"],
+        ["focus right", "Focus the window on the right"],
+        ["focus up", "Focus the window above"],
+        ["focus down", "Focus the window below"],
+        ...layoutActions,
+        ["", "Custom commands"],
+      ] as const;
+      const commands = simple(
+        "Commands",
+        "focus left",
+        (value) => {
+          action.querySelector("select")!.value = choices.some(
+            ([command]) => command === value,
+          )
+            ? value
+            : "";
+        },
+        { wide: true, multiline: true },
+      );
+      const editor = commands.querySelector("textarea")!;
+      const action = selectControl(
+        "Shortcut action",
+        editor.value,
+        choices,
+        (value) => {
+          if (value) editor.value = value;
+          else editor.focus();
+        },
+      );
       fields.append(
         simple("Key chord", "", (v) => (chord = v), {
           placeholder: "alt+shift+x",
         }),
-        simple("Commands", commands, (v) => (commands = v), {
-          multiline: true,
-        }),
+        action,
+        commands,
       );
       panel.append(
         fields,
@@ -3962,7 +4016,7 @@ function renderShortcuts(): void {
               );
             stage(
               ["bindings", key],
-              commands
+              editor.value
                 .split("\n")
                 .map((s) => s.trim())
                 .filter(Boolean),
@@ -4587,7 +4641,11 @@ const searchIndex: [string, string, string][] = [
     "workspace carousel canvas animation sliding motion",
   ],
   ["General", "Focus & movement", "cursor pointer focus follows keyboard"],
-  ["General", "Window spacing", "gaps inner outer spacing"],
+  [
+    "General",
+    "Window spacing",
+    "gaps inner outer spacing single window tile maximum width ultrawide",
+  ],
   ["General", "Recovery", "emergency restore stop"],
   ["Appearance", "Theme", "light dark system colors"],
   [
@@ -4597,7 +4655,11 @@ const searchIndex: [string, string, string][] = [
   ],
   ["Appearance", "Window borders", "width radius gradient focused color"],
   ["Workspaces", "Workspaces", "name icon monitor order desktop"],
-  ["Shortcuts", "Keyboard shortcuts", "keys bindings commands hotkey"],
+  [
+    "Shortcuts",
+    "Keyboard shortcuts",
+    "keys bindings commands hotkey balance splits focus next previous cycle",
+  ],
   [
     "Rules",
     "App rules",

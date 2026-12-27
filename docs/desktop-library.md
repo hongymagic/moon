@@ -36,7 +36,7 @@ assignments, and custom palette entries not supplied by the theme.
 Open **Workspaces → Saved setups** and choose **Save this setup** to keep a named
 profile such as Desk, Laptop or Presentation. A profile contains workspace names
 and monitor assignments, monitor overrides, spacing, appearance, bar and border
-visibility, workspace motion, cursor jumping and focus-following preferences.
+visibility, maximum single-tile width, workspace motion, cursor jumping and focus-following preferences.
 It does not capture open apps, window titles, window positions, commands, hooks,
 rules, shortcuts, aliases, weather location or configuration file paths.
 

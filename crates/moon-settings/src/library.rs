@@ -99,6 +99,8 @@ struct Profile {
     workspaces: Vec<WorkspaceConfig>,
     monitors: Vec<MonitorConfig>,
     workspace_animation: bool,
+    #[serde(default)]
+    single_window_max_width: i32,
     cursor_jump: bool,
     focus_follows_cursor: bool,
 }
@@ -113,6 +115,7 @@ impl Profile {
             workspaces: config.workspaces.clone(),
             monitors: config.monitors.clone(),
             workspace_animation: config.workspace_animation,
+            single_window_max_width: config.single_window_max_width,
             cursor_jump: config.cursor_jump,
             focus_follows_cursor: config.focus_follows_cursor,
         }
@@ -410,6 +413,7 @@ fn edits(kind: Kind, values: Value, base: &Config) -> Result<Vec<Edit>, Settings
             merged.workspaces.clone_from(&profile.workspaces);
             merged.monitors.clone_from(&profile.monitors);
             merged.workspace_animation = profile.workspace_animation;
+            merged.single_window_max_width = profile.single_window_max_width;
             merged.cursor_jump = profile.cursor_jump;
             merged.focus_follows_cursor = profile.focus_follows_cursor;
             profile.appearance.append_edits(&mut out)?;
@@ -420,6 +424,7 @@ fn edits(kind: Kind, values: Value, base: &Config) -> Result<Vec<Edit>, Settings
             set(&mut out, &["workspaces"], &profile.workspaces)?;
             set(&mut out, &["monitors"], &profile.monitors)?;
             set(&mut out, &["workspace-animation"], &profile.workspace_animation)?;
+            set(&mut out, &["single-window-max-width"], &profile.single_window_max_width)?;
             set(&mut out, &["cursor-jump"], &profile.cursor_jump)?;
             set(&mut out, &["focus-follows-cursor"], &profile.focus_follows_cursor)?;
         }
@@ -701,6 +706,7 @@ mod tests {
         config.workspaces[0].name = "Writing".into();
         config.workspaces[0].monitor = Some("DISPLAY1".into());
         config.workspace_animation = false;
+        config.single_window_max_width = 1024;
         let saved = library.save(None, Kind::Profile, "Writing desk", &config, false).unwrap();
         assert!(saved.source.is_some());
         let json = library.export(Kind::Profile, "writing DESK").unwrap();
@@ -722,6 +728,7 @@ mod tests {
         assert_eq!(update.config.gaps.inner, 18);
         assert_eq!(update.config.workspaces[0].name, "Writing");
         assert!(!update.config.workspace_animation);
+        assert_eq!(update.config.single_window_max_width, 1024);
         assert_eq!(fs::read_to_string(fixture.config_path()).unwrap(), source);
         let other = Fixture::new();
         let imported = other.library().import(None, &json, false).unwrap();

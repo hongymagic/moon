@@ -763,6 +763,82 @@ test("workspace rename and icon survive reordering", async ({ page }) => {
   ]);
 });
 
+test("single-tile width validates the disabled value and preserves invalid drafts across pages", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const field = page.getByRole("spinbutton", {
+    name: "Maximum width for a single tile",
+  });
+  const save = page.getByRole("button", { name: "Save changes", exact: true });
+  await expect(field).toHaveValue("0");
+  await change(page, "Inner gap", "28");
+  for (const invalid of ["-1", "16385", "320.5", "", "319"]) {
+    await field.fill(invalid);
+    await expect(field).toHaveAttribute("aria-invalid", "true");
+    await expect(save).toBeDisabled();
+  }
+  await navigate(page, "Appearance");
+  await page.getByRole("button", { name: "Review errors" }).click();
+  await expect(field).toBeFocused();
+  await expect(field).toHaveValue("319");
+  await expect(field).toHaveAccessibleDescription(/at least 320/);
+  await field.fill("320");
+  await expect(save).toBeEnabled();
+  await page.getByRole("button", { name: "Undo last change" }).click();
+  await expect(field).toHaveAccessibleDescription(/at least 320/);
+  for (const width of ["0", "320", "16384", "1440"]) {
+    await field.fill(width);
+    await expect(save).toBeEnabled();
+  }
+  await field.evaluate((node) => node.scrollIntoView({ block: "center" }));
+  await expect(field).toBeInViewport({ ratio: 1 });
+  await page.screenshot({
+    path: "../../target/settings-polish/single-tile-width.png",
+    animations: "disabled",
+  });
+  await save.click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    { op: "set", path: ["gaps", "inner"], value: 28 },
+    { op: "set", path: ["single-window-max-width"], value: 1440 },
+  ]);
+});
+
+test("shortcut actions offer workspace cycling and balance without replacing manual commands", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await navigate(page, "Shortcuts");
+  await page.getByRole("button", { name: "Add shortcut" }).click();
+  await change(page, "Key chord", "alt+ctrl+b");
+  const action = page.getByLabel("Shortcut action", { exact: true });
+  const commands = page.getByLabel("Commands", { exact: true });
+  for (const value of ["focus next", "focus previous", "balance"]) {
+    await action.selectOption(value);
+    await expect(commands).toHaveValue(value);
+  }
+  await page.screenshot({
+    path: "../../target/settings-polish/workspace-actions.png",
+    animations: "disabled",
+  });
+  await commands.fill("balance\nfocus next");
+  await expect(action).toHaveValue("");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(page.getByLabel("Commands for alt+ctrl+b")).toHaveValue(
+    "balance\nfocus next",
+  );
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    {
+      op: "set",
+      path: ["bindings", "alt+ctrl+b"],
+      value: ["balance", "focus next"],
+    },
+  ]);
+});
+
 test("clearing an optional workspace field and disabling weather request removals", async ({
   page,
 }) => {

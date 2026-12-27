@@ -4,6 +4,7 @@
   "monitors": [],
   "cursor-jump": true,
   "focus-follows-cursor": false,
+  "single-window-max-width": 0,
   "light-palette": {
     "base": "#f1ede5",
     "crust": "#ded5c8",

@@ -325,6 +325,22 @@ impl Tree {
         true
     }
 
+    /// Equalize siblings at every depth without changing order, axes or insertion hints.
+    pub fn balance(&mut self) {
+        // The arena contains every split, including the root. Visiting each edge
+        // once avoids cloning child lists or allocating a replacement tree.
+        for index in 0..self.nodes.len() {
+            let Some(node) = &self.nodes[index] else { continue };
+            let Some(parent) = node.parent else { continue };
+            let share = 1.0 / self.children(parent).len() as f64;
+            // Equal shares from repeated insertion can differ by a rounding bit.
+            // Leave those alone so a no-op balance preserves the undo checkpoint.
+            if (node.share - share).abs() > f64::EPSILON {
+                self.node_mut(NodeId(index as u32)).share = share;
+            }
+        }
+    }
+
     /// Grows or shrinks a window along `axis` by `delta`, a fraction of the
     /// container being divided. With no `side` the difference is spread over
     /// every sibling; with a side it is traded with the neighbour on that edge.
@@ -1025,6 +1041,32 @@ mod tests {
         let tree = tree_with(4);
         let widths: Vec<i32> = tree.layout(AREA, 0).iter().map(|(_, rect)| rect.width).collect();
         assert_eq!(widths, vec![250, 250, 250, 250]);
+    }
+
+    #[test]
+    fn balance_restores_nested_proportions_without_consuming_direction_hints() {
+        let mut tree = tree_with(2);
+        tree.toggle_direction(Some(window(2)));
+        tree.insert(window(3), Some(window(2)));
+        tree.toggle_direction(Some(window(3)));
+        let balanced = tree.clone();
+        assert!(tree.resize(window(1), Axis::Horizontal, 0.2, None));
+        assert!(tree.resize(window(2), Axis::Vertical, -0.1, None));
+        tree.balance();
+        tree.check().unwrap();
+        assert_eq!(tree, balanced);
+        assert_eq!(rect_of(&tree, 2), Rect::new(500, 0, 500, 300));
+        assert_eq!(tree.direction(Some(window(3))), Axis::Horizontal);
+    }
+
+    #[test]
+    fn balance_is_a_no_op_for_empty_lone_and_equal_trees() {
+        for size in [0, 1, 3, 13] {
+            let mut tree = tree_with(size);
+            let original = tree.clone();
+            tree.balance();
+            assert_eq!(tree, original);
+        }
     }
 
     #[test]

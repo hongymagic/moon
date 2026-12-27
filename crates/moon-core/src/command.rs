@@ -8,8 +8,11 @@ use std::str::FromStr;
 #[serde(tag = "command", content = "args", rename_all = "kebab-case")]
 pub enum Command {
     Focus(Direction),
+    FocusNext,
+    FocusPrevious,
     Move(Direction),
     Resize { axis: Axis, delta: f64 },
+    Balance,
     ToggleDirection,
     Direction(Axis),
     Close,
@@ -90,8 +93,11 @@ impl FromStr for Command {
             _ => Err(format!("unknown axis {text:?}; use width or height")),
         };
         match words.as_slice() {
+            ["focus", "next"] => Ok(Self::FocusNext),
+            ["focus", "previous" | "prev"] => Ok(Self::FocusPrevious),
             ["focus", d] | ["focus", "--direction", d] => Ok(Self::Focus(direction(d)?)),
             ["move", d] | ["move", "--direction", d] => Ok(Self::Move(direction(d)?)),
+            ["balance"] => Ok(Self::Balance),
             ["resize", a, amount] => {
                 let amount = amount
                     .strip_suffix('%')
@@ -138,6 +144,7 @@ impl Command {
         Some(match self {
             Self::Move(_) => "Move window",
             Self::Resize { .. } => "Resize window",
+            Self::Balance => "Balance layout",
             Self::ToggleDirection | Self::Direction(_) => "Change split direction",
             Self::ToggleFloating | Self::SetFloating | Self::SetTiling => "Change floating state",
             Self::ToggleFullscreen => "Change fullscreen state",
@@ -190,6 +197,17 @@ mod tests {
             "exec cmd /c echo hello".parse::<Command>().unwrap(),
             Command::Exec("cmd /c echo hello".into())
         );
+    }
+
+    #[test]
+    fn workspace_navigation_and_balance_accept_only_their_own_arguments() {
+        assert_eq!("focus next".parse(), Ok(Command::FocusNext));
+        assert_eq!("focus previous".parse(), Ok(Command::FocusPrevious));
+        assert_eq!("focus prev".parse(), Ok(Command::FocusPrevious));
+        assert_eq!("balance".parse(), Ok(Command::Balance));
+        for text in ["focus next next", "move next", "focus --direction prev", "balance all"] {
+            assert!(text.parse::<Command>().is_err(), "{text}");
+        }
     }
 
     #[test]

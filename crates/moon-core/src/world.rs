@@ -537,6 +537,15 @@ impl World {
             let gap = (f64::from(gaps.inner) * monitor.scale).round() as i32;
             let area = self.tiling_area(workspace.id);
             let tree = self.layout_tree(workspace);
+            let cap = self.config.single_window_max_width;
+            let area = if cap > 0 && tree.len() == 1 {
+                area.centered(Size {
+                    width: (f64::from(cap) * monitor.scale).round() as i32,
+                    height: area.height,
+                })
+            } else {
+                area
+            };
             let layout: BTreeMap<_, _> = tree.layout(area, gap).into_iter().collect();
             for (&id, window) in
                 self.windows.iter().filter(|(_, w)| w.workspace == workspace.id && !w.suspended)
@@ -792,6 +801,31 @@ impl World {
             self.workspaces[workspace.index()].tree.insert(id, None);
         }
     }
+    fn cycle_focus(&mut self, previous: bool) {
+        let workspace = self.current_workspace();
+        if self.paused || self.games.foreground.is_some() || self.games.covers(self.active_monitor)
+        {
+            return;
+        }
+        // Tree order for tiles, then stable WindowId order for floats. Recency
+        // changes on every focus event, so sorting by it would trap a cycle.
+        let mut order = self.workspaces[workspace.index()].tree.windows();
+        order.extend(self.windows.iter().filter_map(|(&id, window)| {
+            (window.workspace == workspace && window.floating).then_some(id)
+        }));
+        order.retain(|id| !self.windows[id].suspended && !self.games.sessions.contains_key(id));
+        if previous {
+            order.reverse();
+        }
+        let next = order
+            .iter()
+            .position(|&id| self.focused == Some(id))
+            .and_then(|index| order.get(index + 1))
+            .or_else(|| order.first());
+        if let Some(&id) = next {
+            self.set_focus(Some(id));
+        }
+    }
     fn neighbor_monitor(&self, from: MonitorId, direction: Direction) -> Option<MonitorId> {
         let origin = self.monitor(from)?.bounds.center();
         self.monitors
@@ -820,6 +854,9 @@ impl World {
     ) -> Result<(), String> {
         let focused = target.or(self.focused);
         match command {
+            Command::FocusNext | Command::FocusPrevious => {
+                self.cycle_focus(command == Command::FocusPrevious);
+            }
             Command::Focus(direction) => {
                 let neighbor = focused.and_then(|id| {
                     let window = &self.windows[&id];
@@ -894,6 +931,12 @@ impl World {
                     } else {
                         self.workspaces[workspace.index()].tree.resize(id, axis, delta, None);
                     }
+                }
+            }
+            Command::Balance => {
+                let ws = self.current_workspace();
+                if !self.paused && !self.games.covers(self.active_monitor) {
+                    self.workspaces[ws.index()].tree.balance();
                 }
             }
             Command::ToggleDirection => {
@@ -1021,6 +1064,8 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             ..
         } | Event::Command(
             Command::Focus(_)
+                | Command::FocusNext
+                | Command::FocusPrevious
                 | Command::Workspace(_)
                 | Command::FocusMonitor(_)
                 | Command::MoveToMonitor(_)
@@ -1325,6 +1370,34 @@ mod tests {
     }
     fn apply(world: &mut World, event: Event) {
         *world = reduce(world, event).unwrap().world;
+    }
+
+    #[test]
+    fn lone_tile_width_uses_effective_tree_and_monitor_scale() {
+        let mut screen = monitor(1, -1920);
+        screen.scale = 1.5;
+        let mut w =
+            World::new(Config::load("single-window-max-width=801").unwrap(), vec![screen]).unwrap();
+        apply(&mut w, Event::WindowAdded(window(1)));
+        let full = w.tiling_area(w.current_workspace());
+        let single = full.centered(Size { width: 1202, height: full.height });
+        assert_eq!(w.plan().placements[0].rect, single);
+        apply(&mut w, Event::Command(Command::ToggleFullscreen));
+        assert_eq!(w.plan().placements[0].rect, w.monitors[0].bounds);
+        apply(&mut w, Event::Command(Command::ToggleFullscreen));
+        apply(&mut w, Event::WindowAdded(window(2)));
+        let both = w.plan().placements;
+        assert_eq!(both[0].rect.x, full.x);
+        assert_eq!(both[1].rect.right(), full.right());
+        apply(&mut w, Event::WindowSuspended { id: WindowId(2), suspended: true });
+        assert_eq!(w.plan().placements[0].rect, single);
+        apply(&mut w, Event::WindowSuspended { id: WindowId(2), suspended: false });
+        assert_eq!(w.plan().placements, both);
+        apply(&mut w, Event::WindowFocused(WindowId(2)));
+        apply(&mut w, Event::Command(Command::SetFloating));
+        assert_eq!(w.plan().placements[0].rect, single);
+        w.config.single_window_max_width = 16384;
+        assert_eq!(w.plan().placements[0].rect, full);
     }
 
     #[test]
@@ -1849,6 +1922,108 @@ matches=[{class={equals='Reader tools'}}]
         assert_eq!(w.focused, Some(WindowId(1)));
         assert!(w.plan().placements[0].visible);
         assert!(w.plan().placements[0].rect.x >= 1920);
+    }
+    #[test]
+    fn balance_only_edits_the_current_workspace_and_undo_restores_weights() {
+        let mut w = world();
+        for (ws, start) in [("2", 1), ("1", 3)] {
+            apply(&mut w, Event::Command(Command::Workspace(ws.into())));
+            apply(&mut w, Event::WindowAdded(window(start)));
+            apply(&mut w, Event::WindowAdded(window(start + 1)));
+            apply(&mut w, Event::Command(Command::Resize { axis: Axis::Horizontal, delta: 0.2 }));
+        }
+        apply(&mut w, Event::WindowAdded(window(5)));
+        apply(&mut w, Event::Command(Command::SetFloating));
+        let edit = reduce(&w, Event::Command(Command::Balance)).unwrap();
+        assert_eq!(edit.plan.focus, None);
+        assert_eq!(edit.world.focused, Some(WindowId(5)));
+        assert_eq!(edit.world.windows, w.windows);
+        assert_eq!(edit.world.workspaces[1], w.workspaces[1]);
+        let width =
+            |id| edit.plan.placements.iter().find(|p| p.id == WindowId(id)).unwrap().rect.width;
+        assert_eq!(width(3), width(4));
+        assert_ne!(width(1), width(2));
+        let mut undo = crate::desktop::LayoutUndo::default();
+        let label = Command::Balance.layout_label().unwrap();
+        assert!(undo.record(&w, &edit.world, label));
+        let again = reduce(&edit.world, Event::Command(Command::Balance)).unwrap().world;
+        assert!(!undo.record(&edit.world, &again, label));
+        let cycled = reduce(&again, Event::Command(Command::FocusPrevious)).unwrap().world;
+        assert!(Command::FocusPrevious.layout_label().is_none());
+        undo.reconcile(&cycled);
+        assert_eq!(undo.transition(&cycled).unwrap().plan, w.plan());
+    }
+    #[test]
+    fn cycle_wraps_in_layout_order_then_stable_float_order_on_one_workspace() {
+        let mut w = World::new(Config::default(), vec![monitor(1, 0), monitor(2, 1920)]).unwrap();
+        let mut other = window(7);
+        other.monitor = MonitorId(2);
+        apply(&mut w, Event::WindowAdded(other));
+        apply(&mut w, Event::Command(Command::Workspace("1".into())));
+        for id in [6, 4, 3, 2, 1] {
+            apply(&mut w, Event::WindowAdded(window(id)));
+            if [4, 2, 1].contains(&id) {
+                apply(&mut w, Event::Command(Command::SetFloating));
+            }
+        }
+        apply(&mut w, Event::WindowSuspended { id: WindowId(2), suspended: true });
+        apply(&mut w, Event::WindowFocused(WindowId(6)));
+        let layout = w.plan().placements;
+        let tree = w.workspaces[0].tree.clone();
+        let active = w.active.clone();
+        for (command, ids) in
+            [(Command::FocusNext, [3, 1, 4, 6]), (Command::FocusPrevious, [4, 1, 3, 6])]
+        {
+            for id in ids {
+                let step = reduce(&w, Event::Command(command.clone())).unwrap();
+                assert_eq!(step.plan.focus, Some(WindowId(id)));
+                assert_eq!(step.plan.placements, layout);
+                w = step.world;
+                assert_eq!(w.workspaces[0].tree, tree);
+                assert_eq!(w.active, active);
+                assert_eq!(w.active_monitor, MonitorId(1));
+            }
+        }
+        w.focused = None;
+        apply(&mut w, Event::Command(Command::FocusPrevious));
+        assert_eq!(w.focused, Some(WindowId(4)));
+    }
+    #[test]
+    fn cycle_skips_suspended_and_game_windows_and_handles_empty_workspaces() {
+        let mut w = world();
+        assert_eq!(reduce(&w, Event::Command(Command::FocusNext)).unwrap().plan.focus, None);
+        for id in 1..=3 {
+            apply(&mut w, Event::WindowAdded(window(id)));
+        }
+        apply(&mut w, Event::WindowSuspended { id: WindowId(2), suspended: true });
+        w.games.sessions.insert(
+            WindowId(1),
+            crate::gaming::Game {
+                process: "game".into(),
+                process_id: 1,
+                process_birth: 1,
+                monitor: MonitorId(1),
+                presenting: false,
+                source: crate::gaming::GameSource::Manual,
+                windows_attribution: None,
+            },
+        );
+        for command in [Command::FocusNext, Command::FocusPrevious] {
+            let step = reduce(&w, Event::Command(command)).unwrap();
+            assert_eq!(step.plan.focus, Some(WindowId(3)));
+        }
+        apply(&mut w, Event::WindowAdded(window(4)));
+        apply(&mut w, Event::Command(Command::Resize { axis: Axis::Horizontal, delta: 0.1 }));
+        for paused in [true, false] {
+            w.paused = paused;
+            w.games.sessions.get_mut(&WindowId(1)).unwrap().presenting = !paused;
+            for command in [Command::FocusNext, Command::FocusPrevious, Command::Balance] {
+                let step = reduce(&w, Event::Command(command)).unwrap();
+                assert_eq!(step.plan.focus, None);
+                assert_eq!(step.world.workspaces, w.workspaces);
+                assert_eq!(step.world.focused, w.focused);
+            }
+        }
     }
     #[test]
     fn directional_focus_returns_from_an_empty_monitor() {

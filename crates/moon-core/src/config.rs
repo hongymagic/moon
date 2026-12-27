@@ -17,6 +17,9 @@ pub struct Config {
     /// Animate workspace switches without changing tiled window arrangements.
     #[serde(default = "enabled")]
     pub workspace_animation: bool,
+    /// Maximum width of a lone tile in logical pixels. Zero uses the full work area.
+    #[serde(default)]
+    pub single_window_max_width: i32,
     #[serde(default = "dark")]
     pub theme: String,
     #[serde(default)]
@@ -421,6 +424,9 @@ impl Config {
             }
         }
         validate_gaps(&self.gaps, &self.borders)?;
+        if !matches!(self.single_window_max_width, 0 | 320..=16_384) {
+            return Err("single-window-max-width must be 0 or between 320 and 16384".into());
+        }
         if !(0..=32).contains(&self.borders.width) || !(0..=128).contains(&self.borders.radius) {
             return Err("border width must be 0–32 and radius 0–128".into());
         }
@@ -927,6 +933,17 @@ startup = ['recent-workspace', 'move-workspace left']
             Some(crate::world::Control::Settings)
         );
     }
+    #[test]
+    fn lone_tile_width_is_optional_and_bounded() {
+        assert_eq!(Config::load("").unwrap().single_window_max_width, 0);
+        for width in [-1, 0, 319, 320, 16384, 16385] {
+            assert_eq!(
+                Config::load(&format!("single-window-max-width={width}")).is_ok(),
+                matches!(width, 0 | 320 | 16384)
+            );
+        }
+    }
+
     #[test]
     fn workspace_animation_defaults_on_and_requires_a_boolean() {
         assert!(Config::load("").unwrap().workspace_animation);

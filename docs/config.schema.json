@@ -608,6 +608,12 @@
       },
       "type": "array"
     },
+    "single-window-max-width": {
+      "default": 0,
+      "description": "Maximum width of a lone tile in logical pixels. Zero uses the full work area.",
+      "format": "int32",
+      "type": "integer"
+    },
     "theme": {
       "default": "dark",
       "type": "string"

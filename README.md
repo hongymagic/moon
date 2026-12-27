@@ -31,6 +31,31 @@ Open two ordinary app windows on the same workspace, then try these default shor
 
 Moon remembers the last workspace for apps without a workspace rule, including after a restart. Move a window to choose where that app opens next time.
 
+### Arrange the current workspace
+
+Use `moon balance` to give the children of each split equal space. The layout keeps
+its nesting and tile order. **Ctrl + Alt + Z** reverses the edit. Use `moon focus next`
+and `moon focus previous` to cycle through tiled windows in layout order, then
+floating windows. The cycle wraps on the current workspace and skips minimized
+windows and games. Bind these actions under **Settings → Shortcuts**.
+
+On a wide display, set **General → Maximum width for a single tile** to a value
+from 320 to 16,384 logical pixels. Moon centers a lone tile, including when
+the other tiles are minimized. A second tile uses the full available area again.
+The default of zero removes the limit. Floating and fullscreen windows keep
+their own sizes. An optional configuration with example shortcuts follows.
+
+```toml
+single-window-max-width = 1200
+
+[bindings]
+"alt+ctrl+b" = ["balance"]
+"alt+ctrl+n" = ["focus next"]
+"alt+ctrl+p" = ["focus previous"]
+```
+
+### Application dialogs
+
 Confirmations and other application dialogs can float even when the app creates them as separate top-level windows. Moon uses Windows dialog frames, window controls and, for ambiguous windows, the presence of a separate document from the same process. A recognized standalone dialog opens at its requested size on the invoking workspace, within the monitor's work area. Moving it leaves the app's remembered document workspace intact. An explicit tiling rule or a manual tiling choice takes precedence.
 
 1Password Quick Access and unlock panels open in the view where you invoked them. The main vault keeps its workspace assignment. Windows presents Hello and PIN prompts itself, and ordinary modal dialogs stay with their owner. Moon leaves authentication input and dismissal to the application. [1Password Quick Access](https://support.1password.com/quick-access/) · [Windows Hello in 1Password](https://support.1password.com/windows-hello/)

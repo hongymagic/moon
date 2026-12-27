@@ -1,6 +1,8 @@
 use super::*;
 use windows::core::w;
 
+mod workspace_tools;
+
 pub(super) struct TestDesktop {
     previous: HDESK,
     private: HDESK,

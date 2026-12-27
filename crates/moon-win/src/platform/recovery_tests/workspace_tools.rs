@@ -1,0 +1,129 @@
+//! Exercise production plans against real HWNDs on a disposable non-input desktop.
+//! No input injection, foreground requests, global hooks or daemon IPC.
+use super::*;
+use moon_core::{
+    config::Config,
+    desktop::LayoutUndo,
+    world::{Event, Transition, World, reduce},
+};
+
+struct Fixture {
+    world: World,
+    ids: [WindowId; 3],
+    peer: WindowId,
+    peer_frame: Rect,
+}
+
+impl Fixture {
+    fn apply(&mut self, transition: Transition) -> Result<()> {
+        transition.world.check().unwrap();
+        for p in &transition.plan.placements {
+            assert!(self.ids.contains(&p.id));
+            if p.visible {
+                place(p.id, p.rect)?;
+                assert_eq!(window_rect(p.id)?, p.rect);
+            } else {
+                fallback_visibility(p.id, true)?;
+            }
+            assert_eq!(visible_on_screen(p.id, &transition.world.monitors), p.visible);
+        }
+        assert_eq!(window_rect(self.peer)?, self.peer_frame);
+        self.world = transition.world;
+        Ok(())
+    }
+
+    fn event(&mut self, event: Event) -> Result<()> {
+        self.apply(reduce(&self.world, event).unwrap())
+    }
+
+    fn command(&mut self, command: &str) -> Result<()> {
+        self.event(Event::Command(command.parse().unwrap()))
+    }
+
+    fn add(&mut self, id: WindowId) -> Result<()> {
+        self.event(Event::WindowAdded(window_info(id)?))
+    }
+}
+
+fn on_private_desktop(test: fn(&mut Fixture) -> Result<()>) -> Result<()> {
+    std::thread::spawn(move || {
+        let _desktop = TestDesktop::new()?;
+        assert!(!input_desktop_available()?);
+        let windows =
+            [TestWindow::new()?, TestWindow::new()?, TestWindow::new()?, TestWindow::new()?];
+        let mut originals = Vec::new();
+        for window in &windows {
+            unsafe {
+                let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+            }
+            let id = window_id(window.0);
+            originals.push((id, window_rect(id)?, capture_placement(id)?));
+        }
+        let [a, b, c, peer] = windows.each_ref().map(|w| window_id(w.0));
+        let monitor = window_info(a)?.monitor;
+        let screen = monitors()?.into_iter().find(|m| m.id == monitor).unwrap();
+        let config = Config::load("single-window-max-width=400").unwrap();
+        let mut fixture = Fixture {
+            world: World::new(config, vec![screen]).unwrap(),
+            ids: [a, b, c],
+            peer,
+            peer_frame: window_rect(peer)?,
+        };
+        let active = unsafe { GetActiveWindow() };
+        test(&mut fixture)?;
+        for (id, frame, placement) in originals {
+            if id != peer {
+                restore_placement(id, &placement)?;
+            }
+            assert_eq!(window_rect(id)?, frame);
+            assert!(visible_on_screen(id, &fixture.world.monitors));
+        }
+        assert_eq!(unsafe { GetActiveWindow() }, active);
+        Ok(())
+    })
+    .join()
+    .expect("private desktop workspace tools test")
+}
+
+#[test]
+fn centered_tile_reflows_and_balance_can_be_undone_after_cycling() -> Result<()> {
+    on_private_desktop(|f| {
+        let [a, b, c] = f.ids;
+        f.add(a)?;
+        let area = f.world.tiling_area(f.world.current_workspace());
+        let single = window_rect(a)?;
+        let width = (400.0 * f.world.monitors[0].scale).round() as i32;
+        assert_eq!(single.width, width.min(area.width));
+        assert!(single.center().x.abs_diff(area.center().x) <= 1);
+        assert_eq!(single.height, area.height);
+        f.add(b)?;
+        assert_eq!(window_rect(a)?.x, area.x);
+        assert_eq!(window_rect(b)?.right(), area.right());
+        f.add(c)?;
+        f.command("move-to-workspace 2")?;
+        assert!(!visible_on_screen(c, &f.world.monitors));
+        f.event(Event::WindowFocused(b))?;
+        f.command("resize width +10%")?;
+        let unequal = (window_rect(a)?, window_rect(b)?);
+        assert!(unequal.1.width > unequal.0.width);
+        let before = f.world.clone();
+        f.command("balance")?;
+        let mut undo = LayoutUndo::default();
+        assert!(undo.record(&before, &f.world, "Balance layout"));
+        let equal = (window_rect(a)?, window_rect(b)?);
+        assert!(equal.0.width.abs_diff(equal.1.width) <= 1);
+        for (command, focus) in [("focus next", a), ("focus previous", b)] {
+            f.command(command)?;
+            assert_eq!(f.world.focused, Some(focus));
+            assert_eq!((window_rect(a)?, window_rect(b)?), equal);
+            assert!(!visible_on_screen(c, &f.world.monitors));
+        }
+        f.apply(undo.transition(&f.world).unwrap())?;
+        assert_eq!((window_rect(a)?, window_rect(b)?), unequal);
+        f.command("workspace 2")?;
+        assert_eq!(window_rect(c)?, single);
+        assert!(!visible_on_screen(a, &f.world.monitors));
+        assert!(!visible_on_screen(b, &f.world.monitors));
+        Ok(())
+    })
+}
