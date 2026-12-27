@@ -5,7 +5,7 @@ use moon_core::geometry::Point;
 
 #[derive(Clone, Copy)]
 struct Sample {
-    frame: Rect,
+    outer: Rect,
     point: Point,
     dpi: u32,
 }
@@ -17,20 +17,25 @@ impl Sample {
         if dpi == 0 || is_minimized(id) || unsafe { IsZoomed(handle).as_bool() } {
             return None;
         }
-        let frame = window_rect(id).ok()?;
+        // Windows scales the outer rectangle during a native move. Invisible
+        // resize borders round independently, so the visible DWM frame can
+        // grow by a different ratio even when the user never resized it.
+        let mut bounds = RECT::default();
+        unsafe { GetWindowRect(handle, &mut bounds) }.ok()?;
+        let outer = rect(bounds);
         let point = cursor_position().ok()?;
-        (!frame.is_empty()).then_some(Self { frame, point, dpi })
+        (!outer.is_empty()).then_some(Self { outer, point, dpi })
     }
 
     fn moved_from(self, start: Self, releasing: bool) -> bool {
-        if self.frame.x == start.frame.x && self.frame.y == start.frame.y {
+        if self.outer.x == start.outer.x && self.outer.y == start.outer.y {
             // Escape and right-click cancellation put the original rectangle back.
             return false;
         }
         // Moving between displays can retain physical size or rescale the
         // entire window. Never mistake a partial resize for a tile drag.
         let unchanged =
-            self.frame.width == start.frame.width && self.frame.height == start.frame.height;
+            self.outer.width == start.outer.width && self.outer.height == start.outer.height;
         let scale = if unchanged {
             1.0
         } else {
@@ -40,8 +45,8 @@ impl Sample {
             let scale = f64::from(self.dpi) / f64::from(start.dpi);
             let scaled =
                 |from: i32, to: i32| (f64::from(from) * scale - f64::from(to)).abs() <= 2.0;
-            if !scaled(start.frame.width, self.frame.width)
-                || !scaled(start.frame.height, self.frame.height)
+            if !scaled(start.outer.width, self.outer.width)
+                || !scaled(start.outer.height, self.outer.height)
             {
                 return false;
             }
@@ -57,8 +62,8 @@ impl Sample {
             let at_start = f64::from(initial_p) - f64::from(initial_origin);
             ((f64::from(p) - f64::from(origin)) - at_start * scale).abs() <= tolerance
         };
-        aligned(self.point.x, self.frame.x, start.point.x, start.frame.x)
-            && aligned(self.point.y, self.frame.y, start.point.y, start.frame.y)
+        aligned(self.point.x, self.outer.x, start.point.x, start.outer.x)
+            && aligned(self.point.y, self.outer.y, start.point.y, start.outer.y)
     }
 }
 
@@ -129,7 +134,8 @@ impl TileDrag {
             return None;
         }
         let initial = Sample::read(id)?;
-        if !initial.frame.contains(initial.point) {
+        // Keep invisible resize handles out of the initial hit test.
+        if !window_rect(id).ok()?.contains(initial.point) {
             return None;
         }
         Some(Self { id, thread, initial, cancelled: false })
@@ -215,20 +221,39 @@ mod tests {
     }
 
     #[test]
+    fn native_dpi_crossing_uses_the_outer_size_and_retains_the_grab_in_both_directions() {
+        // Observed on an extended 96/144 DPI desktop. The visible widths
+        // were 468 and 705, although the outer width scaled exactly by 1.5.
+        let low = Sample { outer: Rect::new(25, 32, 482, 663), point: Point::new(88, 47), dpi: 96 };
+        let high = Sample {
+            outer: Rect::new(2354, 481, 723, 995),
+            point: Point::new(2449, 504),
+            dpi: 144,
+        };
+        for releasing in [false, true] {
+            assert!(high.moved_from(low, releasing));
+            assert!(low.moved_from(high, releasing));
+            let resized = Sample { outer: Rect::new(2354, 481, 726, 995), ..high };
+            assert!(!resized.moved_from(low, releasing));
+        }
+        assert!(!Sample { point: Point::new(2490, 504), ..high }.moved_from(low, true));
+    }
+
+    #[test]
     fn release_requires_translation_without_resize_snap_or_lost_grab() {
         let start =
-            Sample { frame: Rect::new(0, 20, 800, 600), point: Point::new(100, 32), dpi: 96 };
+            Sample { outer: Rect::new(0, 20, 800, 600), point: Point::new(100, 32), dpi: 96 };
         let moved =
-            Sample { frame: Rect::new(-900, 25, 800, 600), point: Point::new(-800, 37), ..start };
+            Sample { outer: Rect::new(-900, 25, 800, 600), point: Point::new(-800, 37), ..start };
         assert!(moved.moved_from(start, true));
         assert!(!Sample { point: moved.point, ..start }.moved_from(start, true));
         assert!(!Sample { point: start.point, ..moved }.moved_from(start, true));
-        assert!(!Sample { frame: Rect::new(-900, 25, 799, 600), ..moved }.moved_from(start, true));
+        assert!(!Sample { outer: Rect::new(-900, 25, 799, 600), ..moved }.moved_from(start, true));
         let scaled =
-            Sample { frame: Rect::new(-900, 25, 1200, 900), point: Point::new(-750, 43), dpi: 144 };
+            Sample { outer: Rect::new(-900, 25, 1200, 900), point: Point::new(-750, 43), dpi: 144 };
         assert!(scaled.moved_from(start, true));
         assert!(
-            !Sample { frame: Rect::new(-900, 25, 1200, 870), ..scaled }.moved_from(start, true)
+            !Sample { outer: Rect::new(-900, 25, 1200, 870), ..scaled }.moved_from(start, true)
         );
     }
 }
