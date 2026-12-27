@@ -1,6 +1,11 @@
 //! Transient previews must never activate, intercept input or join the task switcher.
 use super::*;
-use windows::Win32::Graphics::Gdi::GetSysColorBrush;
+use windows::{
+    Win32::Graphics::Gdi::{
+        CombineRgn, CreateRoundRectRgn, GetSysColorBrush, RGN_DIFF, RGN_ERROR, SetWindowRgn,
+    },
+    core::{Error, Owned},
+};
 
 unsafe extern "system" fn preview_proc(
     hwnd: HWND,
@@ -53,6 +58,61 @@ impl PreviewWindow {
                 size_of::<BOOL>() as u32,
             )?;
             Ok(window)
+        }
+    }
+
+    pub fn outline(name: PCWSTR, rect: Rect, alpha: u8) -> Result<Self> {
+        let window = Self::new(name, rect)?;
+        unsafe {
+            SetLayeredWindowAttributes(window.0, Default::default(), alpha, LWA_ALPHA)?;
+        }
+        Ok(window)
+    }
+
+    pub fn place_outline(&self, rect: Rect, dips: u32) -> Result<()> {
+        let window = self.0;
+        unsafe {
+            // Reposition before querying DPI when the target changes monitors.
+            SetWindowPos(
+                window,
+                Some(HWND_TOPMOST),
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )?;
+            let width = ((GetDpiForWindow(window) * dips + 48) / 96).max(1) as i32;
+            let region = |inset: i32| {
+                let diameter = 4 * width - 2 * inset;
+                Owned::new(CreateRoundRectRgn(
+                    inset,
+                    inset,
+                    rect.width - inset + 1,
+                    rect.height - inset + 1,
+                    diameter,
+                    diameter,
+                ))
+            };
+            let outer = region(0);
+            if outer.is_invalid() {
+                return Err(Error::new(E_FAIL, "Cannot allocate tile preview outline"));
+            }
+            if rect.width > width * 2 && rect.height > width * 2 {
+                let inner = region(width);
+                if inner.is_invalid()
+                    || CombineRgn(Some(*outer), Some(*outer), Some(*inner), RGN_DIFF) == RGN_ERROR
+                {
+                    return Err(Error::new(E_FAIL, "Cannot shape tile preview outline"));
+                }
+            }
+            if SetWindowRgn(window, Some(*outer), true) == 0 {
+                return Err(Error::new(E_FAIL, "Cannot apply tile preview outline"));
+            }
+            // Only a successful SetWindowRgn transfers ownership to the system.
+            let _ = Owned::into_raw(outer);
+            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+            Ok(())
         }
     }
 }

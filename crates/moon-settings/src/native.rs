@@ -642,10 +642,17 @@ pub fn run() -> Result<(), String> {
                     }
                 }
                 else if call.method == "close" { *flow = ControlFlow::Exit; }
-                else if call.method == "library-import-file" || call.method == "library-export-file" {
+                else if matches!(call.method.as_str(), "library-import-file" | "library-export-file" | "pick-workspace-app") {
                     previews.clear();
                     let hwnd = HWND(window.hwnd() as *mut _);
-                    let result = if call.method == "library-import-file" {
+                    let result = if call.method == "pick-workspace-app" {
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Pick {}
+                        serde_json::from_value::<Pick>(call.params).map_err(|e| e.to_string()).and_then(|_| {
+                            crate::library_files::pick_workspace_app(hwnd).map(|path| json!(path))
+                        })
+                    } else if call.method == "library-import-file" {
                         #[derive(Deserialize)]
                         #[serde(deny_unknown_fields)]
                         struct Import {}

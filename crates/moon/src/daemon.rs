@@ -34,6 +34,13 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandSource {
+    Keyboard,
+    User,
+    Hook,
+}
+
 enum Intake {
     Platform(PlatformEvent),
     Request(PipeRequest),
@@ -63,6 +70,7 @@ struct Daemon {
     surfaces: Option<Surfaces>,
     carousel: Carousel,
     drag: drag::Drag,
+    launches: crate::workspace_launch::Queue,
     values: BTreeMap<String, String>,
     error: Option<String>,
     last_focus_refusal: Option<String>,
@@ -352,6 +360,7 @@ pub fn run(options: Options) -> Result<()> {
     let history =
         WorkspaceHistory::open(config_path(&options).with_extension("app-workspaces-v1.json"));
     world.app_workspaces = history.saved.clone();
+    world.saved_layouts = history.layouts.clone();
     let mut gaming = crate::gaming::Tracker::default();
     gaming.resume(&world.games, record.game_overrides.clone());
     let foreground = platform::foreground();
@@ -363,6 +372,7 @@ pub fn run(options: Options) -> Result<()> {
     world.games = gaming.observe(&world, foreground, native, options.only.as_deref(), false);
     record.world = serde_json::to_value(&world)?;
     record.app_workspaces = world.app_workspaces.clone();
+    record.saved_layouts = world.saved_layouts.clone();
     // A successor may publish ownership only once its replacement watcher exists.
     let mut watchdog_command = runtime::internal_command()?;
     watchdog_command
@@ -443,6 +453,7 @@ pub fn run(options: Options) -> Result<()> {
         surfaces,
         carousel: Carousel::new()?,
         drag: drag::Drag::new(),
+        launches: Default::default(),
         values: BTreeMap::new(),
         error: None,
         last_focus_refusal: None,
@@ -471,7 +482,7 @@ pub fn run(options: Options) -> Result<()> {
         daemon.adopt_existing(true)?;
         daemon.refresh_surfaces()?;
         if daemon.desktop_active() {
-            daemon.commands(daemon.world.config.hooks.startup.clone())?;
+            daemon.run_commands(daemon.world.config.hooks.startup.clone(), CommandSource::Hook)?;
         }
         daemon.ready_us = started.elapsed().as_micros();
         println!(
@@ -596,6 +607,7 @@ pub fn run(options: Options) -> Result<()> {
             // A full input batch skips sleeping, never a due workspace dispatch.
             // Otherwise a sustained producer could postpone its final target.
             daemon.flush_workspace_shortcut(&mut changed, false);
+            daemon.expire_launches();
             daemon.advance_handoff();
             let handoff_pending = daemon.handoff_pending();
             if !daemon.desktop_active() {
@@ -622,6 +634,7 @@ pub fn run(options: Options) -> Result<()> {
         }
         Ok(())
     }));
+    daemon.launches = Default::default();
     daemon.drag.cancel();
     daemon.carousel.cancel();
     daemon.handoff_retry = false;
@@ -657,7 +670,7 @@ pub fn run(options: Options) -> Result<()> {
             Err(error) => daemon.report(error.into()),
         }
     }
-    let _ = daemon.commands(daemon.world.config.hooks.shutdown.clone());
+    let _ = daemon.run_commands(daemon.world.config.hooks.shutdown.clone(), CommandSource::Hook);
     // Remove AppBars and native border modifications before restoring positions.
     daemon.surfaces.take();
     // No queued checkpoint may recreate the journal after restoration removes it.
@@ -721,7 +734,7 @@ impl Daemon {
         if self.dispatch_latencies.len() > 256 {
             self.dispatch_latencies.pop_front();
         }
-        if let Err(error) = self.run_commands(shortcut.commands.to_vec(), true) {
+        if let Err(error) = self.run_commands(shortcut.commands.to_vec(), CommandSource::Keyboard) {
             self.report(error);
         }
     }
@@ -806,7 +819,11 @@ impl Daemon {
             // after saving the journal could steal focus back after dismissal.
             transition.plan.focus = None;
         }
-        Ok(transition.world.windows.contains_key(&id).then_some(transition))
+        // An ignored document can still close its launch slot. Commit that
+        // reflow without admitting, journaling or touching the ignored HWND.
+        Ok((transition.world.windows.contains_key(&id)
+            || world.pending_launches() != transition.world.pending_launches())
+        .then_some(transition))
     }
 
     fn newly_recognized_dialog(&self, world: &World, id: WindowId) -> Option<Event> {
@@ -947,6 +964,7 @@ impl Daemon {
         let started = Instant::now();
         let invalidates_undo = moon_core::desktop::LayoutUndo::invalidates(&event);
         let label = match &event {
+            Event::LaunchWorkspace(_) => Some("Recall workspace layout"),
             Event::Command(command) => command.layout_label(),
             Event::WindowAction { action, .. } => action.layout_label(),
             _ => None,
@@ -1025,6 +1043,7 @@ impl Daemon {
             windows: self.journal.windows.clone(),
             world: serde_json::to_value(&transition.world)?,
             app_workspaces: transition.world.app_workspaces.clone(),
+            saved_layouts: transition.world.saved_layouts.clone(),
             game_overrides: self.gaming.manual.clone(),
         };
         let mut originals_changed = false;
@@ -1157,6 +1176,9 @@ impl Daemon {
             self.applied.remove(&id);
         }
         self.world = transition.world;
+        if !self.launches.is_empty() {
+            self.launches.reconcile(&self.world.pending_launches());
+        }
         let apply_started = Instant::now();
         if workspace_changed || owner_moved {
             self.sync_owned_dialogs(true)?;
@@ -1890,11 +1912,54 @@ impl Daemon {
         }
         Ok(())
     }
-    fn commands(&mut self, commands: Vec<String>) -> Result<()> {
-        self.run_commands(commands, false)
+    fn launch_workspace(&mut self, name: &str) -> Result<()> {
+        let desktop = self.hooks.desktop().clone();
+        let generation = desktop.current().context("Windows session is suspended")?;
+        let revision = self.world.revision;
+        let result = self.commit(Event::LaunchWorkspace(name.to_owned()), "command");
+        // The command may be durable even if a later native placement failed.
+        // In that case its slots still need a deadline and a cancellation path.
+        if self.world.revision != revision
+            && let Some(row) =
+                self.world.config.workspace_launch.iter().find(|row| row.workspace == name)
+        {
+            self.launches.start(
+                row,
+                &self.world.pending_launches(),
+                generation,
+                Instant::now(),
+                move |job| {
+                    runtime::open_workspace_app(&job.path, || {
+                        platform::session_interactive().unwrap_or(false)
+                            && !foreground_is_prompt()
+                            && job.active(desktop.current(), Instant::now())
+                    })
+                },
+            );
+        }
+        result
     }
 
-    fn run_commands(&mut self, commands: Vec<String>, from_keyboard: bool) -> Result<()> {
+    fn expire_launches(&mut self) {
+        if self.launches.is_empty() {
+            return;
+        }
+        let Some(generation) = self.hooks.desktop().current() else { return };
+        for (process, reason) in self.launches.failures(generation, Instant::now()) {
+            if let Err(error) = self.commit(Event::LaunchFailed(process.clone()), "launch-failed") {
+                self.report(error);
+                break;
+            }
+            self.diagnostics.failed(self.world.revision, None, "workspace-launch");
+            self.report(anyhow::anyhow!("Workspace launch failed for {process} ({reason})"));
+        }
+    }
+
+    fn commands(&mut self, commands: Vec<String>) -> Result<()> {
+        self.run_commands(commands, CommandSource::User)
+    }
+
+    fn run_commands(&mut self, commands: Vec<String>, source: CommandSource) -> Result<()> {
         use moon_core::command::Command;
         let mut pending: Option<(world::Transition, Instant)> = None;
         for text in commands {
@@ -1935,8 +2000,20 @@ impl Daemon {
                     self.undo_layout()?;
                     continue;
                 }
+                if let Command::Workspace(name) = &command
+                    && source != CommandSource::Hook
+                    && self.options.only.is_none()
+                    && self.world.config.workspace_launch.iter().any(|row| row.workspace == *name)
+                    && !self.world.paused
+                    && self.world.games.foreground.is_none()
+                    && !foreground_is_prompt()
+                {
+                    self.flush_resizes(&mut pending)?;
+                    self.launch_workspace(name)?;
+                    continue;
+                }
                 let needs_foreground = command == Command::Close
-                    || (from_keyboard && keyboard_targets_window(&command));
+                    || (source == CommandSource::Keyboard && keyboard_targets_window(&command));
                 if needs_foreground
                     && (self.world.focused.is_none()
                         || self.world.focused != platform::foreground())
@@ -2025,7 +2102,7 @@ impl Daemon {
         )?;
         let _ = self.provider_config.send(self.world.config.clone());
         self.error = None;
-        self.commands(self.world.config.hooks.reload.clone())
+        self.run_commands(self.world.config.hooks.reload.clone(), CommandSource::Hook)
     }
     fn cheatsheet(&self) -> Result<()> {
         if crate::settings_companion_present(&crate::settings_companion()?)? {

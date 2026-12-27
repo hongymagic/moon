@@ -1,5 +1,9 @@
 //! Single-writer state machine. Every OS effect is described by a Plan.
+mod launch;
 mod overlays;
+
+use launch::Reservations;
+pub use launch::SavedLayout;
 
 use crate::{
     command::Command,
@@ -56,6 +60,7 @@ pub enum WorkspaceSource {
     ActiveWorkspace,
     AppHistory,
     InvokingDialog,
+    WorkspaceLaunch,
     Rule,
 }
 
@@ -74,6 +79,7 @@ pub enum ModeSource {
 pub enum WorkspaceChange {
     Manual,
     WorkspaceRemoved,
+    WorkspaceLaunch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +191,11 @@ pub struct World {
     // App placement history outlives the recovery journal and is stored separately.
     #[serde(skip)]
     pub app_workspaces: Arc<BTreeMap<String, String>>,
+    /// Portable layouts and live launches have separate lifetimes from recovery.
+    #[serde(skip)]
+    pub saved_layouts: Arc<BTreeMap<String, SavedLayout>>,
+    #[serde(skip)]
+    reservations: BTreeMap<WorkspaceId, Reservations>,
     // Preserve automatic assignments across a temporarily disconnected display.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     disconnected_workspaces: BTreeMap<String, MonitorId>,
@@ -264,6 +275,10 @@ pub enum Event {
         games: crate::gaming::Games,
     },
     GamesChanged(crate::gaming::Games),
+    /// Only an explicit workspace selection can start a launch.
+    LaunchWorkspace(String),
+    /// Normalized process stem of a failed or expired reservation.
+    LaunchFailed(String),
     PlacementRejected(WindowId),
     TileDrop {
         id: WindowId,
@@ -332,6 +347,10 @@ impl Transition {
             || self.world.paused
             || self.world.games.foreground.is_some()
             || self.world.game_protected(id)
+            || self.world.windows.get(&id).is_some_and(|w| {
+                w.workspace != self.world.current_workspace()
+                    && previous.pending_window(&w.info).is_some()
+            })
         {
             return;
         }
@@ -391,6 +410,8 @@ impl World {
             mode: "default".into(),
             revision: 0,
             app_workspaces: previous.map(|world| world.app_workspaces.clone()).unwrap_or_default(),
+            saved_layouts: previous.map(|world| world.saved_layouts.clone()).unwrap_or_default(),
+            reservations: BTreeMap::new(),
             disconnected_workspaces: previous
                 .map(|world| world.disconnected_workspaces.clone())
                 .unwrap_or_default(),
@@ -446,18 +467,31 @@ impl World {
         effects: &mut Plan,
     ) -> Result<(), String> {
         let commands = self.window_commands(&info)?;
+        let app_dialog = invoking_monitor.is_some();
+        let pending = if app_dialog { None } else { self.pending_window(&info) };
         if commands.iter().any(|rule| rule.command == Command::Ignore) {
+            if let Some((process, _)) = pending {
+                self.finish_launch(&process);
+            }
             return Ok(());
         }
-        let app_dialog = invoking_monitor.is_some();
+        let launch = pending.as_ref().map(|(_, id)| *id).filter(|_| {
+            !commands.iter().any(|rule| {
+                matches!(
+                    rule.command,
+                    Command::MoveToWorkspace { .. } | Command::MoveToMonitor(_) | Command::Pin
+                )
+            })
+        });
         let monitor = invoking_monitor.unwrap_or(info.monitor);
         let monitor = self.monitor(monitor).map_or(self.active_monitor, |monitor| monitor.id);
-        let app = if app_dialog { None } else { unassigned_app(&info, &commands) };
+        let app =
+            if app_dialog || launch.is_some() { None } else { unassigned_app(&info, &commands) };
         let remembered = app
             .as_ref()
             .and_then(|app| self.app_workspaces.get(app))
             .and_then(|name| self.workspace_named(name).ok());
-        let workspace = remembered.unwrap_or(self.active[&monitor]);
+        let workspace = launch.or(remembered).unwrap_or(self.active[&monitor]);
         info.monitor = self.workspaces[workspace.index()].monitor;
         let area = self.monitor(info.monitor).unwrap().work_area;
         let id = info.id;
@@ -466,6 +500,8 @@ impl World {
         let mut placement = PlacementReason {
             workspace_source: if app_dialog {
                 WorkspaceSource::InvokingDialog
+            } else if launch.is_some() {
+                WorkspaceSource::WorkspaceLaunch
             } else if remembered.is_some() {
                 WorkspaceSource::AppHistory
             } else {
@@ -564,6 +600,15 @@ impl World {
                 && window.explicit_floating.is_none()
                 && window.info.rect == window.floating_rect;
         }
+        let activate = if let Some((process, target)) = pending {
+            self.finish_launch(&process);
+            activate
+                && target == self.current_workspace()
+                && self.focused.is_none()
+                && self.windows[&id].workspace == target
+        } else {
+            activate
+        };
         if activate
             && let Some(window) = self.windows.get(&id)
             && self.games.foreground.is_none()
@@ -726,20 +771,7 @@ impl World {
             if self.games.covers(monitor.id) {
                 continue;
             }
-            let gaps = self.config.gaps_for(workspace.id.index(), &monitor.name);
-            let gap = (f64::from(gaps.inner) * monitor.scale).round() as i32;
-            let area = self.tiling_area(workspace.id);
-            let tree = self.layout_tree(workspace);
-            let cap = self.config.single_window_max_width;
-            let area = if cap > 0 && tree.len() == 1 {
-                area.centered(Size {
-                    width: (f64::from(cap) * monitor.scale).round() as i32,
-                    height: area.height,
-                })
-            } else {
-                area
-            };
-            let layout: BTreeMap<_, _> = tree.layout(area, gap).into_iter().collect();
+            let (layout, _) = self.planned_tiles(workspace, monitor);
             for (&id, window) in
                 self.windows.iter().filter(|(_, w)| w.workspace == workspace.id && !w.suspended)
             {
@@ -766,6 +798,29 @@ impl World {
         let focus =
             self.focused.filter(|id| self.games.foreground.is_none() && !self.game_protected(*id));
         Plan { placements, focus, ..Plan::default() }
+    }
+    fn planned_tiles(
+        &self,
+        workspace: &Workspace,
+        monitor: &Monitor,
+    ) -> (BTreeMap<WindowId, Rect>, Vec<Rect>) {
+        let gaps = self.config.gaps_for(workspace.id.index(), &monitor.name);
+        let gap = (f64::from(gaps.inner) * monitor.scale).round() as i32;
+        let area = self.tiling_area(workspace.id);
+        let mut tree = self.layout_tree(workspace);
+        let pending = self.project_reservations(workspace.id, &mut tree);
+        let cap = self.config.single_window_max_width;
+        let area = if cap > 0 && tree.len() == 1 {
+            area.centered(Size {
+                width: (f64::from(cap) * monitor.scale).round() as i32,
+                height: area.height,
+            })
+        } else {
+            area
+        };
+        let mut layout: BTreeMap<_, _> = tree.layout(area, gap).into_iter().collect();
+        let outlines = pending.into_iter().filter_map(|id| layout.remove(&id)).collect();
+        (layout, outlines)
     }
     pub fn fullscreen_on(&self, monitor: MonitorId) -> Option<WindowId> {
         self.fullscreen_presenters.get(&monitor).copied().or_else(|| {
@@ -1380,23 +1435,32 @@ fn unassigned_app(info: &WindowInfo, commands: &[RuleCommand]) -> Option<String>
 }
 
 pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
+    let edit = !world.config.workspace_launch.is_empty()
+        && match &event {
+            Event::Command(command) => command.layout_label().is_some(),
+            Event::WindowAction { action, .. } => action.layout_label().is_some(),
+            Event::TileDrop { .. } => true,
+            _ => false,
+        };
     let mut focus_requested = matches!(
         &event,
-        Event::WindowAction {
-            action: crate::command::WindowAction::Focus
-                | crate::command::WindowAction::ScratchpadShow
-                | crate::command::WindowAction::MoveToWorkspace { follow: true, .. },
-            ..
-        } | Event::Command(
-            Command::Focus(_)
-                | Command::ScratchpadShow
-                | Command::FocusNext
-                | Command::FocusPrevious
-                | Command::Workspace(_)
-                | Command::FocusMonitor(_)
-                | Command::MoveToMonitor(_)
-                | Command::MoveToWorkspace { follow: true, .. }
-        )
+        Event::LaunchWorkspace(_)
+            | Event::WindowAction {
+                action: crate::command::WindowAction::Focus
+                    | crate::command::WindowAction::ScratchpadShow
+                    | crate::command::WindowAction::MoveToWorkspace { follow: true, .. },
+                ..
+            }
+            | Event::Command(
+                Command::Focus(_)
+                    | Command::ScratchpadShow
+                    | Command::FocusNext
+                    | Command::FocusPrevious
+                    | Command::Workspace(_)
+                    | Command::FocusMonitor(_)
+                    | Command::MoveToMonitor(_)
+                    | Command::MoveToWorkspace { follow: true, .. }
+            )
     );
     let visible_dialog_change = matches!(&event, Event::VisibleDialogChanged(_));
     let mut next = world.clone();
@@ -1484,6 +1548,8 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             }
         }
         Event::GamesChanged(games) => next.games = games,
+        Event::LaunchWorkspace(name) => next.launch_workspace(&name)?,
+        Event::LaunchFailed(process) => next.finish_launch(&process),
         Event::NativeFullscreen { foreground, presenters, games } => {
             next.native_fullscreen = foreground;
             next.fullscreen_presenters = presenters;
@@ -1589,12 +1655,21 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                 rebuilt.set_focus(Some(id));
             }
             rebuilt.dismiss_inactive_scratchpad();
+            rebuilt.resume_launches(&next);
             next = rebuilt;
         }
         Event::MonitorsChanged(monitors) => {
             validate_monitors(&monitors)?;
             next.update_monitors(world, monitors)?;
         }
+    }
+    if edit {
+        next.remember_edits(world);
+    }
+    if next.paused || next.games.foreground.is_some() {
+        next.reservations.clear();
+    } else {
+        next.reservations.retain(|id, _| !next.games.covers(next.workspaces[id.index()].monitor));
     }
     next.check()?;
     let mut plan = next.plan();
@@ -1688,7 +1763,7 @@ fn validate_monitors(monitors: &[Monitor]) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::command::WindowAction;
-    fn monitor(id: u32, x: i32) -> Monitor {
+    pub(super) fn monitor(id: u32, x: i32) -> Monitor {
         Monitor {
             id: MonitorId(id),
             name: format!("monitor-{id}"),
@@ -1700,7 +1775,7 @@ mod tests {
     fn world() -> World {
         World::new(Config::default(), vec![monitor(1, 0)]).unwrap()
     }
-    fn window(id: u64) -> WindowInfo {
+    pub(super) fn window(id: u64) -> WindowInfo {
         WindowInfo {
             id: WindowId(id),
             process_id: id as u32,
@@ -1711,7 +1786,7 @@ mod tests {
             monitor: MonitorId(1),
         }
     }
-    fn apply(world: &mut World, event: Event) {
+    pub(super) fn apply(world: &mut World, event: Event) {
         *world = reduce(world, event).unwrap().world;
     }
 

@@ -84,6 +84,21 @@ You can add your own shortcuts under **Settings → Shortcuts**. For example,
 "alt+ctrl+g" = ["scratchpad toggle"]
 ```
 
+### Open a workspace with its apps
+
+In **Settings → Workspaces → Apps on switch**, choose local executables and
+arrange them in the order you want their tiles to appear. Save, then select
+the workspace using its shortcut, the bar or `moon workspace 3`. Moon reuses
+eligible windows and asks Explorer to open missing apps. An outline marks
+each reserved tile. A failed launch frees its space, as does a window that
+hasn't appeared within 15 seconds.
+
+Arrange and resize the tiles once all of the apps are present. Moon remembers
+the split directions, positions and proportions for the next time you open
+that workspace, including after a restart. With an empty list, workspace
+selection continues to switch without starting any programs.
+[Matching, storage and examples](docs/settings-editing.md#apps-on-switch)
+
 ### Application dialogs
 
 Confirmations and other application dialogs can float even when the app creates them as separate top-level windows. Moon uses Windows dialog frames, window controls and, for ambiguous windows, the presence of a separate document from the same process. A recognized standalone dialog opens at its requested size on the invoking workspace, within the monitor's work area. Moving it leaves the app's remembered document workspace intact. An explicit tiling rule or a manual tiling choice takes precedence.

@@ -13,6 +13,8 @@ mod handoff;
 #[cfg(any(windows, test))]
 mod journal;
 #[cfg(any(windows, test))]
+mod workspace_launch;
+#[cfg(any(windows, test))]
 mod workspace_shortcuts;
 
 #[derive(Clone, Debug, Default)]

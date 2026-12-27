@@ -179,11 +179,32 @@ fn observations_distinguish_invisible_states_without_exposing_window_metadata() 
     })
 }
 
+fn check_outline(outline: HWND, frame: Rect, translucent: bool) -> Result<()> {
+    use windows::core::Owned;
+
+    assert_eq!(window_rect(window_id(outline))?, frame);
+    unsafe {
+        assert!(IsWindowVisible(outline).as_bool());
+        let style = GetWindowLongPtrW(outline, GWL_EXSTYLE) as u32;
+        let required =
+            WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        assert_eq!(style & required.0, required.0);
+        let mut alpha = 0;
+        GetLayeredWindowAttributes(outline, None, Some(&mut alpha), None)?;
+        assert_ne!(alpha, 0);
+        assert_eq!(alpha < 255, translucent);
+        let rgn = Owned::new(CreateRectRgn(0, 0, 0, 0));
+        assert_ne!(GetWindowRgn(outline, *rgn), RGN_ERROR);
+        assert!(PtInRegion(*rgn, 1, frame.height / 2).as_bool());
+        assert!(!PtInRegion(*rgn, frame.width / 2, frame.height / 2).as_bool());
+    }
+    Ok(())
+}
+
 #[test]
 fn tile_drop_outline_is_hollow_and_leaves_real_windows_in_place_until_commit() -> Result<()> {
     use crate::surfaces::DropPreview;
     use moon_core::world::DropZone;
-    use windows::core::Owned;
 
     on_private_desktop(|f| {
         let [a, b, c] = f.ids;
@@ -202,17 +223,8 @@ fn tile_drop_outline_is_hollow_and_leaves_real_windows_in_place_until_commit() -
             let outline = preview.handle().unwrap();
             preview.show(landing)?;
             assert_eq!(preview.handle(), Some(outline));
-            assert_eq!(window_rect(window_id(outline))?, landing);
-            unsafe {
-                let style = GetWindowLongPtrW(outline, GWL_EXSTYLE) as u32;
-                let required = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST;
-                assert_eq!(style & required.0, required.0);
-                let rgn = Owned::new(CreateRectRgn(0, 0, 0, 0));
-                assert_ne!(GetWindowRgn(outline, *rgn), RGN_ERROR);
-                assert!(PtInRegion(*rgn, 1, landing.height / 2).as_bool());
-                assert!(!PtInRegion(*rgn, landing.width / 2, landing.height / 2).as_bool());
-                assert_eq!(GetActiveWindow(), active);
-            }
+            check_outline(outline, landing, false)?;
+            assert_eq!(unsafe { GetActiveWindow() }, active);
             preview.hide();
             assert!(!is_window(window_id(outline)));
             assert_eq!((window_rect(a)?, window_rect(b)?, window_rect(c)?), original);
@@ -287,6 +299,98 @@ fn pin_and_scratchpad_follow_workspace_changes_without_stealing_activation() -> 
         f.command("workspace 2")?;
         assert!(!visible_on_screen(pin, &f.world.monitors));
         assert!(!visible_on_screen(scratch, &f.world.monitors));
+        Ok(())
+    })
+}
+
+#[test]
+fn launch_slots_follow_arrivals_and_release_the_last_reservation_on_timeout() -> Result<()> {
+    use crate::surfaces::LaunchPreviews;
+    use moon_core::{
+        config::WorkspaceLaunch,
+        gaming::{Game, GameSource, Games},
+    };
+
+    on_private_desktop(|f| {
+        // Only replay admission events. No executable is opened by this fixture.
+        let mut config = f.world.config.clone();
+        config.workspace_launch = vec![WorkspaceLaunch {
+            workspace: "1".into(),
+            apps: vec![
+                r"C:\Apps\Alpha.exe".into(),
+                r"C:\Apps\Bravo.exe".into(),
+                r"C:\Apps\Charlie.exe".into(),
+            ],
+        }];
+        f.event(Event::ConfigChanged(Box::new(config)))?;
+        f.event(Event::LaunchWorkspace("1".into()))?;
+        let [a, _, c] = f.ids;
+        let slots = f.world.launch_previews();
+        assert_eq!(slots.len(), 3);
+        let active = unsafe { GetActiveWindow() };
+        let mut previews = LaunchPreviews::default();
+        previews.update(&f.world, false);
+        for &slot in &slots {
+            check_outline(previews.handles()[&slot], slot, false)?;
+        }
+        let monitor = f.world.active_monitor;
+        let game = Game {
+            process: "fixture".into(),
+            process_id: std::process::id(),
+            process_birth: 0,
+            monitor,
+            presenting: true,
+            source: GameSource::Manual,
+            windows_attribution: None,
+        };
+        for event in [
+            Event::Command("pause".parse().unwrap()),
+            Event::Command("workspace 2".parse().unwrap()),
+            Event::GamesChanged(Games {
+                sessions: [(f.peer, game)].into(),
+                foreground: Some(f.peer),
+            }),
+            Event::NativeFullscreen {
+                foreground: Some((f.peer, monitor)),
+                presenters: [(monitor, f.peer)].into(),
+                games: Default::default(),
+            },
+        ] {
+            let blocked = reduce(&f.world, event).unwrap().world;
+            let previous = previews.handles();
+            previews.update(&blocked, true);
+            assert!(previews.handles().is_empty());
+            assert!(previous.values().all(|&window| !is_window(window_id(window))));
+            previews.update(&f.world, true);
+            assert_eq!(previews.handles().len(), 3);
+        }
+        let initial = previews.handles();
+        previews.update(&f.world, true);
+        assert_eq!(previews.handles(), initial);
+        for &slot in &slots {
+            check_outline(initial[&slot], slot, true)?;
+        }
+        for (id, name, slot) in [(c, "CHARLIE", slots[2]), (a, "Alpha", slots[0])] {
+            let mut info = window_info(id)?;
+            info.process = name.into();
+            f.event(Event::WindowAdded(info))?;
+            previews.update(&f.world, true);
+            assert_eq!(window_rect(id)?, slot);
+            assert!(!is_window(window_id(initial[&slot])));
+            for &remaining in &f.world.launch_previews() {
+                assert_eq!(previews.handles()[&remaining], initial[&remaining]);
+            }
+        }
+        assert_eq!(previews.handles().len(), 1);
+        assert_eq!(window_rect(c)?, slots[2]);
+        // Same reducer event as the daemon deadline. The two live tiles reflow.
+        f.event(Event::LaunchFailed("bravo".into()))?;
+        previews.update(&f.world, true);
+        assert!(previews.handles().is_empty());
+        assert!(!is_window(window_id(initial[&slots[1]])));
+        assert!(window_rect(a)?.width > slots[0].width);
+        assert!(window_rect(c)?.width > slots[2].width);
+        assert_eq!(unsafe { GetActiveWindow() }, active);
         Ok(())
     })
 }

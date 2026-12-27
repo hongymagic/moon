@@ -708,12 +708,24 @@ mod tests {
         config.workspaces[0].monitor = Some("DISPLAY1".into());
         config.workspace_animation = false;
         config.single_window_max_width = 1024;
+        config.workspace_launch.push(moon_core::config::WorkspaceLaunch {
+            workspace: "Writing".into(),
+            apps: vec![r"C:\private-app\Editor.exe".into()],
+        });
         let saved = library.save(None, Kind::Profile, "Writing desk", &config, false).unwrap();
         assert!(saved.source.is_some());
         let json = library.export(Kind::Profile, "writing DESK").unwrap();
-        for secret in
-            ["private-", "12.3456", "78.9012", "bindings", "hooks", "rules", "aliases", "widgets"]
-        {
+        for secret in [
+            "private-",
+            "12.3456",
+            "78.9012",
+            "bindings",
+            "hooks",
+            "rules",
+            "aliases",
+            "widgets",
+            "workspace-launch",
+        ] {
             assert!(!json.contains(secret), "shared {secret}");
         }
         let edits = library.apply(Kind::Profile, "Writing desk", &draft(source)).unwrap();
@@ -730,6 +742,7 @@ mod tests {
         assert_eq!(update.config.workspaces[0].name, "Writing");
         assert!(!update.config.workspace_animation);
         assert_eq!(update.config.single_window_max_width, 1024);
+        assert!(update.config.workspace_launch.is_empty());
         assert_eq!(fs::read_to_string(fixture.config_path()).unwrap(), source);
         let other = Fixture::new();
         let imported = other.library().import(None, &json, false).unwrap();

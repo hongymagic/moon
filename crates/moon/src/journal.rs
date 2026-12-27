@@ -1,5 +1,7 @@
 //! Write-ahead recovery record. Persisted before the first effect on any window.
+mod layouts;
 use anyhow::{Context, Result, bail};
+use layouts::Layouts;
 use moon_core::{geometry::Rect, ids::WindowId};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -133,6 +135,8 @@ pub struct Journal {
     pub world: serde_json::Value,
     #[serde(skip)]
     pub app_workspaces: Arc<AppWorkspaces>,
+    #[serde(skip)]
+    pub saved_layouts: Arc<Layouts>,
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub game_overrides: crate::gaming::Overrides,
@@ -148,6 +152,7 @@ impl Journal {
             windows: BTreeMap::new(),
             world: serde_json::Value::Null,
             app_workspaces: Arc::default(),
+            saved_layouts: Arc::default(),
             #[cfg(windows)]
             game_overrides: Default::default(),
         }
@@ -199,13 +204,24 @@ fn publish_file(tmp: &Path, path: &Path) -> Result<()> {
 pub struct WorkspaceHistory {
     path: PathBuf,
     pub saved: Arc<AppWorkspaces>,
+    pub layouts: Arc<Layouts>,
     retry: bool,
     last_sequence: u64,
 }
 
 impl WorkspaceHistory {
     pub fn open(path: PathBuf) -> Self {
-        let mut history = Self { path, saved: Arc::default(), retry: false, last_sequence: 0 };
+        let layouts = layouts::read(&path.with_extension("layouts.json")).unwrap_or_else(|error| {
+            eprintln!("moon: read workspace layouts: {error:#}");
+            Layouts::default()
+        });
+        let mut history = Self {
+            path,
+            layouts: Arc::new(layouts),
+            saved: Arc::default(),
+            retry: false,
+            last_sequence: 0,
+        };
         let opened = (|| -> Result<AppWorkspaces> {
             let mut pending = history.pending_files()?;
             if pending.is_empty() {
@@ -455,6 +471,9 @@ pub struct JournalWriter {
 impl JournalWriter {
     pub fn start(path: PathBuf, mut history: Option<WorkspaceHistory>) -> Result<Self> {
         let mut history_error = false;
+        let mut layout_error = false;
+        let mut layouts =
+            history.as_ref().map_or_else(Arc::default, |history| history.layouts.clone());
         let retry = history.as_ref().is_some_and(|history| history.retry);
         let mut desired =
             history.as_ref().map_or_else(Arc::default, |history| history.saved.clone());
@@ -462,6 +481,7 @@ impl JournalWriter {
             if let Some(journal) = checkpoint {
                 journal.save(&path)?;
                 desired = journal.app_workspaces;
+                layouts = journal.saved_layouts;
             }
             if let Some(history) = &mut history {
                 match history.save_changes(&desired) {
@@ -475,7 +495,22 @@ impl JournalWriter {
                     }
                     Err(_) => {}
                 }
-                return Ok(history.retry || history_error);
+                // A layout sidecar is an optional preference. Its failure must
+                // never prevent restoration or make a journal checkpoint fail.
+                let retry_layout = match history.save_layouts(&layouts) {
+                    Ok(retry) => {
+                        layout_error = false;
+                        retry
+                    }
+                    Err(error) => {
+                        if !layout_error {
+                            eprintln!("moon: save workspace layouts: {error:#}");
+                            layout_error = true;
+                        }
+                        true
+                    }
+                };
+                return Ok(history.retry || history_error || retry_layout);
             }
             Ok(false)
         })

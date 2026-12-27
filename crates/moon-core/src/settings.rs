@@ -614,6 +614,23 @@ mod tests {
         assert!(!updated.source.replace("\r\n", "").contains('\n'));
     }
     #[test]
+    fn workspace_launch_edits_roundtrip_paths_and_preserve_unrelated_comments() {
+        let source = "# my shortcuts\n[bindings]\n'alt+b'=['balance']\n";
+        let rows = json!([{"workspace":"2","apps":[r"C:\Apps\My Editor.exe",r"D:\Chat.exe"]}]);
+        let update = prepare_update(
+            Some(source),
+            Some(source),
+            &[edit(json!(["workspace-launch"]), rows.clone())],
+        )
+        .unwrap();
+        assert!(update.source.contains(source));
+        let reloaded = Config::load(&update.source).unwrap();
+        assert_eq!(serde_json::to_value(reloaded.workspace_launch).unwrap(), rows);
+        let invalid = json!([{"workspace":"2","apps":["calc.exe"]}]);
+        assert!(prepare_update(None, None, &[edit(json!(["workspace-launch"]), invalid)]).is_err());
+    }
+
+    #[test]
     fn reset_inherits_defaults_and_preserves_other_explicit_fields() {
         let source =
             "[gaps]\ninner = 24\nouter = 40 # retain\n[bindings]\n'alt+h' = ['focus right']\n";

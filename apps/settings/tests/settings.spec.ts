@@ -28,6 +28,7 @@ type Host = {
   methodErrors: Record<string, { code: string; message: string; help: string }>;
   libraryEdits?: unknown[];
   importDocument?: string | null;
+  workspaceApp?: string | null;
   fileGate?: Promise<void>;
   desktopGate?: Promise<void>;
   tilePreviewGate?: Promise<void>;
@@ -338,6 +339,10 @@ async function open(
     }
     if (message.method === "location-search")
       return { id: message.id, ok: true, result: { results: host.locations } };
+    if (message.method === "pick-workspace-app") {
+      await host.fileGate;
+      return { id: message.id, ok: true, result: host.workspaceApp ?? null };
+    }
     if (message.method === "library-import-file") {
       await host.fileGate;
       return {
@@ -786,6 +791,266 @@ test("workspace rename and icon survive reordering", async ({ page }) => {
       path: ["workspaces"],
       value: [{ name: "Play" }, { name: "Code", icon: "C" }],
     },
+  ]);
+});
+
+test("Workspace apps support browsing, manual paths, reordering and atomic draft changes", async ({
+  page,
+}) => {
+  const host = await open(page, {
+    workspaces: [{ name: "Work" }, { name: "Play" }],
+  });
+  await navigate(page, "Workspaces");
+  const launch = page.getByRole("button", { name: "Apps on switch for Work" });
+  await launch.click();
+  const dialog = page.getByRole("dialog");
+  const code = "C:\\Program Files\\Code\\Code.exe";
+  const shell = "D:\\Apps\\Terminal.EXE";
+  const first = dialog.getByLabel("App 1 path");
+  const second = dialog.getByLabel("App 2 path");
+  await first.fill(code);
+  await dialog.getByRole("button", { name: "Browse for app 1" }).click();
+  await expect(first).toBeFocused();
+  await expect(first).toHaveValue(code);
+  await dialog.getByRole("button", { name: "Add app" }).click();
+  host.workspaceApp = shell;
+  await dialog.getByRole("button", { name: "Browse for app 2" }).click();
+  await expect(second).toHaveValue(shell);
+  await dialog.getByRole("button", { name: "Move app 2 up" }).click();
+  await expect(first).toBeFocused();
+  await expect(first).toHaveValue(shell);
+  await expect(second).toHaveValue(code);
+  await page.screenshot({
+    path: "../../target/settings-polish/workspace-launch.png",
+    animations: "disabled",
+  });
+  await dialog.getByRole("button", { name: "Update draft" }).click();
+  await expect(launch).toBeFocused();
+  await expect(page.locator(".workspace-apps").first()).toContainText(
+    "Terminal · Code",
+  );
+  await launch.click();
+  await dialog.getByRole("button", { name: "Remove app 2" }).click();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator(".workspace-apps").first()).toContainText(
+    "Terminal · Code",
+  );
+  const work = page.locator(".list-card").first();
+  const name = work.getByRole("textbox", { name: "Name", exact: true });
+  await name.fill("Play");
+  await expect(name).toHaveAttribute("aria-invalid", "true");
+  await expect(
+    page.getByRole("button", { name: "Save this setup" }),
+  ).toBeDisabled();
+  const save = page.getByRole("button", { name: "Save changes", exact: true });
+  await expect(save).toBeDisabled();
+  await navigate(page, "Advanced");
+  await navigate(page, "Workspaces");
+  await expect(name).toHaveValue("Play");
+  await name.fill("Studio");
+  await expect(
+    page.getByRole("button", { name: "Save this setup" }),
+  ).toBeEnabled();
+  await work.getByRole("button", { name: /^Move down:/ }).click();
+  await expect(page.locator(".workspace-apps").last()).toContainText(
+    "Terminal · Code",
+  );
+  await page
+    .locator(".list-card")
+    .last()
+    .getByRole("button", { name: "Remove", exact: true })
+    .click();
+  await expect(dialog).toContainText("also removes its list of apps");
+  await dialog.getByRole("button", { name: "Remove workspace" }).click();
+  await expect(page.locator(".list-card")).toHaveCount(1);
+  await page.getByRole("button", { name: "Undo last change" }).click();
+  await expect(page.locator(".workspace-apps").last()).toContainText(
+    "Terminal · Code",
+  );
+  expect(saveCalls(host)).toHaveLength(0);
+  await save.click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    {
+      op: "set",
+      path: ["workspace-launch"],
+      value: [{ workspace: "Studio", apps: [shell, code] }],
+    },
+    {
+      op: "set",
+      path: ["workspaces"],
+      value: [{ name: "Play" }, { name: "Studio" }],
+    },
+  ]);
+});
+
+test("Workspace apps validate full paths and unique executable names across workspaces", async ({
+  page,
+}) => {
+  const host = await open(page, {
+    workspaces: [{ name: "Office" }, { name: "Home" }],
+    "workspace-launch": [
+      { workspace: "Office", apps: ["D:\\Office\\Mail.exe"] },
+    ],
+  });
+  await navigate(page, "Workspaces");
+  await page.getByRole("button", { name: "Apps on switch for Home" }).click();
+  const dialog = page.getByRole("dialog");
+  const field = dialog.getByLabel("App 1 path");
+  const update = dialog.getByRole("button", { name: "Update draft" });
+  await expect(update).toBeDisabled();
+  for (const path of [
+    "mail.exe",
+    "/bin/app.exe",
+    "C:\\app.exe --admin",
+    '"C:\\App.exe"',
+    "\\\\share\\App.exe",
+    "C:\\app.lnk",
+    "C:\\..\\App.exe",
+    "C:\\foo.\\App.exe",
+    "C:\\AUX\\App.exe",
+    "C:\\CONIN$.exe",
+    "C:\\com³.exe",
+    "C:\\.exe",
+    "C:\\x/y.exe",
+    "C:\\a|b.exe",
+    "C:\\a\x7fb.exe",
+    "C:\\" + "a".repeat(253) + ".exe",
+  ]) {
+    await field.fill(path);
+    await expect(field).toHaveAttribute("aria-invalid", "true");
+    await expect(update).toBeDisabled();
+  }
+  await field.fill("C:\\Apps\\mAiL.EXE");
+  await expect(dialog).toContainText("already assigned to Office");
+  await expect(update).toBeDisabled();
+  await field.fill("C:\\" + "a".repeat(252) + ".exe");
+  await expect(update).toBeEnabled();
+  await field.fill("C:\\Apps\\Notes.exe");
+  await dialog.getByRole("button", { name: "Add app" }).click();
+  await dialog.getByLabel("App 2 path").fill("E:\\Notes.Exe");
+  await expect(dialog).toContainText("already in this list");
+  await expect(update).toBeDisabled();
+  await page.setViewportSize({ width: 370, height: 540 });
+  await expect
+    .poll(() => dialog.evaluate((d) => d.scrollWidth <= d.clientWidth))
+    .toBe(true);
+  await page.screenshot({
+    path: "../../target/settings-polish/workspace-launch-compact.png",
+    animations: "disabled",
+  });
+  await dialog.getByRole("button", { name: "Remove app 2" }).click();
+  await expect(update).toBeEnabled();
+  await update.click();
+  await page.getByRole("button", { name: "Apps on switch for Office" }).click();
+  await dialog.getByRole("button", { name: "Remove app 1" }).click();
+  await update.click();
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    {
+      op: "set",
+      path: ["workspace-launch"],
+      value: [{ workspace: "Home", apps: ["C:\\Apps\\Notes.exe"] }],
+    },
+  ]);
+});
+
+test("Workspace apps cap per-workspace and global counts and recover from picker failure", async ({
+  page,
+}) => {
+  const workspaces = Array.from({ length: 7 }, (_, i) => ({
+    name: String(i + 1),
+  }));
+  const launches = workspaces.slice(0, 6).map(({ name }, i) => ({
+    workspace: name,
+    apps: Array.from(
+      { length: i === 5 ? 4 : 12 },
+      (_, j) => "C:\\Apps\\App" + name + "-" + j + ".exe",
+    ),
+  }));
+  const host = await open(page, { workspaces, "workspace-launch": launches });
+  await navigate(page, "Workspaces");
+  const dialog = page.getByRole("dialog");
+  const add = dialog.getByRole("button", { name: "Add app" });
+  await page.getByRole("button", { name: "Apps on switch for 1" }).click();
+  await expect(dialog).toContainText("12 apps per workspace");
+  await expect(add).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Apps on switch for 7" }).click();
+  await expect(dialog).toContainText("64 apps across all workspaces");
+  await expect(add).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Apps on switch for 6" }).click();
+  host.methodErrors["pick-workspace-app"] = {
+    code: "io",
+    message: "Picker unavailable",
+    help: "Enter the path manually.",
+  };
+  await dialog
+    .getByRole("button", { name: "Browse for app 1", exact: true })
+    .click();
+  await expect(dialog).toContainText("Picker unavailable");
+  await expect(dialog.getByLabel("App 1 path")).toHaveValue(
+    launches[5].apps[0],
+  );
+  await dialog
+    .getByRole("button", { name: "Remove app 1", exact: true })
+    .click();
+  await expect(dialog).not.toContainText("Picker unavailable");
+  await expect(add).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(
+    page.getByRole("button", { name: "Save changes", exact: true }),
+  ).toBeDisabled();
+});
+
+test("Workspace apps stay private when saving setups and cannot be orphaned by profiles or advanced edits", async ({
+  page,
+}) => {
+  const host = await open(page, {
+    workspaces: [{ name: "Studio" }],
+    "workspace-launch": [
+      { workspace: "Studio", apps: ["C:\\Private\\Music.exe"] },
+    ],
+  });
+  await navigate(page, "Workspaces");
+  await page.getByRole("button", { name: "Save this setup" }).click();
+  await page.getByRole("textbox", { name: "Saved item name" }).fill("Music");
+  await page.getByRole("button", { name: "Save to library" }).click();
+  await expect(page.getByRole("button", { name: "Apply Music" })).toBeEnabled();
+  host.libraryEdits = [
+    { op: "set", path: ["workspaces"], value: [{ name: "1" }] },
+  ];
+  await page.getByRole("button", { name: "Apply Moon Default" }).click();
+  await expect(page.getByRole("alert")).toContainText("no workspace named");
+  for (const method of ["library-save", "library-apply"])
+    expect(
+      host.calls.find((call) => call.method === method)!.params.config,
+    ).not.toHaveProperty("workspace-launch");
+  const save = page.getByRole("button", { name: "Save changes", exact: true });
+  await expect(save).toBeDisabled();
+  await navigate(page, "Advanced");
+  await page.getByText("Workspace details", { exact: true }).click();
+  const json = page.getByLabel("Workspace details");
+  await json.fill('[{"name":"Show"}]');
+  await expect(json).toHaveAttribute("aria-invalid", "true");
+  await expect(save).toBeDisabled();
+  await json.fill('[{"name":"Studio"}]');
+  await navigate(page, "Workspaces");
+  await page
+    .getByRole("button", { name: "Restore default workspaces" })
+    .click();
+  await expect(page.getByRole("dialog")).toContainText("removes the app lists");
+  await page
+    .getByRole("button", { name: "Restore defaults", exact: true })
+    .click();
+  await save.click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    { op: "reset", path: ["workspaces"] },
+    { op: "set", path: ["workspace-launch"], value: [] },
   ]);
 });
 
@@ -2082,6 +2347,32 @@ test("Window options distinguish original placement from current matches and lat
   expect(
     host.calls.filter((c) => ["save", "window-action"].includes(c.method)),
   ).toHaveLength(0);
+});
+
+test("Window options distinguish a newly launched app from a reused window", async ({
+  page,
+}) => {
+  const host = await open(page);
+  Object.assign(host.desktop.windows[0], {
+    placement: {
+      initial_workspace: 2,
+      initial_floating: false,
+      workspace_source: "workspace-launch",
+      workspace_rule: null,
+      mode_source: "tiled",
+      mode_rule: null,
+      workspace_change: "workspace-launch",
+      mode_change: null,
+    },
+  });
+  await navigate(page, "Overview");
+  await page
+    .getByRole("button", { name: "Options for Project notes", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("Why this window is here", { exact: true }).click();
+  await expect(dialog).toContainText("reserved a place for this app");
+  await expect(dialog).toContainText("brought this existing window here");
 });
 
 test("Window options and internal drag use the same guarded workspace move", async ({

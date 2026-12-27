@@ -4,6 +4,7 @@ config-version = 1
 workspace-animation = true
 single-window-max-width = 0
 tile-drag = false
+workspace-launch = []
 theme = "dark"
 cursor-jump = true
 focus-follows-cursor = false

@@ -121,6 +121,7 @@ async function request<T>(method: string, params: unknown = {}): Promise<T> {
       "start-moon",
       "library-import-file",
       "library-export-file",
+      "pick-workspace-app",
       "location-current",
     ].includes(method)
       ? undefined
@@ -228,7 +229,7 @@ const descriptions: Record<string, string> = {
     "A quieter desktop, made yours. Fine-tune the bar, borders, and color.",
   Bar: "Make the desktop bar yours. Choose the information, order, and actions you use every day.",
   Workspaces:
-    "Give each part of your day a place. Names, icons, and monitor assignments stay together.",
+    "Choose names, icons, monitors and the apps to open when you switch workspaces.",
   Shortcuts:
     "Find the shortcuts active on your desktop, or edit your saved bindings below.",
   Rules:
@@ -444,6 +445,14 @@ function resetField(path: Path): void {
   if (path[0] === "bindings" && path.length === 2 && fallback === null)
     delete object(draft.bindings)[path[1]!];
   else put(draft, path, fallback);
+  if (path[0] === "workspaces") {
+    const removed = orphanedLaunches(fallback);
+    if (removed.length)
+      applyDraft(
+        ["workspace-launch"],
+        workspaceLaunches().filter((row) => !removed.includes(row)),
+      );
+  }
   clearInvalidFields(path);
   updateFooter();
   renderPage();
@@ -822,7 +831,10 @@ function resetButton(parent: HTMLElement, label: string, path: Path): void {
         if (
           await confirmAction(
             "Restore the defaults?",
-            "This changes your draft. Save changes when you’re ready to apply it.",
+            path[0] === "workspaces" &&
+              orphanedLaunches(loaded.snapshot.defaults.workspaces).length
+              ? "This also removes the app lists of workspaces that won’t be restored. Save changes to apply the new draft."
+              : "This changes your draft. Save changes when you’re ready to apply it.",
             "Restore defaults",
           )
         )
@@ -1267,11 +1279,16 @@ type PlacementHistory = {
   initial_workspace: number | null;
   initial_floating: boolean | null;
   workspace_source:
-    "unknown" | "active-workspace" | "app-history" | "invoking-dialog" | "rule";
+    | "unknown"
+    | "active-workspace"
+    | "app-history"
+    | "invoking-dialog"
+    | "rule"
+    | "workspace-launch";
   workspace_rule: number | null;
   mode_source: "unknown" | "tiled" | "dialog" | "rule";
   mode_rule: number | null;
-  workspace_change: "manual" | "workspace-removed" | null;
+  workspace_change: "manual" | "workspace-removed" | "workspace-launch" | null;
   mode_change: "manual" | "placement-refused" | "dialog" | null;
 };
 type DesktopWindow = {
@@ -2329,6 +2346,8 @@ function placementDetails(window: DesktopWindow): HTMLDetailsElement {
     const source = {
       "active-workspace": "The workspace was active on this monitor.",
       "app-history": "Moon remembered this app’s last workspace.",
+      "workspace-launch":
+        "Moon reserved a place for this app when you switched workspaces.",
       "invoking-dialog": "The dialog opened where you invoked it.",
       rule: history.workspace_rule
         ? `Rule ${history.workspace_rule} assigned this window.`
@@ -2370,6 +2389,8 @@ function placementDetails(window: DesktopWindow): HTMLDetailsElement {
   if (history?.workspace_change) {
     const changes = {
       manual: "A move command changed the workspace.",
+      "workspace-launch":
+        "Moon brought this existing window here when you switched workspaces.",
       "workspace-removed":
         "Moon moved the window when its previous workspace was removed.",
     };
@@ -2801,6 +2822,21 @@ async function refreshLibrary(): Promise<void> {
   }
 }
 function stageLibraryEdits(changes: Edit[]): void {
+  for (const change of changes) {
+    if (change.path[0] === "workspace-launch")
+      throw new Error("Profiles cannot change the apps you open on switch.");
+    if (change.path[0] === "workspaces") {
+      const values =
+        change.op === "set"
+          ? change.value
+          : loaded.snapshot.defaults.workspaces;
+      const missing = orphanedLaunches(values);
+      if (missing.length)
+        throw new Error(
+          `This setup has no workspace named “${missing[0].workspace}”. Remove its apps on switch or rename the workspace before applying this setup.`,
+        );
+    }
+  }
   rememberDraft();
   for (const change of changes) {
     if (change.op === "set") applyDraft(change.path, change.value);
@@ -3183,7 +3219,7 @@ function paintLibrary(kind: LibraryKind): void {
       "note",
       kind === "theme"
         ? "Try a coordinated palette, or keep your own. Applying a theme changes only your draft until you save."
-        : "Keep named Desk, Laptop or Presentation setups. Applying one changes your draft; it does not open apps or move windows until you save.",
+        : "Apply a setup to your draft, then save to use it. Apps on switch stay on this PC and are excluded from profiles.",
     ),
   );
   const toolbar = el("div", "toolbar");
@@ -4361,9 +4397,210 @@ function commonRuleAction(commands: Json[]): {
   return { action: "custom", workspace: "" };
 }
 
+type WorkspaceLaunch = { workspace: string; apps: string[] };
+function workspaceLaunches(): WorkspaceLaunch[] {
+  return array(draft["workspace-launch"]) as WorkspaceLaunch[];
+}
+function orphanedLaunches(values: Json): WorkspaceLaunch[] {
+  const names = array(values).map((value) => object(value).name);
+  return workspaceLaunches().filter(
+    (row) => names.filter((name) => name === row.workspace).length !== 1,
+  );
+}
+function launchName(path: string): string {
+  return path
+    .split("\\")
+    .at(-1)!
+    .replace(/\.exe$/i, "");
+}
+// Mirror moon-core's portable Win32 path checks. The native host validates
+// again before saving. Never truncate an executable path to fit a limit.
+function validLaunchPath(path: string): boolean {
+  if (
+    !/^[a-z]:\\/i.test(path) ||
+    path.length > 259 ||
+    !/\.exe$/i.test(path) ||
+    !launchName(path).trim()
+  )
+    return false;
+  return path
+    .slice(3)
+    .split("\\")
+    .every((part) => {
+      const base = part.split(".")[0].trimEnd();
+      return (
+        part.length > 0 &&
+        !/[ .]$/.test(part) &&
+        !/[\p{Cc}<>:"/|?*]/u.test(part) &&
+        !/^(con(in\$|out\$)?|prn|aux|nul|(com|lpt)[1-9¹²³])$/i.test(base)
+      );
+    });
+}
+function editWorkspaceApps(
+  workspace: string,
+  trigger: HTMLButtonElement,
+): void {
+  const existing = workspaceLaunches();
+  const current = existing.find((row) => row.workspace === workspace);
+  const other = new Map<string, string>();
+  for (const row of existing) {
+    if (row !== current)
+      for (const app of row.apps)
+        other.set(launchName(app).toLowerCase(), row.workspace);
+  }
+  const limit = Math.min(12, 64 - other.size);
+  const apps = current ? [...current.apps] : limit ? [""] : [];
+  editorDialog(`Apps on switch · ${workspace}`, (dialog, close) => {
+    dialog.classList.add("launch-dialog");
+    const list = el("div", "launch-list");
+    const message = el("div", "note");
+    message.id = "launch-message";
+    message.setAttribute("aria-live", "polite");
+    const add = button("Add app", () => {
+      apps.push("");
+      paint(apps.length - 1);
+    });
+    const apply = button(
+      "Update draft",
+      () => {
+        if (!validate()) return;
+        const rows = existing.filter((row) => row !== current);
+        if (apps.length)
+          rows.splice(current ? existing.indexOf(current) : rows.length, 0, {
+            workspace,
+            apps,
+          });
+        stage(["workspace-launch"], rows);
+        close();
+        renderPage();
+        document.getElementById(trigger.id)?.focus();
+      },
+      "primary",
+    );
+    function validate(): boolean {
+      const seen = new Set<string>();
+      let detail = "";
+      for (const [index, input] of list.querySelectorAll("input").entries()) {
+        const path = input.value;
+        const name = launchName(path);
+        const key = name.toLowerCase();
+        const conflict = other.get(key);
+        let reason = "";
+        if (!validLaunchPath(path))
+          reason =
+            "Enter a full drive-letter path to an .exe file, up to 259 characters, without quotes or arguments.";
+        else if (conflict)
+          reason = `${name} is already assigned to ${conflict}. Each app name can appear only once.`;
+        else if (seen.has(key))
+          reason = `${name} is already in this list. Each app name can appear only once.`;
+        input.setCustomValidity(reason);
+        if (reason && path) {
+          input.setAttribute("aria-invalid", "true");
+          detail ||= `App ${index + 1}. ${reason}`;
+        } else input.removeAttribute("aria-invalid");
+        seen.add(key);
+      }
+      message.textContent =
+        detail ||
+        (apps.length >= limit
+          ? limit === 12
+            ? "You can choose up to 12 apps per workspace."
+            : "You can choose up to 64 apps across all workspaces."
+          : "Choose trusted .exe files without quotes or arguments. Each app name can appear only once.");
+      message.classList.toggle("danger", Boolean(detail));
+      add.disabled = apps.length >= limit || apps.includes("");
+      apply.disabled =
+        Boolean(detail) ||
+        apps.includes("") ||
+        JSON.stringify(current?.apps ?? []) === JSON.stringify(apps);
+      return !apply.disabled;
+    }
+    function paint(focus?: number): void {
+      list.replaceChildren();
+      apps.forEach((app, index) => {
+        const row = el("div", "launch-row");
+        const input = el("input", "path");
+        input.value = app;
+        input.required = true;
+        input.spellcheck = false;
+        input.autocomplete = "off";
+        input.placeholder = "C:\\Program Files\\Code\\Code.exe";
+        input.setAttribute("aria-label", `App ${index + 1} path`);
+        input.setAttribute("aria-describedby", message.id);
+        input.addEventListener("input", () => {
+          apps[index] = input.value;
+          validate();
+        });
+        const actions = el("div", "actions");
+        const browse = button("Browse", async () => {
+          dialog.inert = true;
+          try {
+            const path = await request<string | null>("pick-workspace-app");
+            if (!dialog.isConnected) return;
+            if (path !== null) apps[index] = input.value = path;
+            validate();
+          } catch (error) {
+            message.classList.add("danger");
+            message.textContent =
+              error instanceof Error ? error.message : String(error);
+          } finally {
+            dialog.inert = false;
+            input.focus();
+          }
+        });
+        browse.setAttribute("aria-label", `Browse for app ${index + 1}`);
+        actions.append(browse);
+        for (const direction of [-1, 1]) {
+          const next = index + direction;
+          const move = button(direction < 0 ? "↑" : "↓", () => {
+            [apps[index], apps[next]] = [apps[next], apps[index]];
+            paint(next);
+          });
+          move.disabled = next < 0 || next >= apps.length;
+          move.title = `Move app ${index + 1} ${direction < 0 ? "up" : "down"}`;
+          move.setAttribute("aria-label", move.title);
+          actions.append(move);
+        }
+        const remove = button(
+          "Remove",
+          () => {
+            apps.splice(index, 1);
+            paint(Math.min(index, apps.length - 1));
+          },
+          "quiet danger",
+        );
+        remove.setAttribute("aria-label", `Remove app ${index + 1}`);
+        actions.append(remove);
+        row.append(el("span", "note", String(index + 1)), input, actions);
+        list.append(row);
+      });
+      validate();
+      if (focus !== undefined)
+        (list.querySelectorAll("input")[focus] ?? add).focus();
+    }
+    const actions = el("div", "actions");
+    actions.append(add, button("Cancel", close, "quiet"), apply);
+    dialog.append(
+      el(
+        "p",
+        "",
+        "When you select this workspace, Moon reuses matching windows or opens apps through Explorer with regular permissions. The list sets the initial tile order.",
+      ),
+      list,
+      message,
+      actions,
+    );
+    paint();
+  });
+}
+
 function renderWorkspaces(): void {
   renderLibrary("profile");
   const values = array(draft.workspaces);
+  const hasInvalidNames = () =>
+    [...invalidFields.keys()].some(
+      (key) => (JSON.parse(key) as Path)[0] === "workspaces",
+    );
   const toolbar = el("div", "toolbar");
   toolbar.append(
     el(
@@ -4372,6 +4609,7 @@ function renderWorkspaces(): void {
       `${values.length} ${values.length === 1 ? "workspace" : "workspaces"} · Order follows the desktop bar.`,
     ),
     button("Add workspace", () => {
+      if (hasInvalidNames()) return reviewErrors();
       let name = values.length + 1;
       while (values.some((v) => object(v).name === String(name))) name++;
       stage(["workspaces"], [...values, { name: String(name) }]);
@@ -4381,6 +4619,7 @@ function renderWorkspaces(): void {
   content.append(toolbar);
   values.forEach((entry, index) => {
     const value = object(entry);
+    const row = workspaceLaunches().find((row) => row.workspace === value.name);
     const card = el("div", "card list-card");
     const head = el("div", "list-head");
     head.append(el("h3", "", `Workspace ${index + 1}`));
@@ -4390,6 +4629,7 @@ function renderWorkspaces(): void {
       ["Move down", 1],
     ] as const) {
       const b = button(direction < 0 ? "↑" : "↓", () => {
+        if (hasInvalidNames()) return reviewErrors();
         const list = clone(array(draft.workspaces));
         [list[index], list[index + direction]] = [
           list[index + direction]!,
@@ -4406,10 +4646,12 @@ function renderWorkspaces(): void {
     const remove = button(
       "Remove",
       async () => {
+        if (hasInvalidNames()) return reviewErrors();
         if (
           await confirmAction(
             "Remove this workspace?",
-            "Windows on this workspace move to a remaining workspace when you save. Shortcuts and rules that name it must be updated too.",
+            (row ? "This also removes its list of apps on switch. " : "") +
+              "Windows on this workspace move to a remaining workspace when you save. Shortcuts and rules that name it must be updated too.",
             "Remove workspace",
             true,
           )
@@ -4418,6 +4660,13 @@ function renderWorkspaces(): void {
             ["workspaces"],
             array(draft.workspaces).filter((_, i) => i !== index),
           );
+          if (row)
+            applyDraft(
+              ["workspace-launch"],
+              workspaceLaunches().filter(
+                (item) => item.workspace !== value.name,
+              ),
+            );
           renderPage();
         }
       },
@@ -4428,9 +4677,72 @@ function renderWorkspaces(): void {
     head.append(actions);
     const fields = el("div", "fields");
     const set = (key: string, v: Json) => stage(["workspaces", index, key], v);
+    const launch = button("Apps on switch", () => {
+      if (hasInvalidNames()) return reviewErrors();
+      editWorkspaceApps(String(value.name), launch);
+    });
+    launch.id = `workspace-apps-${index}`;
+    const launchSummary = el("div", "workspace-apps");
+    launchSummary.append(launch);
+    if (row)
+      launchSummary.append(
+        el("span", "note", row.apps.map(launchName).join(" · ")),
+      );
+    const path = ["workspaces", index, "name"];
+    const fieldKey = JSON.stringify(path);
+    const name = simple(
+      "Name",
+      invalidFields.get(fieldKey) ?? value.name!,
+      (next) => {
+        rememberDraft();
+        const wasInvalid = invalidFields.has(fieldKey);
+        if (
+          !next.trim() ||
+          values.some((item, i) => i !== index && object(item).name === next)
+        ) {
+          invalidFields.set(fieldKey, next);
+          validateName();
+          updateFooter();
+          if (!wasInvalid) paintLibrary("profile");
+          return;
+        }
+        // A transient duplicate while typing must never transfer another
+        // workspace's launch list. Commit both fields as one undo step.
+        if (row)
+          applyDraft(
+            ["workspace-launch"],
+            workspaceLaunches().map((item) =>
+              item.workspace === value.name
+                ? { ...item, workspace: next }
+                : item,
+            ),
+          );
+        applyDraft(path, next);
+        validateName();
+        if (wasInvalid) paintLibrary("profile");
+      },
+    );
+    const input = name.querySelector("input")!;
+    const error = el("span", "danger");
+    error.id = `workspace-name-error-${index}`;
+    name.append(error);
+    input.dataset.fieldPath = fieldKey;
+    input.setAttribute("aria-label", "Name");
+    input.setAttribute("aria-describedby", error.id);
+    fieldPages.set(fieldKey, active);
+    function validateName() {
+      const invalid = invalidFields.has(fieldKey);
+      error.textContent = invalid
+        ? "Choose a unique, non-empty workspace name."
+        : "";
+      error.hidden = !invalid;
+      input.setCustomValidity(error.textContent);
+      input.setAttribute("aria-invalid", String(invalid));
+      launch.setAttribute("aria-label", `Apps on switch for ${value.name}`);
+    }
+    validateName();
     fields.append(
-      simple("Name", value.name!, (v) => set("name", v)),
-
+      name,
       simple("Color", value.color ?? "", (v) => set("color", v || null), {
         placeholder: "Palette name or #d17a4f",
       }),
@@ -4446,6 +4758,7 @@ function renderWorkspaces(): void {
         (v) => set("icon", v || null),
       ),
       fields,
+      launchSummary,
     );
     content.append(card);
   });
@@ -4590,7 +4903,8 @@ function personalRules(): Json[] {
 function libraryDraft() {
   // Only personal assignments can constrain a profile's workspace names.
   // Moon resolves the built-in assignments against the workspaces at save time.
-  return { ...draft, rules: personalRules() };
+  const { "workspace-launch": _localApps, ...settings } = draft;
+  return { ...settings, rules: personalRules() };
 }
 function renderRules(): void {
   const rules = personalRules();
@@ -4962,7 +5276,9 @@ function jsonEditor(
   input.setAttribute("aria-describedby", error.id);
   error.setAttribute("role", "alert");
   const invalidMessage =
-    "Enter valid JSON. This field has not been added to your changes.";
+    path[0] === "workspaces" && workspaceLaunches().length
+      ? "Enter valid JSON and preserve the names of workspaces with apps on switch. Use Workspaces to rename or remove them."
+      : "Enter valid JSON. This field has not been added to your changes.";
   if (invalidFields.has(fieldKey)) {
     input.setAttribute("aria-invalid", "true");
     input.setCustomValidity(invalidMessage);
@@ -4972,8 +5288,11 @@ function jsonEditor(
   input.addEventListener("input", () => {
     rememberDraft();
     try {
+      const value = JSON.parse(input.value) as Json;
+      if (path[0] === "workspaces" && orphanedLaunches(value).length)
+        throw new Error(invalidMessage);
       invalidFields.delete(JSON.stringify(path));
-      applyDraft(path, JSON.parse(input.value) as Json);
+      applyDraft(path, value);
       error.textContent = "";
       input.setCustomValidity("");
       input.removeAttribute("aria-invalid");
@@ -5142,6 +5461,11 @@ const searchIndex: [string, string, string][] = [
     "Workspaces",
     "Saved setups",
     "profiles desk laptop presentation import export",
+  ],
+  [
+    "Workspaces",
+    "Apps on switch",
+    "workspace launch executable paths open apps automatically",
   ],
   [
     "Appearance",

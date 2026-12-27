@@ -125,7 +125,9 @@ For a profile, `values` has these required fields:
 | `single-window-max-width` | Logical pixels, zero for no limit. Older profiles default to zero. |
 | `workspace-animation`, `cursor-jump`, `focus-follows-cursor` | Booleans |
 
-Desktop drag and bar preview preferences stay local when themes or profiles are applied.
+Desktop drag, bar preview and [Apps on switch](settings-editing.md#apps-on-switch)
+preferences stay local when themes or profiles are applied. A profile must
+keep any workspace referenced by a local app list.
 The exact workspace colour key is `color`, as in the configuration. Unknown
 fields at every typed level and unsupported versions are rejected. Imports are
 data only: they do not run commands or open applications. Names contain 1–64

@@ -1,9 +1,11 @@
 //! Main-thread DirectComposition surfaces. All visible contents come from core scenes.
 //! A shared D3D/D2D device serves every monitor; unchanged scenes are never redrawn.
 mod drop_preview;
+mod launch_previews;
 mod preview_window;
 mod workspace_preview;
 pub use drop_preview::DropPreview;
+pub(crate) use launch_previews::LaunchPreviews;
 use preview_window::PreviewWindow;
 use workspace_preview::WorkspacePreview;
 #[cfg(test)]
@@ -1886,6 +1888,7 @@ impl NativeEdge {
 /// Keep this on the message-loop thread, dropping it before COM is uninitialized.
 pub struct Surfaces {
     workspace_preview: WorkspacePreview,
+    launch_previews: LaunchPreviews,
     bars: BTreeMap<MonitorId, Canvas>,
     borders: BTreeMap<WindowId, Canvas>,
     graphics: Graphics,
@@ -1922,6 +1925,7 @@ impl Surfaces {
         let commands = Arc::default();
         Ok(Self {
             workspace_preview: WorkspacePreview::default(),
+            launch_previews: LaunchPreviews::default(),
             bars: BTreeMap::new(),
             borders: BTreeMap::new(),
             graphics: Graphics::new(Rc::default())?,
@@ -1937,6 +1941,7 @@ impl Surfaces {
     }
     pub fn hide_bars(&mut self) {
         self.workspace_preview = WorkspacePreview::default();
+        self.launch_previews = LaunchPreviews::default();
         // Dropping the canvases destroys the windows and releases their AppBar reservations.
         self.bars.clear();
         if let Some(previous) = &mut self.previous {
@@ -1976,6 +1981,7 @@ impl Surfaces {
                 // fails, the next attempt must redraw all discarded canvases.
                 self.previous = None;
                 self.workspace_preview = WorkspacePreview::default();
+                self.launch_previews = LaunchPreviews::default();
                 self.bars.clear();
                 self.borders.clear();
                 let diagnostics = self.graphics.diagnostics.clone();
@@ -1988,6 +1994,8 @@ impl Surfaces {
                 self.render(world, values, error)
             }
         }?;
+        self.launch_previews
+            .update(world, self.preferences.transparency && !self.preferences.contrast);
         self.update_native_edges(world, values.get("system.theme").map(String::as_str));
         Ok(())
     }

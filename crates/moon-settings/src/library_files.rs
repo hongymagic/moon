@@ -1,4 +1,4 @@
-//! Native, owner-modal dialogs for sharing preset data; never executes a selected file.
+//! Native, owner-modal file dialogs. Selecting a program never launches it.
 use crate::store::{resolve_path, write_atomically};
 use std::{
     fs::File,
@@ -20,16 +20,40 @@ use windows::{
 
 const LIMIT: usize = 65_536;
 
+pub fn pick_workspace_app(owner: HWND) -> Result<Option<String>, String> {
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
+            .map_err(native_error)?;
+    configure(
+        &dialog,
+        false,
+        COMDLG_FILTERSPEC { pszName: w!("Applications (*.exe)"), pszSpec: w!("*.exe") },
+    )?;
+    unsafe { dialog.SetTitle(w!("Choose a workspace application")) }.map_err(native_error)?;
+    let Some(path) = choose(&dialog, owner)? else { return Ok(None) };
+    let text = path.to_str().ok_or("The application path is not valid Unicode.")?;
+    moon_core::config::validate_launch_path(text)?;
+    Ok(Some(text.to_string()))
+}
+
+fn preset_filter() -> COMDLG_FILTERSPEC {
+    COMDLG_FILTERSPEC {
+        pszName: w!("Moon themes and profiles (*.json)"),
+        pszSpec: w!("*.moon-theme.json;*.moon-profile.json;*.json"),
+    }
+}
+
 /// Called on the Settings UI's existing COM apartment.
 pub fn import_file(owner: HWND) -> Result<Option<String>, String> {
     let dialog: IFileOpenDialog =
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
             .map_err(native_error)?;
-    configure(&dialog, false)?;
+    configure(&dialog, false, preset_filter())?;
     unsafe { dialog.SetTitle(w!("Import a Moon theme or profile")) }.map_err(native_error)?;
     let Some(path) = choose(&dialog, owner)? else {
         return Ok(None);
     };
+    validate_path(&path)?;
     let text = read_text(&path)?.ok_or("The selected file no longer exists.")?;
     Ok(Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned()))
 }
@@ -43,7 +67,7 @@ pub fn export_file(owner: HWND, suggested_name: &str, document: &str) -> Result<
     let dialog: IFileSaveDialog =
         unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER) }
             .map_err(native_error)?;
-    configure(&dialog, true)?;
+    configure(&dialog, true, preset_filter())?;
     let name: String = suggested_name
         .chars()
         .take(180)
@@ -66,6 +90,7 @@ pub fn export_file(owner: HWND, suggested_name: &str, document: &str) -> Result<
     let Some(path) = choose(&dialog, owner)? else {
         return Ok(false);
     };
+    validate_path(&path)?;
     // Atomic replacement follows the selected file alias, just like Settings.
     // Recheck the resolved target so an alias cannot select a network/device file.
     let path = resolve_path(&path).map_err(|error| error.message)?;
@@ -75,7 +100,7 @@ pub fn export_file(owner: HWND, suggested_name: &str, document: &str) -> Result<
     Ok(true)
 }
 
-fn configure(dialog: &IFileDialog, save: bool) -> Result<(), String> {
+fn configure(dialog: &IFileDialog, save: bool, filter: COMDLG_FILTERSPEC) -> Result<(), String> {
     unsafe {
         let options = dialog.GetOptions().map_err(native_error)?
             | FOS_FORCEFILESYSTEM
@@ -91,12 +116,7 @@ fn configure(dialog: &IFileDialog, save: bool) -> Result<(), String> {
                     },
             )
             .map_err(native_error)?;
-        dialog
-            .SetFileTypes(&[COMDLG_FILTERSPEC {
-                pszName: w!("Moon themes and profiles (*.json)"),
-                pszSpec: w!("*.moon-theme.json;*.moon-profile.json;*.json"),
-            }])
-            .map_err(native_error)?;
+        dialog.SetFileTypes(&[filter]).map_err(native_error)?;
     }
     Ok(())
 }
@@ -116,7 +136,6 @@ fn choose(dialog: &IFileDialog, owner: HWND) -> Result<Option<PathBuf>, String> 
         let text = name.to_string();
         CoTaskMemFree(Some(name.0.cast()));
         let path = PathBuf::from(text.map_err(|_| "The selected file name is not valid Unicode.")?);
-        validate_path(&path)?;
         Ok(Some(path))
     }
 }

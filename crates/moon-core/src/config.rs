@@ -29,6 +29,9 @@ pub struct Config {
     pub light_palette: BTreeMap<String, String>,
     pub gaps: Gaps,
     pub workspaces: Vec<WorkspaceConfig>,
+    /// Programs opened by an explicit workspace selection, in initial tile order.
+    #[serde(default)]
+    pub workspace_launch: Vec<WorkspaceLaunch>,
     #[serde(default)]
     pub monitors: Vec<MonitorConfig>,
     pub bindings: Bindings,
@@ -68,6 +71,12 @@ pub struct WorkspaceConfig {
     pub monitor: Option<String>,
     #[serde(default)]
     pub gaps: Option<Gaps>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct WorkspaceLaunch {
+    pub workspace: String,
+    pub apps: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -253,6 +262,66 @@ pub fn executable_stem(name: &str) -> &str {
         .filter(|(_, extension)| extension.eq_ignore_ascii_case("exe"))
         .map_or(name, |(stem, _)| stem)
 }
+
+/// Match Win32 process names without persisting the executable's directory.
+pub fn launch_process(path: &str) -> String {
+    executable_stem(path.rsplit('\\').next().unwrap_or_default()).to_lowercase()
+}
+
+/// Validate the same Win32 path syntax on Windows, in portable Settings and
+/// during CLI preflight. The shell receives a file name with no parameters.
+pub fn validate_launch_path(path: &str) -> Result<(), String> {
+    fn component(name: &str) -> bool {
+        let base = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        let port = base.strip_prefix("COM").or_else(|| base.strip_prefix("LPT"));
+        !name.is_empty()
+            && !name.ends_with([' ', '.'])
+            && !name.chars().any(|c| c.is_control() || r#"<>:"/|?*"#.contains(c))
+            && !matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            && !port.is_some_and(|number| {
+                matches!(
+                    number,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+    }
+    if !matches!(path.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..])
+        || path.encode_utf16().count() >= 260
+        || !path[3..].split('\\').all(component)
+        || executable_stem(path) == path
+        || launch_process(path).trim().is_empty()
+    {
+        return Err("Use a full drive-letter path to an .exe file, up to 259 characters, without quotes or arguments.".into());
+    }
+    Ok(())
+}
+
+fn validate_launches(rows: &[WorkspaceLaunch], names: &BTreeSet<&String>) -> Result<(), String> {
+    let mut destinations = BTreeSet::new();
+    let mut processes = BTreeSet::new();
+    for row in rows {
+        if !names.contains(&row.workspace) || !destinations.insert(&row.workspace) {
+            return Err(
+                "workspace-launch requires a unique existing workspace for each app list".into()
+            );
+        }
+        if !(1..=12).contains(&row.apps.len()) {
+            return Err("workspace-launch must have 1 to 12 apps per workspace".into());
+        }
+        for (i, path) in row.apps.iter().enumerate() {
+            validate_launch_path(path).map_err(|error| {
+                format!("workspace-launch {:?}, app {}. {error}", row.workspace, i + 1)
+            })?;
+            if !processes.insert(launch_process(path)) {
+                return Err("workspace-launch can contain each executable name only once".into());
+            }
+            if processes.len() > 64 {
+                return Err("workspace-launch supports up to 64 apps across all workspaces".into());
+            }
+        }
+    }
+    Ok(())
+}
 impl WindowMatch {
     pub fn matches(&self, process: &str, class: &str, title: &str) -> bool {
         self.process.as_ref().is_none_or(|m| m.matches_process(process))
@@ -417,6 +486,7 @@ impl Config {
                 self.color(color)?;
             }
         }
+        validate_launches(&self.workspace_launch, &names)?;
         let mut monitor_names = BTreeSet::new();
         for monitor in &self.monitors {
             if monitor.name.is_empty() || !monitor_names.insert(&monitor.name) {
@@ -1026,6 +1096,71 @@ startup = ['recent-workspace', 'move-workspace left']
                 .unwrap_err();
             assert!(error.message.contains("duplicate key binding"));
         }
+    }
+
+    #[test]
+    fn workspace_launch_paths_are_unambiguous_and_bounded_across_platforms() {
+        let path = r"C:\Program Files\工具\My.Editor.EXE";
+        validate_launch_path(path).unwrap();
+        assert_eq!(launch_process(path), "my.editor");
+        for invalid in [
+            "Editor.exe",
+            r"C:Editor.exe",
+            r"C:/Editor.exe",
+            r"C:\Folder\\Editor.exe",
+            r"C:\..\Editor.exe",
+            r"C:\.\Editor.exe",
+            r"C:\Folder.\Editor.exe",
+            r"\\server\share\app.exe",
+            r"\\?\C:\Editor.exe",
+            r"C:\.exe",
+            r"C:\NUL.exe",
+            r"C:\COM¹\Editor.exe",
+            r"C:\LPT1.txt\Editor.exe",
+            r"C:\a:Editor.exe",
+            r"C:\a?.exe",
+            r"C:\Apps\Editor.exe --flag",
+            r#""C:\Editor.exe""#,
+            r"C:\fake.bat",
+            r"C:\App.lnk",
+            "C:\\a\0.exe",
+            "💬.exe",
+        ] {
+            assert!(validate_launch_path(invalid).is_err(), "{invalid:?}");
+        }
+        assert!(validate_launch_path(&format!(r"C:\{}.exe", "a".repeat(252))).is_ok());
+        assert!(validate_launch_path(&format!(r"C:\{}.exe", "💬".repeat(127))).is_err());
+    }
+
+    #[test]
+    fn workspace_launch_defaults_off_and_validates_names_and_limits() {
+        assert!(Config::load("").unwrap().workspace_launch.is_empty());
+        let entry = r"{workspace='1', apps=['C:\Editor.exe']}";
+        let load = |rows: &str| Config::load(&format!("workspace-launch = [{rows}]"));
+        assert_eq!(load(entry).unwrap().workspace_launch[0].apps, [r"C:\Editor.exe"]);
+        for bad in [
+            format!("{entry},{entry}"),
+            format!(r"{entry},{{workspace='2', apps=['D:\Other\EDITOR.EXE']}}"),
+            entry.replace("'1'", "'Unknown'"),
+            entry.replace(r"'C:\Editor.exe'", ""),
+            entry.replace("apps=", "shell=true, apps="),
+        ] {
+            assert!(load(&bad).is_err());
+        }
+        let mut config = Config {
+            workspace_launch: (1..=6)
+                .map(|n| WorkspaceLaunch {
+                    workspace: n.to_string(),
+                    apps: (0..12).map(|i| format!(r"C:\App{n}-{i}.exe")).collect(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(config.validate().is_err());
+        config.workspace_launch[5].apps.truncate(4);
+        config.validate().unwrap();
+        config.workspace_launch[0].apps.push(r"D:\Extra.exe".into());
+        assert!(config.validate().is_err());
     }
 
     #[test]

@@ -463,6 +463,33 @@ impl Tree {
         self.snapshot_node(self.root)
     }
 
+    /// Join two disjoint groups in proportion to their leaf counts, retaining
+    /// the relative sizes and nested splits of each group.
+    pub(crate) fn append_group(&mut self, other: &Tree) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        let other_share = other.len() as f64 / (self.len() + other.len()) as f64;
+        let root = self.root;
+        let start = self.children(root).len();
+        if self.root_axis() == other.root_axis() || other.len() == 1 {
+            for &child in other.children(other.root) {
+                self.build_from(&other.snapshot_node(child), root);
+            }
+        } else {
+            self.build_from(&other.snapshot(), root);
+        }
+        for index in 0..self.children(root).len() {
+            let child = self.children(root)[index];
+            self.node_mut(child).share *=
+                if index < start { 1.0 - other_share } else { other_share };
+        }
+    }
+
     /// Rebuilds a tree from a snapshot, keeping only windows `keep` accepts.
     /// A snapshot that breaks the invariants falls back to a flat tree with
     /// the same windows in the same order, so a damaged journal loses sizes

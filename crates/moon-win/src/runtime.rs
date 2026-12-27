@@ -693,7 +693,40 @@ pub fn shell_launch(command: &str) -> Result<()> {
 }
 
 pub fn shell_execute(file: &str, arguments: &str) -> Result<()> {
-    shell_execute_desktop(BSTR::from(file), VARIANT::from(arguments))
+    shell_execute_desktop(BSTR::from(file), VARIANT::from(arguments), || true)
+}
+
+/// Run on the workspace launch worker. Recheck the input desktop and the
+/// reservation after potentially slow file operations and COM setup.
+pub fn open_workspace_app(file: &str, active: impl Fn() -> bool) -> bool {
+    use windows::Win32::{
+        Storage::FileSystem::GetDriveTypeW,
+        System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
+    };
+    fn local(path: &str) -> bool {
+        if moon_core::config::validate_launch_path(path).is_err() {
+            return false;
+        }
+        let root = wide(std::ffi::OsStr::new(&path[..3]));
+        matches!(
+            unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) },
+            DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK
+        )
+    }
+    if !active() || !local(file) {
+        return false;
+    }
+    let Ok(resolved) = Path::new(file).canonicalize() else { return false };
+    let Some(name) = resolved.to_str() else { return false };
+    let name = name.strip_prefix(r"\\?\").unwrap_or(name);
+    if !local(name)
+        || !resolved.is_file()
+        || moon_core::config::launch_process(name) != moon_core::config::launch_process(file)
+    {
+        return false;
+    }
+    let Ok(_apartment) = crate::platform::Apartment::new() else { return false };
+    active() && shell_execute_desktop(BSTR::from(name), VARIANT::from(""), active).is_ok()
 }
 
 pub fn shell_execute_args(file: &Path, arguments: &[std::ffi::OsString]) -> std::io::Result<()> {
@@ -701,11 +734,11 @@ pub fn shell_execute_args(file: &Path, arguments: &[std::ffi::OsString]) -> std:
     let file = BSTR::from_wide(&file.as_os_str().encode_wide().collect::<Vec<_>>());
     let mut parameters = shell_parameters(arguments)?;
     parameters.pop(); // BSTR stores its length separately.
-    shell_execute_desktop(file, VARIANT::from(BSTR::from_wide(&parameters)))
+    shell_execute_desktop(file, VARIANT::from(BSTR::from_wide(&parameters)), || true)
         .map_err(std::io::Error::other)
 }
 
-fn shell_execute_desktop(file: BSTR, arguments: VARIANT) -> Result<()> {
+fn shell_execute_desktop(file: BSTR, arguments: VARIANT, active: impl Fn() -> bool) -> Result<()> {
     unsafe {
         let shells: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
         let mut hwnd = 0;
@@ -723,6 +756,12 @@ fn shell_execute_desktop(file: BSTR, arguments: VARIANT) -> Result<()> {
             view.GetItemObject(SVGIO_BACKGROUND)?;
         let folder: IShellFolderViewDual = background.cast()?;
         let shell: IShellDispatch2 = folder.Application()?.cast()?;
+        if !active() {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_ABORT,
+                "Workspace launch cancelled",
+            ));
+        }
         shell.ShellExecute(
             &file,
             &arguments,

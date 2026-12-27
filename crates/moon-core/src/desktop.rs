@@ -348,7 +348,9 @@ impl Layout {
 #[derive(Clone, Debug)]
 struct Checkpoint {
     layout: Layout,
+    revision: u64,
     app_workspaces: Arc<BTreeMap<String, String>>,
+    saved_layouts: Arc<BTreeMap<String, crate::world::SavedLayout>>,
     label: String,
     config: crate::config::Config,
     monitors: Vec<crate::world::Monitor>,
@@ -395,7 +397,9 @@ impl LayoutUndo {
         if layout != Layout::capture(after) {
             self.checkpoint = Some(Checkpoint {
                 layout,
+                revision: before.revision,
                 app_workspaces: before.app_workspaces.clone(),
+                saved_layouts: before.saved_layouts.clone(),
                 label: label.into(),
                 config: after.config.clone(),
                 monitors: after.monitors.clone(),
@@ -471,6 +475,8 @@ impl LayoutUndo {
         // A swap may move two windows of the same application. Restore its exact
         // pre-edit choice instead of letting window ID order choose a workspace.
         next.app_workspaces = checkpoint.app_workspaces.clone();
+        next.saved_layouts = checkpoint.saved_layouts.clone();
+        next.undo_launches(checkpoint.revision);
         for (&id, saved) in &checkpoint.layout.windows {
             let window = next.windows.get_mut(&id).expect("matched window set");
             let workspace_changed = window.workspace != saved.workspace;

@@ -158,6 +158,53 @@ using these actions. Games, fullscreen windows and app dialogs are excluded.
 The bar's miniature workspace map uses layout geometry without capturing
 window contents. Set `workspace-previews = false` in `[bar]` to disable it.
 
+### Apps on switch
+
+Use **Workspaces → Apps on switch** to browse for local executables. The
+equivalent top-level TOML entry for a workspace with two apps is
+
+```toml
+workspace-launch = [
+  { workspace = "3", apps = ['C:\Apps\Editor.exe', 'C:\Apps\Chat.exe'] },
+]
+```
+
+Use a full path on a local drive. Each entry must name an executable without
+arguments, up to 259 UTF-16 units. Each workspace can list up to 12 apps and
+the configuration can list up to 64. Executable names must be unique across
+lists. The picker only selects a file. Select the workspace explicitly with
+its keyboard shortcut, bar button or `moon workspace NAME` to run the list.
+Selecting it again while apps are opening keeps the original deadline.
+Startup and reload hooks, restart recovery, moving a window with follow,
+and focusing a window on another workspace do not trigger a launch.
+
+Moon matches a normal window by its process name, ignoring case and the
+final `.exe`. A single eligible existing tile can move from another workspace.
+An explicit conflicting routing rule takes precedence. Multiple matching
+windows, minimized windows, floating windows and protected games stay in
+place and suppress another launch. Choose the executable that owns the
+document window. A launcher that opens a different process cannot fill its
+slot. The first available configured tile takes focus when the workspace opens.
+
+Moon uses the ordinary desktop shell, without command text or arguments.
+The shell can open apps in any order. Moon reserves their tile positions
+until each app arrives, fails or reaches its 15-second deadline. The
+outlines are temporary and let clicks pass through. Check Moon's error
+message and the executable path if a slot expires. A later explicit selection
+can retry. Pause, game protection or an input desktop change cancels pending
+work. An app already started by Explorer remains open.
+
+Arrange the tiles once every listed app has one eligible window. The last
+complete layout survives closing apps, exiting Moon and starting it again.
+Changing the app order or membership starts a new layout. The local file
+`config.app-workspaces-v1.layouts.json` beside `config.toml` stores workspace
+names, process names and split geometry. It contains no window titles,
+native window handles or executable paths. App paths stay in the local
+configuration and are excluded from themes and profiles. To stop launching
+apps, remove them from **Apps on switch** and save.
+
+### Saving and applying changes
+
 Theme and profile persistence and native file sharing are described in
 [the desktop library](desktop-library.md). Health controls on About expose pause,
 reload and confirmed restoration, with unavailable actions disabled while the

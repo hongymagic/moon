@@ -494,7 +494,8 @@ h3 {
 }
 .fields input,
 .fields select,
-.fields textarea {
+.fields textarea,
+.launch-row input {
   width: 100%;
   min-width: 0;
   border: 1px solid var(--line);
@@ -973,7 +974,7 @@ dialog .actions {
   }
 }
 
-.control input[aria-invalid="true"],
+input[aria-invalid="true"],
 textarea[aria-invalid="true"] {
   border-color: var(--danger);
 }
@@ -1219,6 +1220,53 @@ button.window-preview:active:not(:disabled) {
 }
 .editor-dialog .notice p {
   margin-bottom: 0;
+}
+.workspace-apps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+.launch-dialog {
+  width: min(720px, 100vw - 32px);
+  max-width: none;
+  overflow-wrap: anywhere;
+}
+.launch-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.launch-row input {
+  font-size: 13px;
+}
+.launch-row button {
+  padding: 8px 10px;
+}
+.launch-dialog > .actions > button:first-child {
+  margin-right: auto;
+}
+.launch-dialog .danger {
+  color: var(--danger);
+}
+@media (max-width: 600px) {
+  .launch-dialog {
+    padding: 18px;
+  }
+  .launch-row {
+    grid-template-columns: 16px minmax(0, 1fr);
+  }
+  .launch-row .actions {
+    grid-column: 1 / -1;
+    gap: 4px;
+  }
+  .launch-row button {
+    padding: 8px;
+  }
 }
 .library-card {
   padding: 20px;

@@ -519,6 +519,25 @@
         "name"
       ],
       "type": "object"
+    },
+    "WorkspaceLaunch": {
+      "additionalProperties": false,
+      "properties": {
+        "apps": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace",
+        "apps"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -648,6 +667,14 @@
       "default": true,
       "description": "Animate workspace switches without changing tiled window arrangements.",
       "type": "boolean"
+    },
+    "workspace-launch": {
+      "default": [],
+      "description": "Programs opened by an explicit workspace selection, in initial tile order.",
+      "items": {
+        "$ref": "#/$defs/WorkspaceLaunch"
+      },
+      "type": "array"
     },
     "workspaces": {
       "items": {
