@@ -18,6 +18,16 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class MoonGameFixture {
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool IsWow64Process2(IntPtr process,out ushort image,out ushort native);
+    public static string NativeBuild(IntPtr process) {
+        ushort image,native;
+        if(!IsWow64Process2(process,out image,out native))throw new Win32Exception();
+        if(image!=0)throw new InvalidOperationException("The foreground fixture must run natively.");
+        if(native==0xaa64)return "arm64";
+        if(native==0x8664)return "x64";
+        throw new InvalidOperationException("Unsupported Windows machine type.");
+    }
     [StructLayout(LayoutKind.Sequential)] struct Keys {public ushort key,scan; public uint flags,time; public UIntPtr extra;}
     [StructLayout(LayoutKind.Sequential)] struct Mouse {public int x,y; public uint data,flags,time; public UIntPtr extra;}
     [StructLayout(LayoutKind.Explicit)] struct Value {[FieldOffset(0)] public Keys keys; [FieldOffset(0)] public Mouse mouse;}
@@ -127,6 +137,8 @@ $checks=[Collections.Generic.List[string]]::new()
 $skip=$null
 $observed=$null
 $errorMessage=$null
+$architecture=$null
+$roundTrip=@()
 function Passed([string]$Name) {$checks.Add($Name);Write-Host "PASS $Name"}
 try {
     $start=[Diagnostics.ProcessStartInfo]::new()
@@ -143,6 +155,13 @@ try {
     $originalTop=[MoonGameFixture]::WorkTop($game)
     $ready=(Invoke-MoonNative $moon @('start','--background','--only','testwin','--hook','--surfaces','--config',$config)).Output | ConvertFrom-Json
     $owned=[int]$ready.process_id
+    $daemon=[Diagnostics.Process]::GetProcessById($owned)
+    try {
+        $architecture=[MoonGameFixture]::NativeBuild($daemon.Handle)
+        if ([MoonGameFixture]::NativeBuild($helper.Handle) -ne $architecture) {
+            throw 'Moon and its helper must use the same native architecture.'
+        }
+    } finally { $daemon.Dispose() }
     if (!(Try-Set-MoonTestForeground $desktop $helper.Id)) {
         if (!$AllowBackgroundDesktop) {throw 'Windows did not grant native foreground to the desktop fixture.'}
         $skip='This runner has no interactive foreground. Native input assertions run on the interactive Windows job.'
@@ -172,12 +191,18 @@ try {
     }
     if ((Query-GameFixture world).paused) {throw 'Moon consumed the binding during play.'}
     Passed 'Bound key down and up reach the game'
+    $roundTrip+=@([MoonTestForeground]::GetForegroundWindow().ToInt64())
     [MoonGameFixture]::Chord($game,$helper.Id,9,$false)
     Wait-GameFocus $desktop $false
+    $roundTrip+=@([MoonTestForeground]::GetForegroundWindow().ToInt64())
     Wait-MoonCondition -Description 'bar restored over desktop' -Condition {[MoonGameFixture]::Bars($desktop,$owned) -eq 1}
     Wait-MoonCondition -Description 'emergency chord reserved again on the desktop' -Condition {![MoonGameFixture]::EmergencyAvailable()}
     [MoonGameFixture]::Chord($desktop,$helper.Id,9,$false)
     Wait-GameFocus $game $true
+    $roundTrip+=@([MoonTestForeground]::GetForegroundWindow().ToInt64())
+    if ($game -eq $desktop -or $roundTrip[0] -ne $game -or $roundTrip[1] -ne $desktop -or $roundTrip[2] -ne $game) {
+        throw 'The two native switches did not return to the original game window.'
+    }
     Passed 'Pass every key releases the emergency hotkey during play and restores it on the desktop'
     Passed 'Two separate native Alt+Tab presses take focus from game to desktop and back'
     [MoonGameFixture]::Chord($game,$helper.Id,9,$false)
@@ -270,6 +295,9 @@ try {
         }
         [IO.Directory]::Delete($folder)
         [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ReportPath))) | Out-Null
-        [IO.File]::WriteAllText($ReportPath,([ordered]@{passed=@($checks.ToArray());skipped=$skip;error=$errorMessage;observed=$observed} | ConvertTo-Json -Depth 7))
+        [IO.File]::WriteAllText($ReportPath,([ordered]@{
+            architecture=$architecture;revision=$env:GITHUB_SHA;foreground_round_trip=$roundTrip
+            passed=@($checks.ToArray());skipped=$skip;error=$errorMessage;observed=$observed
+        } | ConvertTo-Json -Depth 7))
     }
 }

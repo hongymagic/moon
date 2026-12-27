@@ -86,7 +86,6 @@ public static class MoonIntegrationNative {
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll",SetLastError=true)] public static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll",SetLastError=true)] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
@@ -228,7 +227,8 @@ function Focus-EffectWindow([long]$Id) {
     Assert-HelperIdentity $Id
     $placement = @(Invoke-Moon query windows | Where-Object { [long]$_.id -eq $Id })
     if ($placement.Count -ne 1 -or !$placement[0].visible) { throw 'Refused to focus an inactive binding-effect window.' }
-    if (![MoonIntegrationNative]::SetForegroundWindow([IntPtr]$Id)) { throw 'Windows refused owned binding-effect foreground.' }
+    if (!(Try-Set-MoonTestForeground $Id $helper.Id)) { throw 'Windows refused owned binding-effect foreground.' }
+    Grant-MoonTestForeground $helper.Id $ownedDaemon
     Wait-Until -Seconds 5 -Description 'exact owned native and logical focus' -Condition {
         [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -eq $Id -and [long](Invoke-Moon query world).focused -eq $Id
     }
