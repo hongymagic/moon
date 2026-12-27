@@ -118,10 +118,12 @@ impl World {
                 .iter()
                 .filter_map(|(&id, w)| {
                     let scratchpad = w.scratchpad?;
-                    self.can_stash(id).then_some((scratchpad.last_used, id))
+                    // A newly stashed window can be more recent than the one
+                    // still on screen. Always rotate to a hidden window first.
+                    self.can_stash(id).then_some((scratchpad.shown, scratchpad.last_used, id))
                 })
                 .min()
-                .map(|(_, id)| id)
+                .map(|(_, _, id)| id)
         }) else {
             return Ok(());
         };
@@ -138,7 +140,12 @@ impl World {
         let window = self.windows.get_mut(&id).unwrap();
         let rect = window.floating_rect;
         window.floating_rect = area.centered(Size { width: rect.width, height: rect.height });
-        window.scratchpad = Some(Scratchpad { shown: true, last_used: self.revision });
+        if let Some(scratchpad) = &mut window.scratchpad
+            && !scratchpad.shown
+        {
+            scratchpad.shown = true;
+            scratchpad.last_used = self.revision;
+        }
         self.set_focus(Some(id));
         Ok(())
     }

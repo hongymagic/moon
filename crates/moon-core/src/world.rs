@@ -1453,7 +1453,6 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             }
             | Event::Command(
                 Command::Focus(_)
-                    | Command::ScratchpadShow
                     | Command::FocusNext
                     | Command::FocusPrevious
                     | Command::Workspace(_)
@@ -1869,6 +1868,37 @@ commands = [{commands}]
             assert_eq!(dialog.placement.mode_source, ModeSource::Dialog);
             assert_eq!(w.app_workspaces, history);
         }
+    }
+
+    #[test]
+    fn scratchpad_show_prefers_a_hidden_window_over_the_one_already_shown() {
+        let mut w = world();
+        apply(&mut w, Event::WindowAdded(window(1)));
+        apply(&mut w, Event::Command(Command::ScratchpadStash));
+        apply(&mut w, Event::Command(Command::ScratchpadShow));
+        apply(&mut w, Event::WindowAdded(window(2)));
+        apply(&mut w, Event::Command(Command::ScratchpadStash));
+        assert_eq!(w.shown_scratchpad(), Some(WindowId(1)));
+        apply(&mut w, Event::Command(Command::ScratchpadShow));
+        assert_eq!(w.shown_scratchpad(), Some(WindowId(2)));
+        assert_eq!(w.focused, Some(WindowId(2)));
+        apply(&mut w, Event::Command(Command::ScratchpadShow));
+        assert_eq!(w.shown_scratchpad(), Some(WindowId(1)));
+    }
+
+    #[test]
+    fn scratchpad_show_no_op_keeps_focus_and_the_last_undo_checkpoint() {
+        let mut w = world();
+        apply(&mut w, Event::WindowAdded(window(1)));
+        let show = || Event::Command(Command::ScratchpadShow);
+        assert_eq!(reduce(&w, show()).unwrap().plan.focus, None);
+        apply(&mut w, Event::Command(Command::ScratchpadStash));
+        let first = reduce(&w, show()).unwrap().world;
+        let again = reduce(&first, show()).unwrap().world;
+        let mut undo = crate::desktop::LayoutUndo::default();
+        assert!(undo.record(&w, &first, "Show"));
+        assert!(!undo.record(&first, &again, "Show"));
+        assert_eq!(undo.transition(&again).unwrap().world.shown_scratchpad(), None);
     }
 
     #[test]
