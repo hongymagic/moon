@@ -10,6 +10,8 @@ Add-Type -Namespace MoonCI -Name InputLayouts -MemberDefinition @'
     public static extern int GetKeyboardLayoutList(int count, IntPtr layouts);
     [DllImport("user32.dll")]
     public static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
     [DllImport("input.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
     public static extern bool InstallLayoutOrTip(string layout,uint flags);
 '@
@@ -21,6 +23,22 @@ try {
         $layout = if ($lang -eq 0x809) { '0409:00000409' } else { '0809:00000809' }
         if (![MoonCI.InputLayouts]::InstallLayoutOrTip($layout,0)) { throw 'Could not enable the second keyboard layout.' }
         $additional = $layout
+        # Applying a second layout on a fresh desktop can outlast the installer
+        # call. Require a quiet foreground before starting the first burst.
+        # Once a test starts, any loss of its foreground window still fails it.
+        $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        $quiet = [Diagnostics.Stopwatch]::StartNew()
+        $foreground = [MoonCI.InputLayouts]::GetForegroundWindow()
+        do {
+            Start-Sleep -Milliseconds 100
+            $active = [MoonCI.InputLayouts]::GetForegroundWindow()
+            if ($active -ne $foreground -or [MoonCI.InputLayouts]::GetKeyboardLayoutList(0,[IntPtr]::Zero) -lt 2) {
+                $foreground = $active
+                $quiet.Restart()
+            }
+            if ($elapsed.Elapsed.TotalSeconds -ge 30) { throw 'The keyboard layouts and desktop did not settle.' }
+        } while ($quiet.Elapsed.TotalSeconds -lt 5)
+        Write-Host "Keyboard layouts and desktop settled after $($elapsed.ElapsedMilliseconds) ms."
     }
     $cases = @(
         'hooks::tests::held_alt_shift_renewal_preserves_hkl_and_plain_trigger'

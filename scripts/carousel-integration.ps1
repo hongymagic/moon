@@ -17,10 +17,26 @@ if(Test-Path $journal){throw 'A previous recovery journal needs restoration befo
 Add-Type -TypeDefinition @'
 using System;using System.Collections.Generic;using System.Runtime.InteropServices;using System.Text;
 public static class MoonCarouselIntegration {
+ [ComImport,Guid("A5CD92FF-29BE-454C-8D04-D82879FB3F1B"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+ interface IDesktopManager {
+  [PreserveSig]int IsWindowOnCurrentVirtualDesktop(IntPtr window,[MarshalAs(UnmanagedType.Bool)]out bool current);
+  [PreserveSig]int GetWindowDesktopId(IntPtr window,out Guid desktop);
+ }
+ [DllImport("user32.dll")]static extern bool IsWindowVisible(IntPtr window);
+ public static bool OnDesktop(long[] windows){
+  var manager=(IDesktopManager)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("AA509086-5CA9-4C25-8F95-589D3C07B48A")));
+  foreach(long id in windows){
+   var window=new IntPtr(id);
+   Guid desktop;bool current;
+   if(!IsWindowVisible(window) || manager.GetWindowDesktopId(window,out desktop)!=0 || desktop==Guid.Empty ||
+      manager.IsWindowOnCurrentVirtualDesktop(window,out current)!=0 || !current)return false;
+  }
+  return true;
+ }
  [StructLayout(LayoutKind.Sequential)]public struct Rect{public int Left,Top,Right,Bottom;}
  delegate bool EnumProc(IntPtr h,IntPtr p);
  [DllImport("user32.dll")]static extern bool EnumWindows(EnumProc c,IntPtr p);
- [DllImport("user32.dll")]static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
+ [DllImport("user32.dll")]public static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern int GetClassName(IntPtr h,StringBuilder s,int n);
  [DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr GetProp(IntPtr h,string key);
@@ -216,9 +232,13 @@ matches=[{title={equals="moon handoff fixture 1"}}]
   $fixture.EnvironmentVariables.Remove('MOON_TESTWIN_HANDOFF_STALL')
   $fixture.Arguments=[string]$Count
   $fast=[Diagnostics.Process]::Start($fixture)
-  Wait-MoonCondition -Description 'all owned handoff windows' -Condition {
-   [MoonCarouselIntegration]::Windows($fast.Id,'MoonTestWindow').Length -eq $Count -and
-   [MoonCarouselIntegration]::Windows($slow.Id,'MoonTestWindow').Length -eq 1
+  # EnumWindows can see new HWNDs before Explorer has a view for each one.
+  # This test requires actual shell cloaks, including for the 32-window burst.
+  Wait-MoonCondition -Description 'all owned handoff windows assigned to the current desktop' -Condition {
+   $incoming=[MoonCarouselIntegration]::Windows($fast.Id,'MoonTestWindow')
+   $stalled=[MoonCarouselIntegration]::Windows($slow.Id,'MoonTestWindow')
+   $incoming.Length -eq $Count -and $stalled.Length -eq 1 -and
+    [MoonCarouselIntegration]::OnDesktop($incoming+$stalled)
   }
   $slowHwnd=[IntPtr][MoonCarouselIntegration]::Windows($slow.Id,'MoonTestWindow')[0]
   $owned=(Moon -Words @('start','--background','--only','testwin','--hook','--config',$config)).process_id
@@ -369,7 +389,16 @@ try {
  $report=[pscustomobject]@{passed=$true;checks=$checks.ToArray();foreground_checked=$foregroundAvailable;animation_active_observed=$activeObserved;handoff_samples=@{animated=$animatedHandoffSamples;instant=$instantHandoffSamples;stalled=$load};moon_sha256=(Get-FileHash $moon -Algorithm SHA256).Hash;config=$config;measurement=[pscustomobject]@{enabled=[bool]$Measure;bar_and_borders=[bool]$Measure;monitors=$measurementMonitors;switches=$measurements.ToArray();clock_scope='Direct IPC request through disappearance of the owned overlay HWND; not hook-to-placement or compositor presentation latency'}}
  [IO.File]::WriteAllText($ReportPath,($report|ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false));$report|ConvertTo-Json -Depth 12
 }catch{
- if($script:lastObserved){[IO.File]::WriteAllText(($ReportPath+'.failure.json'),($script:lastObserved|ConvertTo-Json -Depth 30),[Text.UTF8Encoding]::new($false))}
+ if($script:lastObserved){
+  if($env:GITHUB_ACTIONS -eq 'true' -and $script:lastObserved.foreground){
+   [uint32]$owner=0
+   if([MoonCarouselIntegration]::GetWindowThreadProcessId([IntPtr]$script:lastObserved.foreground,[ref]$owner)){
+    $process=Get-Process -Id $owner -ErrorAction SilentlyContinue
+    if($process){Write-Host "Last observed foreground process was $($process.ProcessName)."}
+   }
+  }
+  [IO.File]::WriteAllText(($ReportPath+'.failure.json'),($script:lastObserved|ConvertTo-Json -Depth 30),[Text.UTF8Encoding]::new($false))
+ }
  throw
 }finally{
  try {if($owned){Stop-OwnedDaemon}}

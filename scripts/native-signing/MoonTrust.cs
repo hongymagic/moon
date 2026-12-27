@@ -5,7 +5,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
@@ -14,60 +13,7 @@ using System.Security.Principal;
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 internal static class MoonTrust
 {
-    const string RegistryPath = @"SOFTWARE\MoonWM\LocalSigning";
-    const string SubjectPrefix = "CN=Moon UIAccess ";
     const string CodeSigning = "1.3.6.1.5.5.7.3.3";
-    static readonly string ProgramFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-    static readonly string InstallDirectory = Path.Combine(ProgramFiles, "Moon");
-
-    static bool TrustedOwner(SecurityIdentifier sid)
-    {
-        return sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
-               sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) ||
-               sid.Value == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"; // TrustedInstaller
-    }
-
-    static void CheckAccess(FileSystemInfo item)
-    {
-        if ((item.Attributes & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("Remove the link at " + item.FullName + " before installing.");
-        var directory = item as DirectoryInfo;
-        FileSystemSecurity acl = directory == null ? (FileSystemSecurity)((FileInfo)item).GetAccessControl()
-                                                    : directory.GetAccessControl();
-        if (!TrustedOwner((SecurityIdentifier)acl.GetOwner(typeof(SecurityIdentifier))))
-            throw new IOException("Windows administrators must own " + item.FullName);
-        var raw = new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(), 0);
-        if (raw.DiscretionaryAcl == null) throw new IOException("Missing access rules on " + item.FullName);
-        foreach (GenericAce ace in raw.DiscretionaryAcl)
-        {
-            var rule = ace as QualifiedAce;
-            if (rule == null) throw new IOException("Unrecognized access rule on " + item.FullName);
-            if (rule.AceQualifier != AceQualifier.AccessAllowed || TrustedOwner(rule.SecurityIdentifier)) continue;
-            if ((rule.AceFlags & AceFlags.InheritOnly) != 0 &&
-                rule.SecurityIdentifier.IsWellKnown(WellKnownSidType.CreatorOwnerSid)) continue;
-            const int writable = (int)(FileSystemRights.Write | FileSystemRights.Delete |
-                FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions |
-                FileSystemRights.TakeOwnership) | 0x50000000; // GENERIC_ALL | GENERIC_WRITE
-            if ((rule.AccessMask & writable) != 0) throw new IOException("Remove non-administrator write access to " + item.FullName);
-        }
-    }
-
-    static void CheckTree(FileSystemInfo item)
-    {
-        CheckAccess(item);
-        var directory = item as DirectoryInfo;
-        if (directory != null)
-            foreach (var child in directory.EnumerateFileSystemInfos()) CheckTree(child);
-    }
-
-    internal static void CheckInstallationPath()
-    {
-        CheckAccess(new DirectoryInfo(ProgramFiles));
-        // Enumerating the directory entry also detects dangling reparse points.
-        foreach (var item in new DirectoryInfo(ProgramFiles).EnumerateFileSystemInfos("Moon"))
-            CheckTree(item);
-    }
-
     [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool WTSQuerySessionInformation(IntPtr server, int session, int info, out IntPtr value, out int bytes);
     [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr value);
@@ -231,7 +177,7 @@ internal static class MoonTrust
 
     internal static X509Certificate2 CreateSigner(RSA key)
     {
-        var request = new CertificateRequest(SubjectPrefix + Guid.NewGuid().ToString("N"), key,
+        var request = new CertificateRequest(InstallationSecurity.SubjectPrefix + Guid.NewGuid().ToString("N"), key,
             HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
         request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
@@ -239,26 +185,12 @@ internal static class MoonTrust
         return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddYears(3));
     }
 
-    static void RemoveReceipt(RegistryKey receipts, X509Store roots, string name)
-    {
-        var bytes = receipts.GetValue(name) as byte[];
-        if (bytes == null) throw new InvalidDataException("Unreadable Moon signing receipt.");
-        using (var cert = new X509Certificate2(bytes))
-        {
-            if (cert.Thumbprint != name || !cert.Subject.StartsWith(SubjectPrefix, StringComparison.Ordinal))
-                throw new InvalidDataException("Mismatched Moon signing receipt.");
-            roots.Remove(cert);
-        }
-        receipts.DeleteValue(name);
-        receipts.Flush();
-    }
-
     static void Stage(RegistryKey receipts, X509Store roots)
     {
         string directory = AppDomain.CurrentDomain.BaseDirectory;
         string daemon = Path.Combine(directory, "moon.exe");
-        CheckAccess(new DirectoryInfo(directory));
-        CheckAccess(new FileInfo(daemon));
+        InstallationSecurity.CheckAccess(new DirectoryInfo(directory));
+        InstallationSecurity.CheckAccess(new FileInfo(daemon));
         using (var hash = SHA256.Create())
         using (var stream = File.OpenRead(daemon))
         {
@@ -282,7 +214,7 @@ internal static class MoonTrust
             }
             catch
             {
-                RemoveReceipt(receipts, roots, leaf.Thumbprint);
+                InstallationSecurity.RemoveReceipt(receipts, roots, leaf.Thumbprint);
                 receipts.DeleteValue("Pending", false);
                 throw;
             }
@@ -297,7 +229,14 @@ internal static class MoonTrust
             LegacyMigration.Run(operation);
             return;
         }
-        if (operation == "check") { CheckInstallationPath(); return; }
+        if (operation == "check") { InstallationSecurity.CheckInstallationPath(); return; }
+        if (operation == "check-removal") { CheckSessionJournal(); return; }
+        if (operation == "commit-live")
+        {
+            // The previous signer must remain trusted until the successor is accepted.
+            Verify(Path.Combine(InstallationSecurity.InstallDirectory, "moon.exe"));
+            return;
+        }
         if (operation == "verify-publisher")
         {
             Verify(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "moon.exe"));
@@ -309,7 +248,7 @@ internal static class MoonTrust
         string keep = null;
         if (operation != "remove")
         {
-            string daemon = Path.Combine(InstallDirectory, "moon.exe");
+            string daemon = Path.Combine(InstallationSecurity.InstallDirectory, "moon.exe");
             if (operation == "commit") Verify(daemon);
             // A cancelled repair can encounter the signer of a previous, interrupted
             // setup. Keep its trust if that signed executable is still installed.
@@ -323,8 +262,8 @@ internal static class MoonTrust
                 catch (CryptographicException) { if (operation == "commit") throw; }
             }
         }
-        using (var receipts = operation == "stage" ? Registry.LocalMachine.CreateSubKey(RegistryPath)
-                                                    : Registry.LocalMachine.OpenSubKey(RegistryPath, true))
+        using (var receipts = operation == "stage" ? Registry.LocalMachine.CreateSubKey(InstallationSecurity.RegistryPath)
+                                                    : Registry.LocalMachine.OpenSubKey(InstallationSecurity.RegistryPath, true))
         {
             if (receipts == null) return;
             using (var roots = new X509Store(StoreName.Root, StoreLocation.LocalMachine))
@@ -335,14 +274,14 @@ internal static class MoonTrust
                 {
                     bool pendingOnly = operation == "stage" || operation == "rollback";
                     if (name == "Pending" || name == keep || (pendingOnly && name != pending)) continue;
-                    RemoveReceipt(receipts, roots, name);
+                    InstallationSecurity.RemoveReceipt(receipts, roots, name);
                 }
                 receipts.DeleteValue("Pending", false);
                 if (operation == "stage") { Stage(receipts, roots); return; }
                 if (receipts.ValueCount != 0) return;
             }
         }
-        Registry.LocalMachine.DeleteSubKey(RegistryPath, false);
+        Registry.LocalMachine.DeleteSubKey(InstallationSecurity.RegistryPath, false);
     }
 
     private static int Main(string[] args)

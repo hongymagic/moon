@@ -1,9 +1,10 @@
 mod drag;
+mod update;
 
 use crate::{
     Options, config_path,
     handoff::{Applied, Handoff, Target, frames_match},
-    journal::{self, Journal, OriginalWindow, WorkspaceHistory},
+    journal::{self, Journal, OriginalWindow, UpdateHandoff, WorkspaceHistory},
     load_config,
     workspace_shortcuts::{self, Shortcut, WorkspaceShortcuts},
 };
@@ -106,7 +107,11 @@ impl Drop for StartupRecovery {
         if !self.armed || !self.path.exists() {
             return;
         }
-        let ours = Journal::read(&self.path).is_ok_and(|record| record.owner == process::id());
+        let record = Journal::read(&self.path);
+        if record.as_ref().is_ok_and(update::guarded_elsewhere) {
+            return;
+        }
+        let ours = record.is_ok_and(|record| record.owner == process::id());
         if let Err(error) = journal::restore(&self.path, ours) {
             eprintln!("moon: startup recovery retained for retry: {error:#}");
         }
@@ -201,6 +206,19 @@ fn add_options(command: &mut process::Command, options: &Options) {
     }
 }
 
+fn surfaces_enabled(options: &Options) -> bool {
+    !options.no_surfaces && (options.only.is_none() || options.surfaces)
+}
+
+fn effective_config(options: &Options) -> Result<moon_core::config::Config> {
+    let mut config = load_config(options)?;
+    if !surfaces_enabled(options) {
+        config.bar.enabled = false;
+        config.borders.enabled = false;
+    }
+    Ok(config)
+}
+
 pub fn background(options: Options) -> Result<()> {
     load_config(&options)?;
     let query = json!({"version":1,"id":1,"method":"query","query":"stats"});
@@ -272,17 +290,54 @@ fn record_background_launch<T>(output: &mut impl Write, result: Result<T>) -> Re
     result
 }
 
-pub fn run(options: Options) -> Result<()> {
-    let started = Instant::now();
-    if let Some(pid) = options.wait_parent
-        && let Ok(parent) = runtime::Process::open(pid)
-    {
-        parent.wait();
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Ordinary,
+    Update { parent: u32, birth: u64 },
+    Recovery,
+}
+
+pub fn run(mut options: Options) -> Result<()> {
     let _com = platform::Apartment::new()?;
     let _ = platform::enable_dpi_awareness(); // Manifest may already establish PMv2.
-    let _instance = runtime::Instance::acquire()?;
+    let mut start = match (options.wait_parent, options.update_ready) {
+        (Some(pid), Some(ready)) => {
+            Start::Update { parent: pid, birth: update::preflight(&options, pid, ready)? }
+        }
+        (Some(pid), None) => {
+            if let Ok(parent) = runtime::Process::open(pid) {
+                parent.wait();
+            }
+            Start::Ordinary
+        }
+        _ => Start::Ordinary,
+    };
+    let mut instance = update::acquire(start)?;
+    let mut watchdog = None;
+    // Each scope owns its hooks, surfaces, IPC listeners and the instance
+    // lock. Drop all of them before waiting for the successor to take over.
+    while let Some(standby) = run_session(options.clone(), start, instance, watchdog)? {
+        let Some((reacquired, original)) = standby.supervise()? else {
+            return Ok(());
+        };
+        instance = reacquired;
+        watchdog = Some(original);
+        start = Start::Recovery;
+        options.resume = true;
+        options.takeover = false;
+    }
+    Ok(())
+}
+
+fn run_session(
+    options: Options,
+    start: Start,
+    _instance: runtime::Instance,
+    retained: Option<runtime::InternalChild>,
+) -> Result<Option<update::Standby>> {
+    let started = Instant::now();
     let path = journal::default_path();
+    let mut adoption = update::Adoption::begin(start, &path)?;
     let mut startup_recovery = StartupRecovery { path: path.clone(), armed: true };
     let competitors = competing_managers()?;
     if options.only.is_none() && !competitors.is_empty() {
@@ -295,7 +350,11 @@ pub fn run(options: Options) -> Result<()> {
             );
         }
     }
-    let config = load_config(&options)?;
+    let config = if start == Start::Recovery {
+        Journal::read(&path)?.restart_world()?.config
+    } else {
+        effective_config(&options)?
+    };
     let birth = runtime::process_birth(process::id())?;
     let mut record = Journal::new(birth);
     let mut world =
@@ -303,11 +362,7 @@ pub fn run(options: Options) -> Result<()> {
     if path.exists() {
         if options.resume {
             record = Journal::read(&path)?;
-            let mut saved: World =
-                serde_json::from_value(record.world.clone()).context("read restart state")?;
-            saved.config.remove_retired_workspace_commands();
-            saved.config.validate().map_err(anyhow::Error::msg)?;
-            saved.check().map_err(anyhow::Error::msg)?;
+            let mut saved = record.restart_world()?;
             let mut stale = Vec::new();
             for &id in saved.windows.keys() {
                 let Some(original) = record.windows.get(&id) else {
@@ -340,22 +395,30 @@ pub fn run(options: Options) -> Result<()> {
                     .world;
                 record.windows.remove(&id);
             }
-            saved = world::reduce(&saved, Event::MonitorsChanged(platform::monitors()?))
-                .map_err(anyhow::Error::msg)?
-                .world;
-            world = world::reduce(&saved, Event::ConfigChanged(Box::new(config)))
-                .map_err(anyhow::Error::msg)?
-                .world;
+            // Rebuilding an unchanged configuration can reapply a configured
+            // monitor preference over a live workspace the user moved by hand.
+            let monitors = platform::monitors()?;
+            if start == Start::Ordinary || saved.monitors != monitors {
+                saved = world::reduce(&saved, Event::MonitorsChanged(monitors))
+                    .map_err(anyhow::Error::msg)?
+                    .world;
+            }
+            world = if start != Start::Ordinary && saved.config == config {
+                saved
+            } else {
+                world::reduce(&saved, Event::ConfigChanged(Box::new(config)))
+                    .map_err(anyhow::Error::msg)?
+                    .world
+            };
+            if !adoption.pending {
+                record.adopting_update = None;
+            }
             record.owner = process::id();
             record.owner_birth = birth;
             record.successor = None;
         } else {
             journal::restore(&path, false)?;
         }
-    }
-    if options.no_surfaces || (options.only.is_some() && !options.surfaces) {
-        world.config.bar.enabled = false;
-        world.config.borders.enabled = false;
     }
     let history =
         WorkspaceHistory::open(config_path(&options).with_extension("app-workspaces-v1.json"));
@@ -374,19 +437,25 @@ pub fn run(options: Options) -> Result<()> {
     record.app_workspaces = world.app_workspaces.clone();
     record.saved_layouts = world.saved_layouts.clone();
     // A successor may publish ownership only once its replacement watcher exists.
-    let mut watchdog_command = runtime::internal_command()?;
-    watchdog_command
-        .args(["watchdog", &process::id().to_string(), &birth.to_string()])
-        .arg(&path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut watchdog = runtime::spawn_internal(&mut watchdog_command, runtime::InternalStdio::Null)
-        .context("start recovery watchdog")?;
+    let mut watchdog = if let Some(child) = retained {
+        child
+    } else {
+        let mut watchdog_command = runtime::internal_command()?;
+        watchdog_command
+            .args(["watchdog", &process::id().to_string(), &birth.to_string()])
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        runtime::spawn_internal(&mut watchdog_command, runtime::InternalStdio::Null)
+            .context("start recovery watchdog")?
+    };
     record.save(&path)?;
     let journal_writer = journal::JournalWriter::start(path.clone(), Some(history))?;
     let main = runtime::message_thread();
-    runtime::install_shutdown_handler(main)?;
+    if start != Start::Recovery {
+        runtime::install_shutdown_handler(main)?;
+    }
     let (tx, rx) = mpsc::channel();
     let (hook_tx, hook_rx) = mpsc::channel();
     let hook = Hooks::with_input(
@@ -400,11 +469,7 @@ pub fn run(options: Options) -> Result<()> {
     let (pipe_tx, pipe_rx) = mpsc::channel();
     let _pipe = PipeServer::start(pipe_tx)?;
     forward(pipe_rx, tx.clone(), main, Intake::Request);
-    let surfaces = if options.no_surfaces || (options.only.is_some() && !options.surfaces) {
-        None
-    } else {
-        Some(Surfaces::new()?)
-    };
+    let surfaces = if !surfaces_enabled(&options) { None } else { Some(Surfaces::new()?) };
     let provider_tx = tx.clone();
     let (provider_config, provider_rx) = mpsc::channel();
     if surfaces.is_some() {
@@ -477,20 +542,27 @@ pub fn run(options: Options) -> Result<()> {
         undo: moon_core::desktop::LayoutUndo::default(),
         undo_births: BTreeMap::new(),
     };
+    let mut updates = update::Monitor::new(start);
+    let mut transferred = false;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
         daemon.sync_native_fullscreen()?;
-        daemon.adopt_existing(true)?;
+        daemon.adopt_existing(Some(start))?;
         daemon.refresh_surfaces()?;
-        if daemon.desktop_active() {
+        if start == Start::Ordinary && daemon.desktop_active() {
             daemon.run_commands(daemon.world.config.hooks.startup.clone(), CommandSource::Hook)?;
         }
         daemon.ready_us = started.elapsed().as_micros();
+        if start != Start::Ordinary && watchdog.try_wait()?.is_some() {
+            bail!("The replacement recovery watchdog exited during startup");
+        }
+        adoption.complete(&mut daemon)?;
         println!(
             "moon ready: {} windows, {} monitors; emergency Ctrl+Alt+Shift+F12",
             daemon.world.windows.len(),
             daemon.world.monitors.len()
         );
         let mut maintenance = Instant::now();
+        let mut check_update = false;
         let mut pending = None;
         let frame_timer = runtime::FrameTimer::new();
         while !daemon.quit {
@@ -628,9 +700,19 @@ pub fn run(options: Options) -> Result<()> {
                 daemon.flush_workspace_shortcut(&mut changed, true);
                 daemon.maintain()?;
                 maintenance = Instant::now();
+                check_update = true;
             }
             daemon.refresh_surfaces()?;
             pending = rx.try_recv().ok();
+            // Maintenance itself can enqueue more events. Drain those before
+            // committing, even when a provider wakes us on every timer tick.
+            if check_update && pending.is_none() && !daemon.quit {
+                check_update = false;
+                if updates.poll(&mut daemon, &mut watchdog) {
+                    transferred = true;
+                    break;
+                }
+            }
         }
         Ok(())
     }));
@@ -644,30 +726,34 @@ pub fn run(options: Options) -> Result<()> {
         startup_recovery.armed = false;
         return Err(error);
     }
+    if transferred {
+        startup_recovery.armed = false;
+        return Ok(Some(updates.standby(watchdog)));
+    }
+    drop(updates);
+    if adoption.pending {
+        // The previous manager can resume its journal without restoring
+        // windows. StartupRecovery remains armed if that manager is gone.
+        return outcome
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!("the new Moon process panicked during adoption"))
+            })
+            .map(|_| None);
+    }
     if daemon.restart && matches!(&outcome, Ok(Ok(()))) {
-        let mut restart = runtime::internal_command()?;
-        restart.args(["start", "--resume", "--wait-parent", &process::id().to_string()]);
-        add_options(&mut restart, &daemon.options);
-        restart.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
-        match runtime::spawn_internal(&mut restart, runtime::InternalStdio::Log) {
-            Ok(mut child) => {
-                daemon.journal.successor = Some(child.id());
-                let writer = daemon.journal_writer.as_ref().expect("writer exists until shutdown");
-                match writer.submit(daemon.journal.clone()).and_then(|_| writer.flush()) {
-                    Ok(()) => {
-                        daemon.journal_writer.take();
-                        startup_recovery.armed = false;
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        daemon.journal.successor = None;
-                        daemon.report(error.context("restart handoff was not saved"));
-                    }
+        match daemon.spawn_restart(None) {
+            Ok(mut child) => match daemon.commit_successor(child.id(), None) {
+                Ok(()) => {
+                    startup_recovery.armed = false;
+                    return Ok(None);
                 }
-            }
-            Err(error) => daemon.report(error.into()),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    daemon.report(error.context("restart handoff was not saved"));
+                }
+            },
+            Err(error) => daemon.report(error),
         }
     }
     let _ = daemon.run_commands(daemon.world.config.hooks.shutdown.clone(), CommandSource::Hook);
@@ -687,12 +773,44 @@ pub fn run(options: Options) -> Result<()> {
     recovery?;
     startup_recovery.armed = false;
     match outcome {
-        Ok(result) => result,
+        Ok(result) => result.map(|_| None),
         Err(_) => bail!("window manager panicked; original windows restored"),
     }
 }
 
 impl Daemon {
+    fn spawn_restart(
+        &self,
+        update: Option<(&runtime::UpdateReady, &str)>,
+    ) -> Result<runtime::InternalChild> {
+        let mut restart = runtime::internal_command()?;
+        restart.args(["start", "--resume", "--wait-parent", &process::id().to_string()]);
+        if let Some((ready, version)) = update {
+            restart.args(["--update-ready", version, &ready.id().to_string()]);
+        }
+        add_options(&mut restart, &self.options);
+        restart.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        Ok(runtime::spawn_internal(&mut restart, runtime::InternalStdio::Log)?)
+    }
+
+    fn checkpoint(&self) -> Result<()> {
+        let writer = self.journal_writer.as_ref().expect("writer exists until shutdown");
+        writer.submit(self.journal.clone())?;
+        writer.flush()
+    }
+
+    fn commit_successor(&mut self, pid: u32, handoff: Option<UpdateHandoff>) -> Result<()> {
+        self.journal.successor = Some(pid);
+        self.journal.adopting_update = handoff;
+        if let Err(error) = self.checkpoint() {
+            self.journal.successor = None;
+            self.journal.adopting_update = None;
+            return Err(error);
+        }
+        self.journal_writer.take();
+        Ok(())
+    }
+
     fn desktop_active(&self) -> bool {
         !self.session_suspended && self.hooks.desktop().current().is_some()
     }
@@ -863,7 +981,11 @@ impl Daemon {
         Some(Event::DialogRecognized(id, native_frame))
     }
 
-    fn adopt_existing(&mut self, startup: bool) -> Result<()> {
+    fn adopt_existing(&mut self, start: Option<Start>) -> Result<()> {
+        let startup = start.is_some();
+        // The foreground can be an unmanaged application. Preserve the
+        // journal's logical focus without activating a window on update.
+        let keep_foreground = start != Some(Start::Ordinary);
         let started = Instant::now();
         let foreground = platform::foreground();
         let windows = platform::enumerate_window_ids()?;
@@ -904,7 +1026,7 @@ impl Daemon {
                 plan.close = std::mem::take(&mut effects.close);
                 plan.launch = std::mem::take(&mut effects.launch);
                 plan.control = Some(control);
-                if !startup {
+                if keep_foreground {
                     plan.focus = None;
                 }
                 self.commit_transition(world::Transition { world: next, plan }, kind, started)?;
@@ -928,7 +1050,7 @@ impl Daemon {
                     .world;
             }
             let mut plan = next.plan();
-            if !startup {
+            if keep_foreground {
                 plan.focus = None;
             } else if !self.options.resume {
                 plan.focus = foreground.filter(|id| next.windows.contains_key(id));
@@ -938,7 +1060,9 @@ impl Daemon {
             self.commit_transition(world::Transition { world: next, plan }, kind, started)?;
         } else if startup && !self.quit {
             let mut plan = self.world.plan();
-            if !self.options.resume {
+            if keep_foreground {
+                plan.focus = None;
+            } else if !self.options.resume {
                 plan.focus = foreground.filter(|id| self.world.windows.contains_key(id));
             }
             self.apply(plan, false, false)?;
@@ -1040,6 +1164,7 @@ impl Daemon {
             owner: self.journal.owner,
             owner_birth: self.journal.owner_birth,
             successor: self.journal.successor,
+            adopting_update: self.journal.adopting_update.clone(),
             windows: self.journal.windows.clone(),
             world: serde_json::to_value(&transition.world)?,
             app_workspaces: transition.world.app_workspaces.clone(),
@@ -2045,17 +2170,13 @@ impl Daemon {
         // A manual reload also consumes the file change observed by the watcher.
         // Capture before reading so a concurrent replacement gets another pass.
         self.config_modified = modified(&path);
-        let mut config = match load_config(&self.options) {
+        let config = match effective_config(&self.options) {
             Ok(config) => config,
             Err(error) => {
                 self.report(error);
                 return Ok(());
             }
         };
-        if (self.options.only.is_some() && !self.options.surfaces) || self.options.no_surfaces {
-            config.bar.enabled = false;
-            config.borders.enabled = false;
-        }
         let started = Instant::now();
         let reconcile_apps = config.rules != self.world.config.rules
             || config.gaming.automatic != self.world.config.gaming.automatic;
@@ -2095,7 +2216,7 @@ impl Daemon {
         ))?;
         self.commit_transition(transition, "config", started)?;
         if reconcile_apps {
-            self.adopt_existing(false)?;
+            self.adopt_existing(None)?;
         }
         self.hooks.set_pointer_tracking(
             self.world.config.focus_follows_cursor && self.options.only.is_none(),
@@ -2476,7 +2597,7 @@ impl Daemon {
         }
         if !self.world.paused {
             // Some windows become eligible after the last WinEvent arrives.
-            if let Err(error) = self.adopt_existing(false) {
+            if let Err(error) = self.adopt_existing(None) {
                 self.report(error.context("discover unmanaged windows"));
             }
             if self.quit {
@@ -2954,7 +3075,7 @@ impl Daemon {
             "undo" => serde_json::to_value(self.undo.status(&self.world, self.session_suspended))?,
             "transactions" => serde_json::to_value(&self.diagnostics.transactions)?,
             "stats" => {
-                json!({"process_id":process::id(),"executable":std::env::current_exe()?,"config_path":config_path(&self.options),"config_explicit":self.options.config.is_some(),"carousel_active":self.carousel.is_active(),"workspace_handoff":{"pending":self.handoff_pending(),"retry":self.handoff_retry,"last_duration_us":self.handoff.last_duration.as_micros(),"error":self.handoff_error},"session_suspended":!self.desktop_active(),"input_desktop_generation":self.hooks.desktop().generation(),"credential_prompt_foreground":self.hooks.credential_prompt_foreground(),"paused":self.world.paused,"token":platform::token_capabilities(process::id())?,"uptime_seconds":self.started.elapsed().as_secs_f64(),"ready_us":self.ready_us,"revision":self.world.revision,"managed_windows":self.world.windows.len(),"resources":runtime::resource_stats()?,"surface_pixel_bytes":self.surfaces.as_ref().map_or(0, Surfaces::surface_pixel_bytes),"renderer":self.surfaces.as_ref().map(Surfaces::diagnostics),"hooks":hooks::stats(),"pointer_tracking_active":self.hooks.pointer_tracking_active(),"key_to_placed_us":self.key_latencies,"key_to_dispatch_us":self.dispatch_latencies,"recent_transactions":self.diagnostics.transactions,"last_error":self.error,"last_focus_refusal":self.last_focus_refusal})
+                json!({"process_id":process::id(),"version":env!("MOON_VERSION"),"executable":std::env::current_exe()?,"config_path":config_path(&self.options),"config_explicit":self.options.config.is_some(),"carousel_active":self.carousel.is_active(),"workspace_handoff":{"pending":self.handoff_pending(),"retry":self.handoff_retry,"last_duration_us":self.handoff.last_duration.as_micros(),"error":self.handoff_error},"session_suspended":!self.desktop_active(),"input_desktop_generation":self.hooks.desktop().generation(),"credential_prompt_foreground":self.hooks.credential_prompt_foreground(),"paused":self.world.paused,"token":platform::token_capabilities(process::id())?,"uptime_seconds":self.started.elapsed().as_secs_f64(),"ready_us":self.ready_us,"revision":self.world.revision,"managed_windows":self.world.windows.len(),"resources":runtime::resource_stats()?,"surface_pixel_bytes":self.surfaces.as_ref().map_or(0, Surfaces::surface_pixel_bytes),"renderer":self.surfaces.as_ref().map(Surfaces::diagnostics),"hooks":hooks::stats(),"pointer_tracking_active":self.hooks.pointer_tracking_active(),"key_to_placed_us":self.key_latencies,"key_to_dispatch_us":self.dispatch_latencies,"recent_transactions":self.diagnostics.transactions,"last_error":self.error,"last_focus_refusal":self.last_focus_refusal})
             }
             _ => bail!("unknown query {query:?}"),
         })
@@ -3165,13 +3286,21 @@ pub fn watchdog(words: &[String]) -> Result<()> {
         parent.wait();
     }
     let _com = platform::Apartment::new()?;
-    if !path.exists() {
-        return Ok(());
-    }
-    let record = Journal::read(&path)?;
-    if record.owner != pid || record.owner_birth != birth {
-        return Ok(());
-    }
+    let record = loop {
+        if !path.exists() {
+            return Ok(());
+        }
+        let record = Journal::read(&path)?;
+        if record.owner != pid || record.owner_birth != birth {
+            return Ok(());
+        }
+        if !update::guarded_elsewhere(&record) {
+            break record;
+        }
+        // An unsuccessful successor's watcher gives the still-running
+        // previous manager first chance to reclaim the same windows.
+        thread::sleep(Duration::from_millis(100));
+    };
     if let Some(successor) = record.successor {
         for _ in 0..50 {
             thread::sleep(Duration::from_millis(100));
@@ -3194,6 +3323,9 @@ pub fn watchdog(words: &[String]) -> Result<()> {
     }
     let record = Journal::read(&path)?;
     if record.owner == pid && record.owner_birth == birth {
+        if let Some(handoff) = &record.adopting_update {
+            update::reject(&handoff.version);
+        }
         journal::restore(&path, false)?;
     }
     Ok(())

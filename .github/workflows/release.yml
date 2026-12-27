@@ -1,21 +1,29 @@
 name: Release
 on:
   workflow_call:
+    secrets:
+      MOON_UPDATE_SIGNING_KEY:
+        required: true
+
+# Reserve the release order across both runners, including a waiting draft.
+concurrency:
+  group: moon-main-release
+  queue: max
 
 permissions:
   contents: read
 
 jobs:
-  publish:
+  build:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: windows-2025
     timeout-minutes: 45
-    # Keep every waiting merge. Default group behavior replaces the pending run.
-    concurrency:
-      group: moon-main-release
-      queue: max
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      sequence: ${{ steps.plan.outputs.sequence }}
+      artifact: ${{ steps.packages.outputs.artifact-id }}
     permissions:
-      contents: write
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,6 +43,8 @@ jobs:
           set -euo pipefail
           version=$(bun scripts/release-version.ts)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          sequence=$(git rev-list --first-parent --count "$GITHUB_SHA")
+          echo "sequence=$sequence" >> "$GITHUB_OUTPUT"
           # shellcheck disable=SC2016 # GraphQL declares its own variables.
           state=$(gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f name="${GITHUB_REPOSITORY#*/}" -f tag="$version" \
             -f query='query($owner:String!, $name:String!, $tag:String!) { repository(owner:$owner, name:$name) { release(tagName:$tag) { isDraft tagCommit { oid } } } }' \
@@ -56,6 +66,8 @@ jobs:
         shell: pwsh
         env:
           MOON_RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+          MOON_UPDATE_SEQUENCE: ${{ steps.plan.outputs.sequence }}
+          MOON_UPDATE_COMMIT: ${{ github.sha }}
           MOON_SIGNING_ACCOUNT: ${{ vars.MOON_SIGNING_ACCOUNT }}
           MOON_SIGNING_ENDPOINT: ${{ vars.MOON_SIGNING_ENDPOINT }}
           MOON_SIGNING_PROFILE: ${{ vars.MOON_SIGNING_PROFILE }}
@@ -88,20 +100,107 @@ jobs:
               .\scripts\validate-protected-setup.ps1 -Installer $package.installer -Binary "$build\moon.exe" -SettingsBinary "$build\moon-settings.exe" -Signed:([bool]$env:MOON_SIGNING_ACCOUNT)
             }
           }
+      - name: Transfer the verified packages
+        if: steps.plan.outputs.state != 'published'
+        id: packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: moon-release-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # Keep the signing environment off the machine that executed the installers.
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: moon-updates
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      SEQUENCE: ${{ needs.build.outputs.sequence }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: apps/settings/package.json
+      - name: Recheck release state and main ancestry
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          # On a failed-job rerun the previous publish may have completed.
+          # shellcheck disable=SC2016
+          repo=$(gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f name="${GITHUB_REPOSITORY#*/}" -f tag="$VERSION" \
+            -f query='query($owner:String!, $name:String!, $tag:String!) { repository(owner:$owner, name:$name) { release(tagName:$tag) { isDraft tagCommit { oid } } latestRelease { tagCommit { oid } } } }' \
+            --jq '.data.repository')
+          state=$(jq -er '.release | if . == null then "new" elif .tagCommit.oid != env.GITHUB_SHA then error("Release belongs to a different commit") elif .isDraft then "draft" else "published" end' <<< "$repo")
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          if [[ "$state" == published ]]; then exit 0; fi
+          # A missing ID would download all artifacts from the caller workflow.
+          [[ "$ARTIFACT" =~ ^[0-9]+$ ]]
+          [[ "$VERSION" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]+$ ]]
+          sequence=$(git rev-list --first-parent --count "$GITHUB_SHA")
+          [[ "$SEQUENCE" == "$sequence" ]]
+          latest=$(jq -er 'if .latestRelease == null then "" else .latestRelease.tagCommit.oid end' <<< "$repo")
+          # The visible tag and publication time can increase on a slower, older
+          # merge. Only sign a strict first-parent successor of the promoted build.
+          promote=true
+          if [[ -n "$latest" ]]; then
+            if git merge-base --is-ancestor "$GITHUB_SHA" "$latest"; then
+              promote=false
+            elif ! git rev-list --first-parent "$GITHUB_SHA" | grep -Fx "$latest" >/dev/null; then
+              echo "Refusing to advance the update channel across divergent history" >&2
+              exit 1
+            fi
+          fi
+          echo "promote=$promote" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.plan.outputs.state != 'published'
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: dist
+      - name: Verify all installers before signing the feed
+        if: steps.plan.outputs.state != 'published'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arch in x64 arm64; do
+            name="moon-$VERSION-windows-$arch"
+            (cd dist && sha256sum --check "$name-user-setup.exe.sha256" "$name-uiaccess.exe.sha256" "$name.zip.sha256")
+          done
+      - name: Sign only promoted update targets
+        if: steps.plan.outputs.promote == 'true'
+        shell: bash
+        env:
+          MOON_UPDATE_SIGNING_KEY: ${{ secrets.MOON_UPDATE_SIGNING_KEY }}
+        run: bun scripts/update-feed.ts --dir dist --version "$VERSION" --sequence "$SEQUENCE" --commit "$GITHUB_SHA"
       - name: Publish verified release assets
         if: steps.plan.outputs.state != 'published'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.plan.outputs.version }}
           RELEASE_STATE: ${{ steps.plan.outputs.state }}
+          PROMOTE: ${{ steps.plan.outputs.promote }}
         run: |
           set -euo pipefail
           cd dist
           files=()
+          if [[ "$PROMOTE" == true ]]; then files+=(moon-update-v1.json); fi
           for arch in x64 arm64; do
             name="moon-$VERSION-windows-$arch"
-            sha256sum --check "$name-user-setup.exe.sha256" "$name-uiaccess.exe.sha256" "$name.zip.sha256"
             files+=("$name-user-setup.exe" "$name-user-setup.exe.sha256" "$name-uiaccess.exe" "$name-uiaccess.exe.sha256" "$name.zip" "$name.zip.sha256" "$name.manifest.json")
             for suffix in -setup.exe .zip; do
               # Existing website URLs point to these aliases across releases.
@@ -131,19 +230,17 @@ jobs:
           if [[ "$RELEASE_STATE" == new ]]; then
             gh release create "$VERSION" --draft --verify-tag --target "$GITHUB_SHA" --title "Moon $VERSION" --generate-notes
           fi
+          if [[ "$PROMOTE" == false && "$RELEASE_STATE" == draft ]]; then
+            # A previously interrupted draft may now be older than Latest.
+            stale=$(gh release view "$VERSION" --json assets --jq '.assets | any(.name == "moon-update-v1.json")')
+            if [[ "$stale" == true ]]; then gh release delete-asset "$VERSION" moon-update-v1.json --yes; fi
+          fi
           gh release upload "$VERSION" "${files[@]}" --clobber
           gh release view "$VERSION" --json assets --jq '.assets[] | "\(.digest | ltrimstr("sha256:")) *\(.name)"' | sort > uploaded.sha256
           diff -u expected.sha256 uploaded.sha256
 
-          # A slower CI run may publish an older merge after its descendant.
-          # shellcheck disable=SC2016
-          latest=$(gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f name="${GITHUB_REPOSITORY#*/}" \
-            -f query='query($owner:String!, $name:String!) { repository(owner:$owner, name:$name) { latestRelease { tagCommit { oid } } } }' \
-            --jq '.data.repository.latestRelease.tagCommit.oid // empty')
-          promote=true
-          if [[ -n "$latest" ]] && git merge-base --is-ancestor "$GITHUB_SHA" "$latest"; then promote=false; fi
-          gh release edit "$VERSION" --draft=false --latest="$promote"
-      - name: Verify the four live website downloads
+          gh release edit "$VERSION" --draft=false --latest="$PROMOTE"
+      - name: Verify the live update feed and website downloads
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -151,6 +248,15 @@ jobs:
           set -euo pipefail
           for delay in 0 5 15 30; do
             sleep "$delay"
-            if gh release view --json tagName,assets | bun scripts/verify-website-downloads.ts; then exit 0; fi
+            latest=$(gh release view --json tagName,assets) || continue
+            digest=$(jq -er '.assets[] | select(.name == "moon-update-v1.json") | .digest' <<< "$latest") || continue
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || continue
+            url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/moon-update-v1.json"
+            curl -fsSL --max-time 30 --max-filesize 32768 -o feed.json "$url" || continue
+            echo "${digest#sha256:}  feed.json" | sha256sum --check - || continue
+            if [[ -f dist/moon-update-v1.json ]]; then
+              cmp dist/moon-update-v1.json feed.json || continue
+            fi
+            if bun scripts/verify-website-downloads.ts <<< "$latest"; then exit 0; fi
           done
           exit 1

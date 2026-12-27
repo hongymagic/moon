@@ -10,6 +10,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'install-common.ps1')
+. (Join-Path $PSScriptRoot 'validate-setup-updates.ps1')
 $installer = (Get-Item -LiteralPath $Installer).FullName
 $version = (Get-Item -LiteralPath $Binary).VersionInfo.ProductVersion
 $manifest = [xml][MoonInstallNative]::Manifest($installer)
@@ -44,13 +45,18 @@ function Read-UserPath {
 }
 $originalPath = Read-UserPath
 $arguments = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-')
-function Invoke-Setup([string]$Exe,[string[]]$Extra) {
+function Invoke-Setup([string]$Exe,[string[]]$Extra,[switch]$MustReject) {
     $line = (@($arguments + $Extra) | ForEach-Object { ConvertTo-MoonArgument $_ }) -join ' '
     $process = Start-Process -FilePath $Exe -ArgumentList $line -WindowStyle Hidden -Wait -PassThru
-    try { if ($process.ExitCode -ne 0) { throw "$Exe exited with $($process.ExitCode)." } } finally { $process.Dispose() }
+    try { if (($process.ExitCode -ne 0) -ne [bool]$MustReject) { throw "$Exe exited with $($process.ExitCode)." } } finally { $process.Dispose() }
 }
 try {
+    Assert-MoonSetupUpdates $install $appKey $version -Absent
+    Invoke-Setup $installer @("/DIR=$install",'/MOONUPDATE',"/LOG=$($work.FullName)\reject-new.log") -MustReject
+    if (Test-Path -LiteralPath $appKey) { throw 'Automatic update created a new installation.' }
     Invoke-Setup $installer @("/DIR=$install", "/LOG=$($work.FullName)\install.log")
+    Assert-MoonSetupUpdates $install $appKey $version
+    Invoke-Setup $installer @('/MOONUPDATE',"/LOG=$($work.FullName)\reject-replay.log") -MustReject
     if ((Get-ItemPropertyValue -LiteralPath $appKey -Name Directory) -ne $install -or
         !(Test-Path -LiteralPath $uninstallKey) -or !(Test-Path -LiteralPath $shortcut) -or
         (Get-SignInCommand) -cne ('"' + $install + '\moon-settings.exe" --start-moon')) {
@@ -71,7 +77,7 @@ try {
         if ($level.level -ne 'asInvoker' -or $level.uiAccess -ne 'false') { throw "Wrong installed permissions: $path" }
     }
     if ($Signed) {
-        foreach ($path in @($installer,$uninstaller,(Join-Path $install 'moon.exe'),(Join-Path $install 'moon-settings.exe'))) {
+        foreach ($path in @($installer,$uninstaller,(Join-Path $install 'MoonUpdate.exe'),(Join-Path $install 'moon.exe'),(Join-Path $install 'moon-settings.exe'))) {
             $signature = Get-AuthenticodeSignature -LiteralPath $path
             if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) { throw "Missing valid publisher signature or timestamp: $path" }
         }
@@ -80,10 +86,40 @@ try {
     $other = Join-Path $install 'user-note.txt'
     [IO.File]::WriteAllText($other,'retain')
     Remove-ItemProperty -LiteralPath $runKey -Name $runName
+    if ([int]$env:MOON_UPDATE_SEQUENCE -gt 1) {
+        # Model the previous release in this disposable account. The test uses
+        # Windows' own versioned binaries only as files. Neither is launched.
+        $fixture = Join-Path ([Environment]::SystemDirectory) 'where.exe'
+        $previous = (Get-Item -LiteralPath $fixture).VersionInfo.ProductVersion
+        $oldSequence = ([int]$env:MOON_UPDATE_SEQUENCE - 1).ToString()
+        $hashes = @{}
+        foreach ($name in 'moon.exe','moon-settings.exe') {
+            $file = Join-Path $install $name
+            $hashes[$name] = (Get-FileHash -LiteralPath $file).Hash
+            [IO.File]::Copy($fixture,$file,$true)
+        }
+        Set-ItemProperty -LiteralPath $appKey -Name UpdateVersion -Value $previous
+        Set-ItemProperty -LiteralPath $appKey -Name UpdateSequence -Value $oldSequence
+        Set-ItemProperty -LiteralPath $appKey -Name UpdateFloor -Value $oldSequence
+        Set-ItemProperty -LiteralPath $appKey -Name UpdateCommit -Value ('0' * 40)
+        Invoke-Setup $installer @('/MOONUPDATE',"/LOG=$($work.FullName)\live.log")
+        if ((Get-ItemPropertyValue -LiteralPath $appKey -Name PendingUpdate) -cne $version) {
+            throw 'Automatic upgrade did not publish the trial release.'
+        }
+        foreach ($name in $hashes.Keys) {
+            if ((Get-FileHash -LiteralPath (Join-Path $install $name)).Hash -cne $hashes[$name] -or
+                (Get-FileHash -LiteralPath (Join-Path $install ".moon-previous\$name")).Hash -cne (Get-FileHash -LiteralPath $fixture).Hash) {
+                throw "Wrong live or fallback image for $name."
+            }
+        }
+        Invoke-Setup $installer @('/MOONUPDATE',"/LOG=$($work.FullName)\reject-pending.log") -MustReject
+    }
     Invoke-Setup $installer @("/DIR=$install", "/LOG=$($work.FullName)\upgrade.log")
+    Assert-MoonSetupUpdates $install $appKey $version
     if ($null -ne (Get-SignInCommand) -or
         @((Read-UserPath) -split ';' | Where-Object {$_ -eq $install}).Count -ne 1) { throw 'Upgrade reset sign-in or duplicated the user PATH entry.' }
     Invoke-Setup $uninstaller @("/LOG=$($work.FullName)\uninstall.log")
+    Assert-MoonSetupUpdates $install $appKey $version -Absent
     if ((Test-Path -LiteralPath $appKey) -or (Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath $shortcut) -or
         (Test-Path -LiteralPath (Join-Path $install 'moon.exe')) -or (Test-Path -LiteralPath (Join-Path $install 'moon-settings.exe')) -or
         [string](Read-UserPath) -cne [string]$originalPath -or [IO.File]::ReadAllText($other) -cne 'retain') { throw 'Uninstall did not preserve the user files and PATH or remove the owned installation.' }

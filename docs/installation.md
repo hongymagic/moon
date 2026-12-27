@@ -19,11 +19,37 @@ account. [Windows UIAccess requirements](https://learn.microsoft.com/en-us/windo
 Installation, sign-in and removal use native executables. If you choose an
 `exec` bar widget, Moon uses PowerShell for the command you configured.
 
+## Automatic updates
+
+Both installed editions check for stable releases in the background. After the
+first installation, updates require no approval, manual restart or sign-out.
+Moon stays on the same edition and CPU architecture. The sign-in preference
+only controls whether Moon starts when you sign in.
+
+The first check normally runs about 15 minutes after setup. Subsequent checks
+run roughly every six hours. If a download fails, Moon retries automatically.
+Updates wait for a quiet moment on your unlocked desktop. Moon avoids
+switching during a drag, an active game, a fullscreen presentation or a
+credential prompt.
+
+Moon hands your workspace trees, focus and window placements to the new
+process. You can leave Settings open, including an unsaved draft. The next
+Settings window uses the updated executable. Choosing **Exit** after the
+handoff still restores the original window positions.
+
+Run `moon query stats` to see the running daemon's `version`. During a handoff
+`moon --version` can already show the newer installed version. If a release
+fails its checks, Moon keeps the previous session and can skip that release.
+[How updates work and where to find status](automatic-updates.md)
+
 ## Existing installations
 
-Choose **Exit** from Moon's tray menu to restore your windows, then close Moon
-Settings. Run the new installer for the same edition to update a native
-installation. To remove Moon, choose **Moon → Uninstall** under **Settings →
+For a release that predates automatic updates, install one update-capable
+release manually. The same procedure works for a repair. Choose **Exit** from
+Moon's tray menu to restore your windows, close Moon Settings and run setup
+for the same edition. Later updates happen automatically.
+
+To remove Moon, choose **Moon → Uninstall** under **Settings →
 Apps → Installed apps**. Your configuration file stays in its original location.
 
 To update the older Program Files edition in place, open the standard installer

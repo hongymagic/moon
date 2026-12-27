@@ -1608,7 +1608,7 @@ mod tests {
         let bursts = matches!(scenario, InputScenario::Bursts);
         let defaults = matches!(scenario, InputScenario::Defaults);
         let pairs = matches!(scenario, InputScenario::KeyPairs);
-        fn inject(keys: &[(VIRTUAL_KEY, bool)]) -> bool {
+        fn send_keys(keys: &[(VIRTUAL_KEY, bool)]) -> bool {
             let inputs: Vec<_> = keys
                 .iter()
                 .map(|&(key, up)| INPUT {
@@ -1653,7 +1653,8 @@ mod tests {
         }
         impl Drop for Fixture {
             fn drop(&mut self) {
-                inject(&[(VK_OEM_MINUS, true), (VK_LSHIFT, true), (VK_LMENU, true)]);
+                // Release held keys even if the test lost its foreground window.
+                send_keys(&[(VK_OEM_MINUS, true), (VK_LSHIFT, true), (VK_LMENU, true)]);
                 if let Some((id, layout)) = self.helper {
                     unsafe {
                         let _ = PostMessageW(
@@ -1711,6 +1712,20 @@ mod tests {
         if platform::foreground() != Some(helper) {
             return Err("cannot activate the owned helper; no keyboard input was injected".into());
         }
+        // SendInput targets the current foreground queue. Check every batch,
+        // including positive controls and plain triggers between chords.
+        let mut batches = 0;
+        let mut inject = |keys: &[(VIRTUAL_KEY, bool)]| {
+            let active = platform::foreground();
+            assert_eq!(
+                active,
+                Some(helper),
+                "foreground left the owned helper after {batches} input batches, owner {:?}",
+                active.and_then(|id| platform::process_name(platform::process_id(id)).ok())
+            );
+            batches += 1;
+            send_keys(keys)
+        };
         let helper_thread = unsafe { GetWindowThreadProcessId(platform::hwnd(helper), None) };
         let initial_layout = unsafe { GetKeyboardLayout(helper_thread) };
         fixture.helper = Some((helper, initial_layout));
@@ -1933,9 +1948,6 @@ mod tests {
                 "owned helper starts in native menu mode"
             );
             for (index, binding) in default_routes.iter().enumerate() {
-                if platform::foreground() != Some(helper) {
-                    return Err("foreground left the owned helper".into());
-                }
                 // Independent physical-key oracle for the stock configuration;
                 // do not use the hook compiler to generate its own test inputs.
                 let parts: Vec<_> = binding.chord.split('+').collect();
@@ -2014,9 +2026,6 @@ mod tests {
             );
         } else if bursts {
             for trial in 0..128 {
-                if platform::foreground() != Some(helper) {
-                    return Err("foreground left the owned helper".into());
-                }
                 let mut chord = [
                     (VK_LMENU, false),
                     (VK_LSHIFT, false),
@@ -2087,9 +2096,6 @@ mod tests {
                         }
                         thread::sleep(Duration::from_millis(1));
                     }
-                }
-                if platform::foreground() != Some(helper) {
-                    return Err("foreground left the owned helper".into());
                 }
                 assert!(inject(&[(VK_OEM_MINUS, false), (VK_OEM_MINUS, true)]));
                 expect(&modified)?;
