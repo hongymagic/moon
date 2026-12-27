@@ -2,6 +2,7 @@
 mod launch;
 mod overlays;
 
+pub(crate) use launch::LaunchOrder;
 use launch::Reservations;
 pub use launch::SavedLayout;
 
@@ -534,7 +535,9 @@ impl World {
             },
         );
         if !floating {
-            let anchor = self.workspaces[workspace.index()].focused;
+            // A reservation has its own slot. Keep any direction hint on the
+            // focused window for the next ordinary admission.
+            let anchor = self.workspaces[workspace.index()].focused.filter(|_| launch.is_none());
             self.workspaces[workspace.index()].tree.insert(id, anchor);
         }
         // Resolve the display before pinning. Both orders of 'pin' and a

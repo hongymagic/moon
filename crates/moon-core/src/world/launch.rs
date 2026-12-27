@@ -45,8 +45,15 @@ impl SavedLayout {
 pub(super) struct Reservations {
     pending: BTreeSet<String>,
     template: SavedLayout,
+    order: LaunchOrder,
+}
+
+/// Undo only needs the launch generation and the slots outstanding when
+/// the user edited the live tree. It never keeps pending jobs alive.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LaunchOrder {
     started: u64,
-    first_edit: Option<u64>,
+    appended: Vec<WindowId>,
 }
 
 fn remap(tree: &mut TreeSnapshot, ids: &BTreeMap<WindowId, WindowId>) {
@@ -120,13 +127,21 @@ impl World {
 
     /// Never resurrect completed or timed-out jobs. An Undo only retracts
     /// later reservations and restores any earlier projection still in flight.
-    pub(crate) fn undo_launches(&mut self, revision: u64) {
-        self.reservations.retain(|_, reservation| {
-            if reservation.first_edit.is_some_and(|edit| edit > revision) {
-                reservation.first_edit = None;
+    pub(crate) fn undo_launches(&mut self, saved: &BTreeMap<WorkspaceId, LaunchOrder>) {
+        self.reservations.retain(|id, reservation| {
+            if let Some(order) = saved.get(id)
+                && order.started == reservation.order.started
+            {
+                reservation.order.clone_from(order);
+                true
+            } else {
+                false
             }
-            reservation.started <= revision
         });
+    }
+
+    pub(crate) fn launch_orders(&self) -> BTreeMap<WorkspaceId, LaunchOrder> {
+        self.reservations.iter().map(|(&id, r)| (id, r.order.clone())).collect()
     }
 
     /// Return only unambiguous, ordinary tiles. An extra window of an app
@@ -177,8 +192,9 @@ impl World {
             let ws = &self.workspaces[index];
             if ws.tree != previous.workspaces[index].tree {
                 if let Some(reservation) = self.reservations.get_mut(&ws.id) {
-                    // Keep waiting for arrivals but respect intervening user edits.
-                    reservation.first_edit.get_or_insert(self.revision);
+                    // Keep existing tiles exactly where the user put them. Outstanding
+                    // slots follow in configured order, independent of arrival order.
+                    reservation.order.appended = reservation.pending_slots().collect();
                 } else {
                     self.remember_layout(ws.id);
                 }
@@ -235,8 +251,11 @@ impl World {
                 }
                 SavedLayout { apps, tree: tree.snapshot() }
             });
-        let reservation =
-            Reservations { pending, template, started: self.revision, first_edit: None };
+        let reservation = Reservations {
+            pending,
+            template,
+            order: LaunchOrder { started: self.revision, appended: Vec::new() },
+        };
         if !reservation.pending.is_empty()
             || self.snapshot_apps(id, &reservation.template.apps).snapshot()
                 != reservation.template.tree
@@ -272,9 +291,6 @@ impl World {
     }
 
     fn apply_template(&mut self, id: WorkspaceId, reservation: &Reservations) {
-        if reservation.first_edit.is_some() {
-            return;
-        }
         let tree = &self.workspaces[id.index()].tree;
         let ids = self.participants(tree, &reservation.template.apps);
         if !ids.is_empty() {
@@ -294,26 +310,35 @@ impl World {
         let mut available =
             (0..=u64::MAX).rev().map(WindowId).filter(|id| !self.windows.contains_key(id));
         let mut pending = Vec::new();
-        for (index, app) in reservation.template.apps.iter().enumerate() {
-            if reservation.pending.contains(app) {
-                let placeholder = available.next().unwrap();
-                pending.push(placeholder);
-                ids.insert(WindowId(index as u64 + 1), placeholder);
-            }
+        for slot in reservation.pending_slots() {
+            let placeholder = available.next().unwrap();
+            pending.push(placeholder);
+            ids.insert(slot, placeholder);
         }
-        if reservation.first_edit.is_some() {
-            for &placeholder in &pending {
-                tree.to_mut().insert(placeholder, None);
-            }
-        } else {
-            *tree = Cow::Owned(reservation.compose(tree, ids));
-        }
+        *tree = Cow::Owned(reservation.compose(tree, ids));
         pending
     }
 }
 
 impl Reservations {
+    fn pending_slots(&self) -> impl Iterator<Item = WindowId> {
+        self.template.apps.iter().enumerate().filter_map(|(index, app)| {
+            self.pending.contains(app).then_some(WindowId(index as u64 + 1))
+        })
+    }
+
     fn compose(&self, live: &Tree, ids: BTreeMap<WindowId, WindowId>) -> Tree {
+        if !self.order.appended.is_empty() {
+            let mut edited = live.clone();
+            let appended = self.order.appended.iter().filter_map(|slot| ids.get(slot));
+            for &id in appended.clone() {
+                edited.remove(id);
+            }
+            for &id in appended {
+                edited.insert(id, None);
+            }
+            return edited;
+        }
         let mut snapshot =
             Tree::from_snapshot(&self.template.tree, &|id| ids.contains_key(&id)).snapshot();
         remap(&mut snapshot, &ids);
@@ -579,6 +604,47 @@ mod tests {
         config.workspace_launch.clear();
         apply(&mut w, Event::ConfigChanged(Box::new(config)));
         assert!(w.pending_launches().is_empty() && w.launch_previews().is_empty());
+    }
+
+    #[test]
+    fn launch_arrivals_match_their_outlines_after_an_edit_and_a_second_edit_is_undoable() {
+        let mut w = fixture(&["alpha", "beta", "gamma", "delta"]);
+        apply(&mut w, Event::WindowAdded(app(1, "alpha")));
+        apply(&mut w, Event::WindowAdded(app(2, "beta")));
+        apply(&mut w, launch());
+        let resize = || Event::Command(Command::Resize { axis: Axis::Horizontal, delta: 0.1 });
+        apply(&mut w, resize());
+        let outlines = w.launch_previews();
+        let first = [rect(&w, 1), rect(&w, 2)];
+        assert_eq!(outlines.len(), 2);
+        apply(&mut w, Event::WindowAdded(app(4, "delta")));
+        assert_eq!(rect(&w, 4), outlines[1]);
+        assert_eq!(w.launch_previews(), [outlines[0]]);
+        let mut undo = LayoutUndo::default();
+        let edited = reduce(&w, resize()).unwrap().world;
+        assert!(undo.record(&w, &edited, "Resize"));
+        w = undo.transition(&edited).unwrap().world;
+        assert_eq!(w.launch_previews(), [outlines[0]]);
+        apply(&mut w, Event::WindowAdded(app(3, "gamma")));
+        assert_eq!([rect(&w, 1), rect(&w, 2)], first);
+        assert_eq!([rect(&w, 3), rect(&w, 4)], [outlines[0], outlines[1]]);
+        assert!(w.saved_layouts["2"].valid());
+    }
+
+    #[test]
+    fn launch_reserved_arrivals_leave_user_split_hints_for_ordinary_windows() {
+        let mut w = fixture(&["alpha", "beta", "gamma"]);
+        apply(&mut w, Event::WindowAdded(app(1, "alpha")));
+        apply(&mut w, Event::WindowAdded(app(2, "beta")));
+        apply(&mut w, launch());
+        apply(&mut w, Event::Command(Command::ToggleDirection));
+        let hint = w.workspaces[1].tree.direction(Some(WindowId(1)));
+        assert_eq!(hint, Axis::Vertical);
+        apply(&mut w, Event::WindowAdded(app(3, "gamma")));
+        assert_eq!(w.workspaces[1].tree.direction(Some(WindowId(1))), hint);
+        apply(&mut w, Event::WindowAdded(app(4, "extra")));
+        assert_eq!(rect(&w, 1).x, rect(&w, 4).x);
+        assert!(rect(&w, 1).y < rect(&w, 4).y);
     }
 
     #[test]

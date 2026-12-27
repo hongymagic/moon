@@ -362,7 +362,7 @@ impl Layout {
 #[derive(Clone, Debug)]
 struct Checkpoint {
     layout: Layout,
-    revision: u64,
+    launch_orders: BTreeMap<WorkspaceId, crate::world::LaunchOrder>,
     app_workspaces: Arc<BTreeMap<String, String>>,
     saved_layouts: Arc<BTreeMap<String, crate::world::SavedLayout>>,
     label: String,
@@ -410,7 +410,7 @@ impl LayoutUndo {
         if Layout::changed(before, after) {
             self.checkpoint = Some(Checkpoint {
                 layout: Layout::capture(before),
-                revision: before.revision,
+                launch_orders: before.launch_orders(),
                 app_workspaces: before.app_workspaces.clone(),
                 saved_layouts: before.saved_layouts.clone(),
                 label: label.into(),
@@ -489,7 +489,7 @@ impl LayoutUndo {
         // pre-edit choice instead of letting window ID order choose a workspace.
         next.app_workspaces = checkpoint.app_workspaces.clone();
         next.saved_layouts = checkpoint.saved_layouts.clone();
-        next.undo_launches(checkpoint.revision);
+        next.undo_launches(&checkpoint.launch_orders);
         for (&id, saved) in &checkpoint.layout.windows {
             let window = next.windows.get_mut(&id).expect("matched window set");
             let workspace_changed = window.workspace != saved.workspace;
