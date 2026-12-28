@@ -2,12 +2,18 @@ export const workspaceNumbers = [1, 2, 3, 4] as const;
 
 export type WorkspaceNumber = (typeof workspaceNumbers)[number];
 export type Tile = 0 | 1;
-type Direction = "left" | "right";
+type Direction = "left" | "right" | "up" | "down";
+export type DropZone = "center" | Direction;
 
-export type Workspace = {
+type Arrangement = {
+  stacked: boolean;
+  swapped: boolean;
+};
+
+export type Workspace = Arrangement & {
   secondOpen: boolean;
   focused: Tile;
-  swapped: boolean;
+  undo?: Arrangement;
   floating: [boolean, boolean];
   guideOnRight: boolean;
 };
@@ -21,12 +27,14 @@ export type Desktop = {
 export type DesktopAction =
   | { type: "workspace"; workspace: WorkspaceNumber }
   | { type: "open-notes" | "move-guide" }
+  | { type: "place"; tile: Tile; zone: DropZone }
+  | { type: "undo" }
   | { type: "select"; tile: Tile }
   | { type: "focus" | "move"; direction: Direction }
   | { type: "float" };
 
 function workspace(secondOpen: boolean): Workspace {
-  return { secondOpen, focused: 0, swapped: false, floating: [false, false], guideOnRight: false };
+  return { secondOpen, focused: 0, swapped: false, stacked: false, floating: [false, false], guideOnRight: false };
 }
 
 export const initialDesktop: Desktop = {
@@ -45,7 +53,35 @@ export function otherTile(tile: Tile): Tile {
 }
 
 export function directionFromFocus(space: Workspace): Direction {
-  return (space.focused === 0) !== space.swapped ? "right" : "left";
+  const first = (space.focused === 0) !== space.swapped;
+  if (space.stacked) return first ? "down" : "up";
+  return first ? "right" : "left";
+}
+
+// The outer quarter of a target splits it. In a corner, use the nearest edge.
+export function dropZone(x: number, y: number): DropZone | null {
+  if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return null;
+  const nearest = Math.min(x, 1 - x, y, 1 - y);
+  if (nearest > .25) return "center";
+  if (nearest === x) return "left";
+  if (nearest === 1 - x) return "right";
+  return nearest === y ? "up" : "down";
+}
+
+export function arrange(space: Workspace, tile: Tile, zone: DropZone): Arrangement {
+  if (zone === "center") return { stacked: space.stacked, swapped: !space.swapped };
+  return {
+    stacked: zone === "up" || zone === "down",
+    swapped: (tile === 0) !== (zone === "left" || zone === "up"),
+  };
+}
+
+function place(space: Workspace, tile: Tile, zone: DropZone) {
+  if (!space.secondOpen || space.floating.some(Boolean)) return space;
+  const next = arrange(space, tile, zone);
+  if (space.stacked === next.stacked && space.swapped === next.swapped) return space;
+  const undo = { stacked: space.stacked, swapped: space.swapped };
+  return { ...space, ...next, focused: tile, undo };
 }
 
 export function adjacentWorkspace(
@@ -92,8 +128,12 @@ function updateWorkspace(
       return { ...space, guideOnRight: !space.guideOnRight };
     case "open-notes":
       return space.secondOpen
-        ? { ...space, secondOpen: false, focused: 0, floating: [space.floating[0], false] }
+        ? { ...space, secondOpen: false, focused: 0, floating: [space.floating[0], false], undo: undefined }
         : { ...space, secondOpen: true, focused: 1 };
+    case "place":
+      return place(space, action.tile, action.zone);
+    case "undo":
+      return space.undo ? { ...space, ...space.undo, undo: undefined } : space;
     case "select":
       return action.tile === 0 || space.secondOpen
         ? { ...space, focused: action.tile }
@@ -106,12 +146,12 @@ function updateWorkspace(
       if (action.type === "focus") {
         return { ...space, focused: otherTile(space.focused) };
       }
-      return space.floating.some(Boolean) ? space : { ...space, swapped: !space.swapped };
+      return place(space, space.focused, "center");
     }
     case "float": {
       const floating: Workspace["floating"] = [...space.floating];
       floating[space.focused] = !floating[space.focused];
-      return { ...space, floating };
+      return { ...space, floating, undo: undefined };
     }
   }
 }
@@ -122,7 +162,10 @@ export function shortcutAction(
     "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "code" | "key"
   >,
 ): DesktopAction | undefined {
-  if (!event.altKey || event.ctrlKey || event.metaKey) return;
+  if (!event.altKey || event.metaKey) return;
+  if (event.ctrlKey) {
+    return !event.shiftKey && event.code === "KeyZ" ? { type: "undo" } : undefined;
+  }
 
   if (!event.shiftKey) {
     const number = workspaceNumbers.find(
@@ -135,11 +178,10 @@ export function shortcutAction(
     return { type: "float" };
   }
 
-  const direction =
-    event.code === "KeyH" || event.key === "ArrowLeft"
-      ? "left"
-      : event.code === "KeyL" || event.key === "ArrowRight"
-        ? "right"
-        : undefined;
+  const arrows: Record<string, Direction> = {
+    KeyH: "left", ArrowLeft: "left", KeyL: "right", ArrowRight: "right",
+    KeyK: "up", ArrowUp: "up", KeyJ: "down", ArrowDown: "down",
+  };
+  const direction = arrows[event.code] ?? arrows[event.key];
   if (direction) return { type: event.shiftKey ? "move" : "focus", direction };
 }

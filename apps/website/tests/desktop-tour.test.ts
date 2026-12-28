@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  arrange,
+  dropZone,
+  directionFromFocus,
   initialDesktop,
   shortcutAction,
   updateDesktop,
@@ -68,4 +71,62 @@ test("the guide moves with its workspace while the demo window keeps focus", () 
   const back = updateDesktop(away, { type: "workspace", workspace: 1 });
   assert.equal(back.spaces[1].guideOnRight, true);
   assert.equal(updateDesktop(back, { type: "move-guide" }).spaces[1].guideOnRight, false);
+});
+
+test("target edges split, the middle swaps, and releases outside the target cancel", () => {
+  assert.equal(dropZone(.25, .5), "left");
+  assert.equal(dropZone(.6, .5), "center");
+  assert.equal(dropZone(.75, .3), "right");
+  assert.equal(dropZone(.1, .05), "up");
+  assert.equal(dropZone(.8, .95), "down");
+  assert.equal(dropZone(-.1, .2), null);
+  assert.equal(dropZone(.2, 1.01), null);
+  assert.equal(dropZone(NaN, .4), null);
+});
+
+test("every placement agrees with its preview and can be undone once on that workspace", () => {
+  const desktop = updateDesktop(initialDesktop, { type: "workspace", workspace: 3 });
+  const start = desktop.spaces[3];
+  for (const tile of [0, 1] as const) {
+    for (const zone of ["center", "left", "right", "up", "down"] as const) {
+      const preview = arrange(start, tile, zone);
+      const placed = updateDesktop(desktop, { type: "place", tile, zone });
+      const result = placed.spaces[3];
+      assert.equal(result.stacked, preview.stacked);
+      assert.equal(result.swapped, preview.swapped);
+      if (result === start) {
+        assert.equal(result.undo, undefined);
+        continue;
+      }
+      assert.equal(result.focused, tile);
+      const away = updateDesktop(placed, { type: "workspace", workspace: 4 });
+      assert.equal(updateDesktop(away, { type: "undo" }), away);
+      const back = updateDesktop(away, { type: "workspace", workspace: 3 });
+      const undone = updateDesktop(back, { type: "undo" });
+      assert.equal(undone.spaces[3].swapped, false);
+      assert.equal(undone.spaces[3].stacked, false);
+      assert.equal(updateDesktop(undone, { type: "undo" }), undone);
+    }
+  }
+});
+
+test("vertical placement follows the source and keeps focus changes out of Undo", () => {
+  const desktop = updateDesktop(initialDesktop, { type: "workspace", workspace: 3 });
+  const stacked = updateDesktop(desktop, { type: "place", tile: 1, zone: "up" });
+  assert.equal(directionFromFocus(stacked.spaces[3]), "down");
+  const focused = updateDesktop(stacked, { type: "focus", direction: "down" });
+  assert.equal(focused.spaces[3].focused, 0);
+  assert.equal(directionFromFocus(focused.spaces[3]), "up");
+  assert.equal(updateDesktop(focused, { type: "undo" }).spaces[3].stacked, false);
+  const event = { altKey: true, ctrlKey: false, metaKey: false, shiftKey: false };
+  assert.deepEqual(shortcutAction({ ...event, code: "KeyJ", key: "j" }), { type: "focus", direction: "down" });
+  assert.deepEqual(shortcutAction({ ...event, ctrlKey: true, code: "KeyZ", key: "z" }), { type: "undo" });
+  assert.equal(shortcutAction({ ...event, ctrlKey: true, shiftKey: true, code: "KeyZ", key: "Z" }), undefined);
+});
+
+test("a closed or floating window is never a drop target", () => {
+  const move = { type: "place", tile: 0, zone: "down" } as const;
+  assert.equal(updateDesktop(initialDesktop, move), initialDesktop);
+  const floating = updateDesktop(updateDesktop(initialDesktop, { type: "workspace", workspace: 4 }), { type: "float" });
+  assert.equal(updateDesktop(floating, move), floating);
 });
