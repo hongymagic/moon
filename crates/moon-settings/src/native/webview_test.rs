@@ -166,6 +166,12 @@ fn exercise_page(directory: &Path) -> Result<(), String> {
             "overview" => json!({"managed_windows":0,"workspaces":[],"active_workspace":null}),
             "library-list" => json!({"entries":[],"source":null}),
             "startup-status" => json!({"available":false,"enabled":false,"message":"Test mode"}),
+            "update-status" => {
+                // This disposable executable must not inherit the installed copy's updater.
+                let status = handle(&call, &directory.join("fixture.toml"), true).unwrap();
+                assert!(status.is_null());
+                status
+            }
             "ready" => {
                 webview.evaluate_script(r#"
                     (async () => {
@@ -175,17 +181,9 @@ fn exercise_page(directory: &Path) -> Result<(), String> {
                         width.value = '1024';
                         width.dispatchEvent(new Event('input'));
                         field('tile-drag').click();
-                        document.querySelector('[data-page="Shortcuts"]').click();
+                        document.querySelector('[data-page="About"]').click();
                         await Promise.resolve();
-                        field('shortcut-overlay').click();
-                        document.querySelector('[data-page="Appearance"]').click();
-                        await Promise.resolve();
-                        field('workspace-previews').click();
-                        document.querySelector('[data-page="Workspaces"]').click();
-                        await Promise.resolve();
-                        document.querySelector('.workspace-apps button').click();
-                        await Promise.resolve();
-                        document.querySelector('.launch-row button').click();
+                        document.querySelector('.about-brand button').click();
                     })().catch(error => window.ipc.postMessage(JSON.stringify({id:0, method:'script-error '+error.stack})));
                 "#).unwrap();
                 return;
@@ -200,6 +198,29 @@ fn exercise_page(directory: &Path) -> Result<(), String> {
         };
         let reply = json!({"id":call.id,"ok":true,"result":result});
         webview.evaluate_script(&format!("window.moonReceive({reply})")).unwrap();
+        if call.method == "update-status" {
+            webview.evaluate_script(r#"
+                    (async () => {
+                        if (!document.querySelector('.update-summary').innerText.includes('Automatic updates are unavailable') ||
+                            !document.querySelector('.update-summary button').hidden ||
+                            document.querySelector('.savebar').hidden)
+                            throw new Error('Incorrect update status or missing draft');
+                        const field = key => [...document.querySelectorAll('input[data-field-path]')]
+                            .find(input => JSON.parse(input.dataset.fieldPath).at(-1) === key);
+                        document.querySelector('[data-page="Shortcuts"]').click();
+                        await Promise.resolve();
+                        field('shortcut-overlay').click();
+                        document.querySelector('[data-page="Appearance"]').click();
+                        await Promise.resolve();
+                        field('workspace-previews').click();
+                        document.querySelector('[data-page="Workspaces"]').click();
+                        await Promise.resolve();
+                        document.querySelector('.workspace-apps button').click();
+                        await Promise.resolve();
+                        document.querySelector('.launch-row button').click();
+                    })().catch(error => window.ipc.postMessage(JSON.stringify({id:0, method:'script-error '+error.stack})));
+                "#).unwrap();
+        }
         if call.method == "pick-workspace-app" {
             webview.evaluate_script(r#"
                 document.querySelector('.launch-dialog button.primary').click();

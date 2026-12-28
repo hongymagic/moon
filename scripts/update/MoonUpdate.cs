@@ -106,6 +106,30 @@ internal static class MoonUpdate
             feed.version != Value(key, "UpdateVersion") && feed.commit != Value(key, "UpdateCommit");
     }
 
+    // Settings runs as the signed-in user, even for a machine installation.
+    // This read-only check shares the scheduled task's feed and release policy.
+    internal static string Query()
+    {
+        // Setup replaces this executable. Leave it free while the scheduled
+        // check runs, including the handoff between Install and Setup.
+        using (var single = QueryLock(@"Global\" + Schedule.Name()))
+        {
+            if (single == null) return "busy";
+            using (var gate = QueryLock(LockName))
+            using (var key = Hive.OpenSubKey(Registration, false))
+            {
+                if (gate == null) return "busy";
+                if (key == null || !IsCurrent(key, DirectoryOf(key)))
+                    throw new InvalidDataException("Missing update registration");
+                if (Value(key, "UpdateStatus") == "installing") return "busy";
+                var feed = Latest();
+                if (Newer(key, feed)) return feed.version;
+                return feed.sequence > int.Parse(Value(key, "UpdateSequence"), Invariant) ?
+                    "held" : "current";
+            }
+        }
+    }
+
     static void Install(RegistryKey key, string path, UpdateFeed feed, MemoryStream download, Mutex gate)
     {
         string id = Guid.NewGuid().ToString("N");
@@ -150,13 +174,20 @@ internal static class MoonUpdate
     }
 
     // Match Inno's existence-based lock (including across logon sessions).
-    static Mutex Gate()
+    static Mutex Gate(string name = LockName)
     {
         bool created;
-        var mutex = new Mutex(false, LockName, out created);
+        var mutex = new Mutex(false, name, out created);
         if (created) return mutex;
         mutex.Dispose();
         return null;
+    }
+
+    static Mutex QueryLock(string name)
+    {
+        // A SYSTEM-owned update mutex can deny access to a regular user.
+        try { return Gate(name); }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     internal static void Check()
@@ -222,6 +253,7 @@ internal static class MoonUpdate
         {
             if (args.Length != 1) return 2;
             string action = args[0];
+            if (action == "query") { Console.WriteLine(Query()); return 0; }
             if (action == "check") { Check(); return 0; }
             using (RegistryKey key = Hive.OpenSubKey(Registration, action == "unregister"))
             {

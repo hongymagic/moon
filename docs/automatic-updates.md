@@ -98,6 +98,16 @@ images separately and collects them after the windows close.
 
 ## Inspect a client
 
+**Settings → Update** reads the registration for the running copy of Settings.
+The time under **Next check** comes from `UpdateNext`. It is the earliest
+scheduled network check. Windows may run the task later.
+
+**Check for updates** runs the installed `MoonUpdate.exe query` as the signed-in
+user. It verifies the same signed feed and checks the installed sequence and
+release floor. It never stages an installer or writes to the registration.
+The query shares the task and installation locks so that Setup can replace
+the helper safely. If another operation holds a lock, try again after it finishes.
+
 `moon query stats` reports the live process and version. These read-only
 PowerShell commands show the installed version and last check result.
 

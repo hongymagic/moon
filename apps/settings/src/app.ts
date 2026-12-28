@@ -132,7 +132,7 @@ async function request<T>(method: string, params: unknown = {}): Promise<T> {
               new Error("Moon is taking longer than expected. Try again."),
             );
           },
-          method === "location-search" ? 30000 : 20000,
+          ["location-search", "update-check"].includes(method) ? 30000 : 20000,
         );
     pending.set(id, { resolve: (value) => resolve(value as T), reject, timer });
     try {
@@ -185,7 +185,7 @@ function button(
   });
   return node;
 }
-const icons: Record<string, string> = {
+const pageIcons = {
   Overview: "M3 4h18v13H3zM8 20h8M12 17v3M6 7h7v7H6zM15 7h3v7h-3z",
   General: "M5 6h14M5 12h14M5 18h14M9 3v6M15 9v6M10 15v6",
   Appearance:
@@ -196,7 +196,19 @@ const icons: Record<string, string> = {
     "M3 6h18v13H3zM6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M9 16h8M18 14h.01",
   Rules: "M4 5h6v6H4zM14 14h6v6h-6zM10 8h7v6M7 11v6h7",
   Advanced: "M7 4 3 8l4 4M17 12l4 4-4 4M14 3l-4 18",
+  Update:
+    "M20 10a8 8 0 0 0-14-3L3 10m0-6v6h6m-5 4a8 8 0 0 0 14 3l3-3m0 6v-6h-6",
   About: "M12 11v6M12 7h.01M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
+};
+const icons: Record<string, string> = {
+  ...pageIcons,
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6",
+  check: "m5 12 4 4L19 6",
+  arrow: "m9 5 7 7-7 7",
+  external:
+    "M13 4h7v7m0-7L10 14m-1-9H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-4",
+  file: "M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h4",
+  book: "M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14",
 };
 function icon(name: string): SVGSVGElement {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -219,24 +231,18 @@ function mark(): HTMLImageElement {
   return image;
 }
 
-const pages = Object.keys(icons);
+const pages = Object.keys(pageIcons);
 const descriptions: Record<string, string> = {
   Overview:
-    "Find a window, move between workspaces, and keep your desktop in order.",
-  General:
-    "Make room for the way you work. Set how windows move, focus, and fit together.",
-  Appearance:
-    "A quieter desktop, made yours. Fine-tune the bar, borders, and color.",
-  Bar: "Make the desktop bar yours. Choose the information, order, and actions you use every day.",
+    "Find and arrange windows across workspaces. Changes take effect immediately.",
+  General: "Choose how Moon starts, moves windows and manages focus.",
+  Appearance: "Preview your desktop theme, bar and window borders.",
+  Bar: "Choose which items appear on the bar, their order and what they do.",
   Workspaces:
-    "Choose names, icons, monitors and the apps to open when you switch workspaces.",
-  Shortcuts:
-    "Find the shortcuts active on your desktop, or edit your saved bindings below.",
-  Rules:
-    "Let your apps settle into the right place. Personal rules are applied after Moon’s built-in rules.",
-  Advanced:
-    "Fine-grained options for monitors, widgets, and automation. Changes are checked before saving.",
-  About: "A little more space to focus.",
+    "Set workspace names, icons, monitors and apps to open on switch.",
+  Shortcuts: "Find active shortcuts or edit your saved key bindings.",
+  Rules: "Moon applies your personal rules after its built-in rules.",
+  Advanced: "Edit bar colors, monitor overrides and automation.",
 };
 let loaded: Loaded;
 let settingsAvailable = false;
@@ -311,8 +317,9 @@ function showError(error: unknown): void {
 function updateFooterVisibility(): void {
   if (footer)
     footer.hidden =
-      standaloneOverview &&
-      active === "Overview" &&
+      ((standaloneOverview && active === "Overview") ||
+        active === "About" ||
+        active === "Update") &&
       !search &&
       !edits.length &&
       !invalidFields.size &&
@@ -322,6 +329,8 @@ function updateFooter(): void {
   updateFooterVisibility();
   footer.replaceChildren();
   const label = el("p");
+  if (!busy && !invalidFields.size && !edits.length)
+    label.append(icon("check"));
   label.append(
     el(
       "strong",
@@ -333,13 +342,6 @@ function updateFooter(): void {
           : edits.length
             ? "Unsaved changes"
             : "All changes saved",
-    ),
-  );
-  label.append(
-    document.createTextNode(
-      edits.length
-        ? " · Apply when you’re ready."
-        : " · Settings are stored on this PC.",
     ),
   );
   const actions = el("div", "actions");
@@ -622,17 +624,22 @@ window.moonCloseRequested = () => {
       await request("close");
   })().catch(showError);
 };
+function statusDot(): HTMLElement {
+  const { running, stats } = loaded.runtime;
+  const state = !running
+    ? ""
+    : stats?.paused || stats?.session_suspended
+      ? "idle"
+      : "running";
+  return el("span", `status-dot ${state}`);
+}
 function updateStatus(): void {
-  status.replaceChildren();
-  const line = el("div");
-  line.append(
-    el("span", `status-dot ${loaded.runtime.running ? "running" : ""}`),
-    document.createTextNode(runtimeLabel()),
-  );
-  status.append(line, el("div", "", `Version ${loaded.version}`));
+  status.replaceChildren(statusDot(), document.createTextNode(runtimeLabel()));
 }
 function runtimeLabel(): string {
   if (loaded.runtime.unavailable) return "Moon is unreachable";
+  if (loaded.runtime.stats?.session_suspended) return "Session suspended";
+  if (loaded.runtime.stats?.paused) return "Moon is paused";
   return loaded.runtime.running ? "Moon is running" : "Moon is not running";
 }
 function switchPage(name: string): void {
@@ -641,16 +648,58 @@ function switchPage(name: string): void {
   (document.querySelector("#search") as HTMLInputElement).value = "";
   renderPage();
   refreshVisibleHelp();
-  document.querySelector<HTMLElement>("h1")?.focus();
+  nav
+    .querySelector("[aria-current]")
+    ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  content.parentElement?.scrollTo(0, 0);
+  content.querySelector("h1")?.focus();
+}
+function pageSections(): HTMLElement[] {
+  return Array.from(
+    content.querySelectorAll<HTMLElement>(
+      ":scope > h2, :scope > .list-card > .list-head > h3, .widget-summary",
+    ),
+  );
+}
+function focusSection(target: HTMLElement): void {
+  if (target.tagName !== "SUMMARY") target.tabIndex = -1;
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: "start" });
+}
+function sectionPicker(): void {
+  if (["About", "Update", "Overview"].includes(active)) return;
+  const sections = pageSections();
+  if (sections.length < 2 || !("showPopover" in HTMLElement.prototype)) return;
+  const trigger = el("button", "jump-trigger", "Jump to");
+  trigger.type = "button";
+  trigger.setAttribute("aria-label", "Jump to section");
+  trigger.append(icon("arrow"));
+  const list = el("div", "jump-list");
+  list.popover = "auto";
+  trigger.popoverTargetElement = list;
+  for (const target of sections) {
+    const title =
+      target.querySelector("strong")?.textContent ?? target.textContent;
+    list.append(
+      button(
+        title!,
+        () => {
+          list.hidePopover();
+          focusSection(target);
+        },
+        "quiet",
+      ),
+    );
+  }
+  content.querySelector(".page-heading")!.append(trigger, list);
 }
 function renderShell(): void {
   root.replaceChildren();
   const shell = el("div", "shell");
   const side = el("aside", "sidebar");
   const brand = el("div", "brand");
-  const name = el("div");
-  name.append(el("strong", "", "moon"), el("small", "", "SETTINGS"));
-  brand.append(mark(), name);
+  brand.append(mark(), el("strong", "", "moon"), el("span", "", "Settings"));
+  const finder = el("div", "finder");
   const find = el("input", "search");
   find.id = "search";
   find.type = "search";
@@ -659,17 +708,33 @@ function renderShell(): void {
   find.addEventListener("input", () => {
     search = find.value;
     renderPage();
+    content.parentElement?.scrollTo(0, 0);
   });
+  find.addEventListener("keydown", (event) => {
+    if (!search) return;
+    const first = content.querySelector<HTMLButtonElement>(".search-hit");
+    if (event.key === "Enter") first?.click();
+    else if (event.key === "ArrowDown" && first) {
+      event.preventDefault();
+      first.focus();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      switchPage(active);
+      find.focus();
+    }
+  });
+  finder.append(icon("search"), find);
   nav = el("nav", "nav");
   nav.setAttribute("aria-label", "Settings pages");
   pages.forEach((page) => {
+    if (page === "Update") nav.append(el("hr"));
     const b = button(page, () => switchPage(page));
     b.prepend(icon(page));
     b.dataset.page = page;
     nav.append(b);
   });
   status = el("div", "sidebar-foot");
-  side.append(brand, find, nav, status);
+  side.append(brand, finder, nav, status);
   const main = el("main", "main");
   const scroll = el("div", "scroll");
   content = el("div", "page");
@@ -1146,20 +1211,44 @@ function focusOverview(): void {
 }
 function paintOverview(): void {
   if (!overviewPanel?.isConnected) return;
+  const focused = overviewPanel.querySelector(":focus");
+  const expanded = overviewPanel.querySelector("details")?.open ?? false;
   overviewPanel.replaceChildren();
-  const refresh = button("Refresh", refreshOverview, "quiet");
+  const refresh = button(
+    "",
+    () => {
+      if (!startingMoon) return refreshOverview();
+    },
+    "quiet icon-button",
+  );
+  refresh.append(icon("Update"));
+  refresh.title = "Refresh workspace overview";
   refresh.setAttribute("aria-label", "Refresh workspace overview");
-  refresh.disabled = overviewLoading || startingMoon;
+  refresh.setAttribute(
+    "aria-disabled",
+    String(overviewLoading || startingMoon),
+  );
+  const row = el("div", "row");
+  const copy = el("div", "copy");
+  row.append(icon("Overview"), copy, refresh);
+  overviewPanel.append(row);
   if (overview) {
-    overviewPanel.append(
+    const details = el("details");
+    details.open = expanded;
+    const summary = el("summary");
+    summary.append(
       el(
         "strong",
         "",
         `${overview.managed_windows} managed ${overview.managed_windows === 1 ? "window" : "windows"}`,
       ),
+    );
+    copy.append(details);
+    details.append(summary);
+    summary.append(
       el(
-        "p",
-        "note",
+        "span",
+        "description",
         overview.active_workspace === null
           ? "No workspace is active."
           : `Current workspace: ${overview.active_workspace}`,
@@ -1175,16 +1264,21 @@ function paintOverview(): void {
         ),
       );
     }
-    overviewPanel.append(
+    details.append(
       list,
       el(
         "p",
         "note",
-        "Moon arranges existing windows using your workspace rules. While tiling is active, Moon keeps other workspaces out of view. Focusing an app brings its workspace into view; its workspace position is kept.",
+        "Moon keeps other workspaces out of view while tiling. Focusing an app brings its workspace back into view.",
+      ),
+      el(
+        "p",
+        "note",
+        "Overview only shows managed windows. If an app is missing, look for an exclusion under Rules.",
       ),
     );
     if (object(loaded.runtime.stats?.token).ui_access === false)
-      overviewPanel.append(
+      copy.append(
         el(
           "p",
           "note",
@@ -1192,7 +1286,7 @@ function paintOverview(): void {
         ),
       );
   } else
-    overviewPanel.append(
+    copy.append(
       el(
         "p",
         "note",
@@ -1203,13 +1297,15 @@ function paintOverview(): void {
       ),
     );
   const actions = el("div", "actions");
-  if (overview === null) actions.append(startControls());
+  if (overview === null) row.insertBefore(startControls(), refresh);
   actions.append(
-    refresh,
     button("Workspace settings", () => switchPage("Workspaces"), "quiet"),
     button("Find a shortcut", () => switchPage("Shortcuts"), "quiet"),
   );
-  overviewPanel.append(actions);
+  row.insertBefore(actions, refresh);
+  if (focused?.matches(".icon-button")) refresh.focus({ preventScroll: true });
+  if (focused?.matches("summary"))
+    copy.querySelector("summary")?.focus({ preventScroll: true });
 }
 async function refreshOverview(): Promise<void> {
   if (overviewLoading) return;
@@ -1234,9 +1330,8 @@ async function refreshOverview(): Promise<void> {
   if (!overviewError) await syncRuntime(!!overview);
 }
 function renderOverview(): void {
-  const card = section("On your desktop");
-  overviewPanel = el("div", "overview");
-  card.append(overviewPanel);
+  overviewPanel = el("div", "card overview");
+  content.append(overviewPanel);
   paintOverview();
   if (overview === undefined && !overviewError && !overviewLoading)
     void refreshOverview();
@@ -3221,17 +3316,17 @@ async function exportLibrary(entry: LibraryEntry): Promise<void> {
 }
 function renderLibrary(kind: LibraryKind): void {
   const panel = el("div", "library-panel");
+  content.append(
+    el("h2", "", kind === "theme" ? "Theme gallery" : "Saved setups"),
+    panel,
+  );
   libraryPanels[kind] = panel;
-  content.append(panel);
   paintLibrary(kind);
 }
 function paintLibrary(kind: LibraryKind): void {
   const panel = libraryPanels[kind];
   if (!panel?.isConnected) return;
   panel.replaceChildren();
-  const sectionTitle = kind === "theme" ? "Theme gallery" : "Saved setups";
-  const heading = el("h2", "", sectionTitle);
-  panel.append(heading);
   panel.append(
     el(
       "p",
@@ -3346,8 +3441,9 @@ async function desktopControl(
   action: "pause" | "reload" | "restore" | "shortcut-guide",
 ): Promise<void> {
   if (desktopBusy || busy) return;
+  const wasPaused = loaded?.runtime.stats?.paused === true;
   desktopBusy = true;
-  if (active === "About") renderPage();
+  paintHealth();
   let refreshAfter = false;
   try {
     if (
@@ -3362,6 +3458,13 @@ async function desktopControl(
       return;
     const snapshot = await request<Desktop>("desktop");
     desktop = snapshot;
+    if (action === "pause" && wasPaused !== snapshot.paused) {
+      await refreshStatus();
+      toast(
+        "Moon’s pause state changed. Check the current status and try again.",
+      );
+      return;
+    }
     refreshAfter = action === "pause" || action === "reload";
     await request("desktop-action", {
       generation: snapshot.generation,
@@ -3382,27 +3485,61 @@ async function desktopControl(
   } finally {
     desktopBusy = false;
     if (refreshAfter) await refreshDesktop();
-    if (active === "About") renderPage();
+    if (active === "About" && !search) {
+      const restoreFocus = document.activeElement === document.body;
+      paintHealth();
+      if (restoreFocus)
+        content
+          .querySelector<HTMLButtonElement>(`[data-action="${action}"]:enabled`)
+          ?.focus();
+    }
   }
 }
-function renderHealth(): void {
-  const card = section("Desktop health & recovery");
-  const stats = loaded.runtime.stats;
+function infoRow(
+  title: string,
+  detail?: string,
+  action?: HTMLElement,
+  symbol?: string,
+): HTMLElement {
+  const row = el("div", "row info-row");
+  const copy = el("div", "copy");
+  copy.append(el("h3", "", title));
+  if (detail) copy.append(el("div", "description", detail));
+  if (symbol) row.append(icon(symbol));
+  row.append(copy);
+  if (action) row.append(action);
+  return row;
+}
+
+function paintHealth(): void {
+  const card = content.querySelector<HTMLElement>(".desktop-health");
+  if (!card) return;
+  const focused =
+    card.querySelector<HTMLButtonElement>("button:focus")?.dataset.action;
+  card.replaceChildren();
+  const { stats, running, message } = loaded.runtime;
   const paused = stats?.paused === true;
   const suspended = stats?.session_suspended === true;
-  card.append(
-    el(
-      "p",
-      "",
-      !loaded.runtime.running
-        ? "Moon is not managing this desktop."
-        : suspended
-          ? "Windows has suspended this desktop session. Moon will resume when the session is available."
-          : paused
-            ? "Moon is paused. Your windows keep their current positions until you resume."
-            : "Moon is running and arranging managed windows.",
-    ),
-  );
+  const details = [];
+  if (!running) details.push(message);
+  else {
+    const count = stats?.managed_windows;
+    if (typeof count === "number")
+      details.push(`${count} managed ${count === 1 ? "window" : "windows"}`);
+    if (stats?.version && stats.version !== loaded.version)
+      details.push(`Running version ${stats.version}`);
+    if (suspended)
+      details.push("Moon will resume when Windows restores this session.");
+    else if (paused)
+      details.push("Your windows stay in place until you resume.");
+  }
+  const refresh = button("Check status", refreshStatus, "quiet");
+  refresh.dataset.action = "refresh";
+  refresh.prepend(icon("Update"));
+  refresh.disabled = desktopBusy;
+  const row = infoRow(runtimeLabel(), details.join(" · "), refresh);
+  row.querySelector("h3")!.prepend(statusDot());
+  card.append(row);
   if (stats?.last_error)
     card.append(el("div", "notice error", String(stats.last_error)));
   if (object(stats?.token).ui_access === false)
@@ -3410,17 +3547,10 @@ function renderHealth(): void {
       el(
         "p",
         "note",
-        "This copy has ordinary permissions. Windows from administrator apps may remain outside its control.",
+        "Moon has standard permissions. It may not control windows from apps running as administrator.",
       ),
     );
-  card.append(
-    el(
-      "p",
-      "note",
-      "Only managed windows appear in Overview. Apps excluded by your rules, special system windows and inaccessible apps can remain outside Moon. Check your Rules page before changing an app’s behavior.",
-    ),
-  );
-  const actions = el("div", "actions");
+  const actions = el("div", "actions desktop-controls");
   for (const [label, action] of [
     [paused ? "Resume Moon" : "Pause Moon", "pause"],
     ["Reload saved settings", "reload"],
@@ -3431,61 +3561,46 @@ function renderHealth(): void {
       () => desktopControl(action),
       action === "restore" ? "danger" : "",
     );
-    control.disabled = !loaded.runtime.running || suspended || desktopBusy;
+    control.dataset.action = action;
+    control.disabled = !running || suspended || desktopBusy;
     actions.append(control);
   }
-  actions.append(button("Check status", refreshStatus, "quiet"));
   card.append(actions);
+  if (focused)
+    card
+      .querySelector<HTMLButtonElement>(`[data-action="${focused}"]:enabled`)
+      ?.focus({ preventScroll: true });
 }
 
 function renderGeneral(): void {
   renderOverview();
   renderStartup();
-  const layout = section("Workspace motion");
+  const layout = section("Focus & movement");
   field(
     layout,
     "Slide between workspaces",
-    "Move the whole workspace beneath the screen. Focusing a window in another workspace brings its workspace into view. Respects Windows animation preferences.",
+    "Animate workspace changes when Windows animations are on.",
     ["workspace-animation"],
     { type: "checkbox" },
   );
-  const gaming = section("Gaming");
   field(
-    gaming,
-    "Detect fullscreen games",
-    "Use Windows Game Mode to give a fullscreen game its keys and hide Moon on its monitor.",
-    ["gaming", "automatic"],
-    { type: "checkbox" },
-  );
-  field(
-    gaming,
-    "Pass every key to the game",
-    "Also release Ctrl + Alt + Shift + F12 during play. To stop Moon, use its tray menu.",
-    ["gaming", "pass-every-key"],
-    { type: "checkbox" },
-  );
-  gaming.append(
-    button("Manage game rules", () => switchPage("Rules"), "quiet"),
-  );
-  const behavior = section("Focus & movement");
-  field(
-    behavior,
+    layout,
     "Move the pointer with focus",
     "Keep the pointer with the window you focus using a shortcut.",
     ["cursor-jump"],
     { type: "checkbox" },
   );
   field(
-    behavior,
+    layout,
     "Focus follows the pointer",
     "Focus a window when the pointer moves over it.",
     ["focus-follows-cursor"],
     { type: "checkbox" },
   );
   field(
-    behavior,
+    layout,
     "Drag tiles by the title bar",
-    "Drop a window on another tile’s center to swap, or on an edge to split. You can always arrange tiles in Overview.",
+    "Drop on another tile’s center to swap or on its edge to split. Dragging in Overview is always available.",
     ["tile-drag"],
     { type: "checkbox" },
   );
@@ -3510,6 +3625,24 @@ function renderGeneral(): void {
     "Center a lone tile with a width limit of 320–16,384 logical pixels. Enter 0 to use the full available width.",
     ["single-window-max-width"],
     { type: "number", min: 0, minWhenEnabled: 320, max: 16384 },
+  );
+  const gaming = section("Gaming");
+  field(
+    gaming,
+    "Detect fullscreen games",
+    "Use Windows Game Mode to give a fullscreen game its keys and hide Moon on its monitor.",
+    ["gaming", "automatic"],
+    { type: "checkbox" },
+  );
+  field(
+    gaming,
+    "Pass every key to the game",
+    "Also release Ctrl + Alt + Shift + F12 during play. To stop Moon, use its tray menu.",
+    ["gaming", "pass-every-key"],
+    { type: "checkbox" },
+  );
+  gaming.append(
+    button("Manage game rules", () => switchPage("Rules"), "quiet"),
   );
   const note = el("div", "notice");
   note.append(
@@ -3875,10 +4008,12 @@ function paintStartup(): void {
     el(
       "div",
       "description",
-      startupState?.message ||
-        (startupBusy
-          ? "Checking your installed startup preference…"
-          : "Startup preference is unavailable."),
+      startupState?.available
+        ? "Changes to this Windows preference take effect immediately."
+        : startupState?.message ||
+            (startupBusy
+              ? "Checking your installed startup preference…"
+              : "Startup preference is unavailable."),
     ),
   );
   const control = el("div", "control");
@@ -3911,13 +4046,6 @@ function paintStartup(): void {
   control.append(input);
   row.append(copy, control);
   card.append(row);
-  card.append(
-    el(
-      "p",
-      "note startup-note",
-      "This Windows preference changes immediately. Your unsaved desktop settings stay in the draft.",
-    ),
-  );
   if (startupError) {
     const error = el("div", "notice error", startupError);
     error.setAttribute("role", "alert");
@@ -3925,7 +4053,7 @@ function paintStartup(): void {
   }
 }
 function renderStartup(): void {
-  const card = section("When you sign in");
+  const card = section("Startup");
   card.id = "startup-control";
   paintStartup();
   if (!startupState && !startupError && !startupBusy) void refreshStartup();
@@ -4178,13 +4306,6 @@ const barActions = [
   ...layoutActions,
 ] as const;
 function renderBar(): void {
-  content.append(
-    el(
-      "p",
-      "note",
-      "Arrange what appears on your desktop bar. All changes stay in the draft until you save.",
-    ),
-  );
   const toolbar = el("div", "toolbar");
   const existingWidgets = array(get(draft, ["bar", "widgets"]));
   const availableKinds = barKinds.filter(
@@ -4972,14 +5093,18 @@ function renderRules(): void {
       )
       ?.focus();
   }
+  const actions = el("div", "actions");
+  actions.append(
+    button("Add game", () => addRule(true)),
+    button("Add rule", () => addRule(false), "primary"),
+  );
   toolbar.append(
     el(
       "p",
       "note",
       `${rules.length} personal ${rules.length === 1 ? "rule" : "rules"}`,
     ),
-    button("Add game", () => addRule(true)),
-    button("Add rule", () => addRule(false)),
+    actions,
   );
   content.append(toolbar);
   if (!rules.length)
@@ -5379,6 +5504,7 @@ function renderAdvanced(): void {
     colors.append(details);
   }
   const everyday = section("Everyday controls");
+  everyday.classList.add("actions", "list-card");
   everyday.append(
     button("Arrange bar items and weather", () => switchPage("Bar")),
     button("Workspace names and icons", () => switchPage("Workspaces")),
@@ -5437,65 +5563,240 @@ async function refreshStatus(): Promise<void> {
   const runtime = await request<Loaded["runtime"]>("status");
   loaded.runtime = runtime;
   updateStatus();
-  if (active === "About" || active === "General") renderPage();
+  paintHealth();
+  if (active === "General" && !search) paintOverview();
+}
+type UpdateStatus = {
+  version: string;
+  architecture: "x64" | "arm64";
+  machine: boolean;
+  state: keyof typeof updateStates;
+  next_ms: number | null;
+};
+const updateStates = {
+  waiting: "Waiting for the first automatic check.",
+  current: "No update was due at the last automatic check.",
+  installing: "Moon started the installer.",
+  pending:
+    "The new version is installed. Moon is waiting to finish the update.",
+  retry: "The last automatic check failed. Moon will try again.",
+  rejected: "Moon restored the previous version after a failed update.",
+  interrupted: "The last installation was interrupted. Moon will try again.",
+  unknown: "No update result is available.",
+};
+let installation: UpdateStatus | null | undefined;
+let readingUpdate = false;
+let checkingUpdate = false;
+let updateReadError = "";
+let updateCheckError = "";
+let lastCheck: { result: string; at: Date } | undefined;
+const localTime = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+async function readUpdateStatus(): Promise<void> {
+  if (readingUpdate || checkingUpdate) return;
+  readingUpdate = true;
+  paintUpdate();
+  try {
+    const next = await request<UpdateStatus | null>("update-status");
+    if (next?.version !== installation?.version) {
+      lastCheck = undefined;
+      updateCheckError = "";
+    }
+    installation = next;
+    updateReadError = "";
+  } catch (error) {
+    installation = undefined;
+    updateReadError = error instanceof Error ? error.message : String(error);
+  } finally {
+    readingUpdate = false;
+    paintUpdate();
+  }
+}
+async function checkForUpdates(): Promise<void> {
+  if (checkingUpdate || readingUpdate || !installation) return;
+  checkingUpdate = true;
+  updateCheckError = "";
+  lastCheck = undefined;
+  paintUpdate();
+  try {
+    const result = await request<string>("update-check");
+    lastCheck = { result, at: new Date() };
+  } catch (error) {
+    updateCheckError = error instanceof Error ? error.message : String(error);
+  } finally {
+    checkingUpdate = false;
+    await readUpdateStatus();
+  }
+}
+function paintUpdate(): void {
+  const panel = content.querySelector<HTMLElement>(".update-summary");
+  if (!panel) return;
+  const check = panel.querySelector("button")!;
+  const title = panel.querySelector("h2")!;
+  const detail = panel.querySelector<HTMLElement>(".description")!;
+  const automatic = content.querySelector<HTMLElement>(".automatic-updates")!;
+  const { result, at } = lastCheck ?? {};
+  let headline = "Moon " + (installation?.version ?? loaded.version);
+  let message = "Check for a newer signed release without installing it.";
+  if (checkingUpdate) {
+    headline = "Checking for updates…";
+    message = "Moon is verifying the latest release from GitHub.";
+  } else if (!installation) {
+    if (readingUpdate) message = "Reading update status…";
+    else if (updateReadError) message = updateReadError;
+    else
+      message =
+        "Automatic updates are unavailable for this copy. Use the latest release to install Moon.";
+  } else if (updateCheckError) {
+    headline = "Update check failed";
+    message = updateCheckError;
+  } else if (result && at) {
+    headline =
+      result === "current"
+        ? "Moon is up to date"
+        : result === "held"
+          ? "No eligible update"
+          : `Moon ${result} is available`;
+    message = `Checked ${localTime.format(at)}`;
+    if (result === "held")
+      message += " · Moon skipped a release it already tried.";
+  }
+  if (title.textContent !== headline) title.textContent = headline;
+  if (detail.textContent !== message) detail.textContent = message;
+  panel.classList.toggle("checking", checkingUpdate);
+  check.hidden = installation === null || (!installation && !updateReadError);
+  check.textContent = updateReadError ? "Retry status" : "Check for updates";
+  check.setAttribute("aria-disabled", String(checkingUpdate || readingUpdate));
+  automatic.hidden = !installation;
+  if (!installation) return;
+  const { version, machine, architecture, state, next_ms } = installation;
+  const edition = machine ? "All users" : "Current user";
+  const versionRow = infoRow(
+    "Installed version",
+    `${edition} · ${architecture} · Stable`,
+    el("span", "version", version),
+  );
+  if (version !== loaded.version)
+    versionRow
+      .querySelector(".copy")!
+      .append(
+        el(
+          "div",
+          "description",
+          `This Settings window is still on ${loaded.version}. Save any changes and reopen Settings to use the installed version.`,
+        ),
+      );
+  automatic.replaceChildren(
+    versionRow,
+    infoRow("Update status", updateStates[state]),
+  );
+  if (next_ms && !["installing", "pending"].includes(state)) {
+    automatic.append(
+      infoRow(
+        "Next check",
+        next_ms > Date.now()
+          ? `After ${localTime.format(next_ms)}`
+          : "Due the next time Moon’s updater runs.",
+      ),
+    );
+  }
+}
+function renderUpdate(): void {
+  const check = button(
+    "Check for updates",
+    () => (updateReadError ? readUpdateStatus() : checkForUpdates()),
+    "primary",
+  );
+  const panel = el("div", "row info-row card update-summary");
+  const summary = el("div", "copy");
+  summary.setAttribute("role", "status");
+  summary.append(
+    el("h2", "", "Moon"),
+    el("div", "description", "Reading update status…"),
+  );
+  panel.append(icon("Update"), summary, check);
+  content.append(panel);
+  const automatic = section("Automatic updates");
+  automatic.classList.add("automatic-updates");
+  automatic.after(
+    el(
+      "p",
+      "note update-note",
+      "Moon checks about every six hours and installs verified releases in the background. It switches versions when your desktop is idle.",
+    ),
+  );
+  const release = button("View release", () => request("open-releases"));
+  release.append(icon("external"));
+  section("Release notes & downloads").append(
+    infoRow(
+      "Latest release on GitHub",
+      "Read what changed or download an installer for your edition.",
+      release,
+      "book",
+    ),
+  );
+  paintUpdate();
+  void readUpdateStatus();
 }
 function renderAbout(): void {
-  renderHealth();
-  const brand = el("div", "about-brand");
-  const copy = el("div");
+  const brand = el("div", "about-brand card");
+  const copy = el("div", "copy");
   copy.append(
     el("strong", "", "moon"),
     el("p", "", `Version ${loaded.version} · Windows 11`),
   );
-  brand.append(mark(), copy);
+  const updates = button("View updates", () => switchPage("Update"));
+  updates.append(icon("arrow"));
+  brand.append(mark(), copy, updates);
   content.append(brand);
-  const card = section("On this PC");
-  const row = el("div", "row");
-  const info = el("div", "copy");
-  info.append(
-    el("h3", "", runtimeLabel()),
-    el("div", "description", loaded.runtime.message),
-  );
-  row.append(info, button("Refresh", refreshStatus));
-  card.append(row);
-  if (loaded.runtime.stats) {
-    const stats = loaded.runtime.stats;
-    const row = el("div", "row");
-    row.append(
-      el("div", "", "Managed windows"),
-      el("div", "", String(stats.managed_windows ?? 0)),
-    );
-    card.append(row);
-  }
-  const config = section("Your configuration");
-  const configRow = el("div", "row");
-  configRow.append(
-    el("div", "path", loaded.path),
+  section("Desktop").classList.add("desktop-health");
+  paintHealth();
+
+  const config = section("Configuration");
+  const file = infoRow(
+    "Settings file",
+    loaded.path,
     button("Open file", () => request("open-config")),
+    "file",
   );
-  config.append(configRow);
-  const help = section("Help & recovery");
-  const helpRow = el("div", "row");
-  helpRow.append(
-    el("div", "copy", "Emergency recovery"),
-    el("kbd", "", "Ctrl + Alt + Shift + F12"),
+  file.querySelector(".description")!.classList.add("path");
+  config.append(
+    file,
+    infoRow(
+      "Configuration reference",
+      "View all settings and their default values.",
+      button("Open reference", () => request("open-reference")),
+      "book",
+    ),
   );
-  help.append(helpRow);
-  const docs = el("div", "row");
-  docs.append(
-    el("div", "copy", "Configuration reference"),
-    button("Open reference", () => request("open-reference")),
+
+  const recovery = section("Recovery");
+  recovery.append(
+    infoRow(
+      "Restore windows and stop Moon",
+      "Use the tray menu, or press this shortcut when enabled.",
+      el("kbd", "", "Ctrl + Alt + Shift + F12"),
+      "Shortcuts",
+    ),
   );
-  help.append(docs);
   content.append(
     el(
       "p",
       "note",
-      "Settings stay on this PC. This window uses the shared Microsoft Edge WebView2 Runtime and closes independently of the window manager.",
+      "Settings stay on this PC. Closing Settings leaves Moon running.",
     ),
   );
 }
-const searchIndex: [string, string, string][] = [
+
+const searchIndex: [
+  page: string,
+  title: string,
+  terms: string,
+  section?: string,
+][] = [
   [
     "Overview",
     "Find and arrange windows",
@@ -5510,6 +5811,7 @@ const searchIndex: [string, string, string][] = [
     "Workspaces",
     "Apps on switch",
     "workspace launch executable paths open apps automatically",
+    "Workspace 1",
   ],
   [
     "Appearance",
@@ -5520,6 +5822,7 @@ const searchIndex: [string, string, string][] = [
     "General",
     "Workspace motion",
     "workspace carousel canvas animation sliding motion",
+    "Focus & movement",
   ],
   [
     "General",
@@ -5530,33 +5833,48 @@ const searchIndex: [string, string, string][] = [
     "General",
     "Window spacing",
     "gaps inner outer spacing single window tile maximum width ultrawide",
+    "Space between windows",
   ],
-  ["General", "Recovery", "emergency restore stop"],
-  ["Appearance", "Theme", "light dark system colors"],
+  ["General", "Gaming", "game mode fullscreen detect pass every key"],
+  ["About", "Desktop", "pause resume reload desktop health running status"],
+  ["About", "Recovery", "emergency restore stop"],
+  ["Appearance", "Theme", "light dark system colors", "Desktop theme"],
   [
     "Appearance",
     "Desktop bar",
     "height size opacity material backdrop mica acrylic workspace previews hover",
   ],
   ["Appearance", "Window borders", "width radius gradient focused color"],
-  ["Workspaces", "Workspaces", "name icon monitor order desktop"],
+  [
+    "Workspaces",
+    "Workspaces",
+    "name icon monitor order desktop",
+    "Workspace 1",
+  ],
   [
     "Shortcuts",
     "Keyboard shortcuts",
     "keys bindings commands hotkey balance splits focus next previous cycle pin scratchpad stash hide release overlay screen recordings helper guide",
+    "Available now",
   ],
   [
     "Rules",
     "App rules",
     "process class title match regex floating workspace ignore game gaming fullscreen passthrough",
   ],
-  ["General", "Launch on sign-in", "startup login automatic launch start"],
-  ["Bar", "Bar items", "widgets clock format align actions order weather"],
+  [
+    "General",
+    "Launch on sign-in",
+    "startup login automatic launch start",
+    "Startup",
+  ],
+  ["Bar", "Bar items", "widgets clock format align actions order"],
   ["Advanced", "Bar text & colors", "font palette foreground background"],
   [
     "Bar",
     "Weather",
     "city town current latitude longitude location forecast interval",
+    "Weather location",
   ],
   [
     "Advanced",
@@ -5564,10 +5882,11 @@ const searchIndex: [string, string, string][] = [
     "monitors widgets modes aliases lifecycle hooks startup shutdown reload",
   ],
   [
-    "About",
-    "About Moon",
-    "version status running configuration file help reference",
+    "Update",
+    "Updates & release notes",
+    "automatic version check for updates downloads install upgrade",
   ],
+  ["About", "About Moon", "version configuration file help reference"],
 ];
 function renderPage(): void {
   if (!content) return;
@@ -5583,10 +5902,11 @@ function renderPage(): void {
   });
   const heading = el("h1", "", search ? "Search settings" : active);
   heading.tabIndex = -1;
-  content.append(
-    heading,
-    el("p", "lead", search ? `Results for “${search}”` : descriptions[active]),
-  );
+  const header = el("div", "page-heading");
+  header.append(heading);
+  content.append(header);
+  const lead = search ? `Results for “${search}”` : descriptions[active];
+  if (lead) content.append(el("p", "lead", lead));
   errorBox = el("div", "notice error", errorMessage);
   errorBox.setAttribute("role", "alert");
   errorBox.tabIndex = -1;
@@ -5595,13 +5915,33 @@ function renderPage(): void {
   renderApplicationState();
   if (search) {
     const card = el("div", "card");
-    const terms = search.toLowerCase().split(/\s+/);
-    const matches = searchIndex.filter((entry) =>
-      terms.every((term) => entry.join(" ").toLowerCase().includes(term)),
-    );
-    matches.forEach(([page, title]) => {
-      const hit = button("", () => switchPage(page), "search-hit");
-      hit.append(el("strong", "", title), el("span", "", page));
+    const query = search.trim().toLowerCase();
+    const terms = query.split(/\s+/);
+    const rank = ([page, title]: (typeof searchIndex)[number]) =>
+      Number(`${page} ${title}`.toLowerCase().includes(query));
+    const matches = searchIndex
+      .filter((entry) =>
+        terms.every((term) => entry.join(" ").toLowerCase().includes(term)),
+      )
+      .sort((a, b) => rank(b) - rank(a));
+    matches.forEach(([page, title, , section = title]) => {
+      const hit = button(
+        "",
+        () => {
+          switchPage(page);
+          const target = pageSections().find(
+            (item) => item.textContent === section,
+          );
+          if (target) focusSection(target);
+        },
+        "search-hit",
+      );
+      hit.append(
+        icon(page),
+        el("strong", "", title),
+        el("span", "", page),
+        icon("arrow"),
+      );
       card.append(hit);
     });
     if (!matches.length)
@@ -5624,8 +5964,10 @@ function renderPage(): void {
     Shortcuts: renderShortcuts,
     Rules: renderRules,
     Advanced: renderAdvanced,
+    Update: renderUpdate,
     About: renderAbout,
   })[active]!();
+  sectionPicker();
 }
 let readySent = false;
 async function boot(): Promise<void> {
@@ -5680,6 +6022,8 @@ async function boot(): Promise<void> {
 function refreshVisibleHelp(): void {
   if (active === "General" && settingsAvailable) void refreshStartup();
   if (!readySent || search) return;
+  if (active === "Update") void readUpdateStatus();
+  if (active === "About" && !desktopBusy) void refreshStatus().catch(showError);
   if (active === "Overview" && desktopPanel?.isConnected) void refreshDesktop();
   if (active === "Shortcuts" && shortcutPanel?.isConnected)
     void refreshShortcuts();

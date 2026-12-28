@@ -26,6 +26,12 @@ first installation, updates require no approval, manual restart or sign-out.
 Moon stays on the same edition and CPU architecture. The sign-in preference
 only controls whether Moon starts when you sign in.
 
+Open **Settings → Update** to see the installed version, edition and last
+automatic update result. **Check for updates** checks the signed release on
+GitHub. It leaves your draft and the automatic installation schedule alone.
+**View release** opens the release notes and downloads in your browser.
+Copies without a registered updater can use that link to get the installer.
+
 The first check normally runs about 15 minutes after setup. Subsequent checks
 run roughly every six hours. If a download fails, Moon retries automatically.
 Updates wait for a quiet moment on your unlocked desktop. Moon avoids

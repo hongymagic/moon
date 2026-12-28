@@ -1,4 +1,6 @@
 //! Shared installation identity and migrated per-account configuration selection.
+pub mod updates;
+
 pub fn optional<T>(result: windows_registry::Result<T>) -> Result<Option<T>, String> {
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
     match result {

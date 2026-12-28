@@ -80,6 +80,12 @@ built-in process rule keeps `moon-settings` outside managed tiling.
 
 ## Live help and draft recovery
 
+Use **Ctrl + F** to search Settings. **Enter** opens the first match and
+**Escape** clears the search. Overview and Shortcuts use **Ctrl + F** for
+their own filters. On long pages, **Jump to** takes you to a section, workspace
+or bar item. **About** and [**Update**](installation.md#automatic-updates)
+keep the save controls visible while you have draft changes.
+
 Use **Alt + Shift + /**, the bar crescent, the tray menu or `moon cheatsheet`
 to toggle a read-only shortcut guide. You can also choose **Show or hide guide**
 under **Settings → Shortcuts** without saving your draft. The opaque guide

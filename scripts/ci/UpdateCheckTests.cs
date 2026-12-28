@@ -36,12 +36,29 @@ internal static class UpdateCheckTests
         string receipt = Path.Combine(directory, "launch.txt");
         install.SetValue("Directory", directory);
         LiveUpgrade.Run("live-reset", directory);
+        using (var task = new Mutex(false, @"Global\" + Schedule.Name()))
+            Require(MoonUpdate.Query() == "busy", "Settings raced a scheduled check.");
+        using (var gate = new Mutex(false, @"Global\MoonWM.InstallOrRemove"))
+            Require(MoonUpdate.Query() == "busy", "Settings raced Setup.");
+        install.SetValue("UpdateStatus", "installing");
+        Require(MoonUpdate.Query() == "busy", "Settings raced the Setup handoff.");
+        install.DeleteValue("UpdateStatus");
         install.SetValue("UpdateFloor", "43");
+        Require(MoonUpdate.Query() == "held", "Settings offered a previously rejected update.");
         MoonUpdate.Check();
         Require((string)install.GetValue("UpdateStatus") == "current", "Replayed release was not ignored.");
         Require(install.GetValue("UpdateCache") == null, "Replayed release was staged.");
 
         install.SetValue("UpdateFloor", UpdateBuild.Sequence);
+        var next = (string)install.GetValue("UpdateNext");
+        Require(MoonUpdate.Query() == "2026.12.06-0", "Settings missed a signed release during backoff.");
+        Require((string)install.GetValue("UpdateNext") == next &&
+            (string)install.GetValue("UpdateStatus") == "current" &&
+            install.GetValue("UpdateCache") == null && !File.Exists(receipt),
+            "A Settings query changed the schedule or staged an installer.");
+        install.SetValue("UpdateSequence", "43");
+        Require(MoonUpdate.Query() == "current", "Settings offered the installed release.");
+        install.SetValue("UpdateSequence", UpdateBuild.Sequence);
         install.DeleteValue("UpdateNext");
         byte[] valid = File.ReadAllBytes(asset);
         byte[] corrupt = (byte[])valid.Clone();

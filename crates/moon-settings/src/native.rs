@@ -44,6 +44,9 @@ struct Call {
     #[serde(default)]
     params: Value,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
 #[derive(Debug)]
 enum UserEvent {
     Call(Call),
@@ -197,18 +200,25 @@ fn handle(call: &Call, path: &std::path::Path, custom_config: bool) -> Result<Va
             crate::library_bridge::handle(&call.method, &call.params, path)
         }
         "status" => Ok(runtime()),
+        "update-status" => {
+            serde_json::from_value::<Empty>(call.params.clone()).map_err(failure)?;
+            Ok(json!(moon_win::installation::updates::status().map_err(failure)?))
+        }
+        "open-releases" => {
+            serde_json::from_value::<Empty>(call.params.clone()).map_err(failure)?;
+            moon_win::runtime::shell_execute(
+                "https://github.com/hongymagic/moon/releases/latest",
+                "",
+            )
+            .map_err(failure)?;
+            Ok(Value::Null)
+        }
         "start-moon" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Empty {}
             let _: Empty = serde_json::from_value(call.params.clone()).map_err(failure)?;
             start_window_manager(custom_config.then_some(path)).map_err(failure)?;
             Ok(Value::Null)
         }
         "startup-status" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Empty {}
             let _: Empty = serde_json::from_value(call.params.clone()).map_err(failure)?;
             crate::launch_on_startup::status().map_err(failure)
         }
@@ -227,9 +237,6 @@ fn handle(call: &Call, path: &std::path::Path, custom_config: bool) -> Result<Va
             crate::location::search(&search.query).map_err(failure)
         }
         "location-open-settings" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Empty {}
             let _: Empty = serde_json::from_value(call.params.clone()).map_err(failure)?;
             moon_win::runtime::shell_execute("ms-settings:privacy-location", "")
                 .map_err(failure)?;
@@ -615,6 +622,7 @@ pub fn run() -> Result<(), String> {
     let mut previews = crate::previews::Previews::default();
     let mut shown = false;
     let mut location_pending = false;
+    let mut update_pending = false;
     let loop_proxy = loop_.create_proxy();
     let startup_deadline = Instant::now() + Duration::from_secs(30);
     loop_.run(move |event, _, flow| {
@@ -690,10 +698,29 @@ pub fn run() -> Result<(), String> {
                     };
                     let _ = webview.evaluate_script(&format!("window.moonReceive({reply});window.moonPreviewChanged?.()"));
                 }
+                else if call.method == "update-check" {
+                    // A slow network must not block saving the draft on the file worker.
+                    let id = call.id;
+                    let result = serde_json::from_value::<Empty>(call.params).map_err(|e| e.to_string()).and_then(|_| {
+                        if update_pending { return Err("An update check is already in progress.".into()); }
+                        let reply_proxy = loop_proxy.clone();
+                        thread::Builder::new().name("moon-settings-update".into()).spawn(move || {
+                            let body = match moon_win::installation::updates::check() {
+                                Ok(value) => json!({"id":id,"ok":true,"result":value}),
+                                Err(error) => json!({"id":id,"ok":false,"error":failure(error)}),
+                            };
+                            let _ = reply_proxy.send_event(UserEvent::Reply { method: "update-check".into(), body });
+                        }).map_err(|e| e.to_string())
+                    });
+                    match result {
+                        Ok(_) => update_pending = true,
+                        Err(error) => {
+                            let reply = json!({"id":id,"ok":false,"error":failure(error)});
+                            let _ = webview.evaluate_script(&format!("window.moonReceive({reply})"));
+                        }
+                    }
+                }
                 else if call.method == "location-current" {
-                    #[derive(Deserialize)]
-                    #[serde(deny_unknown_fields)]
-                    struct Empty {}
                     let valid = serde_json::from_value::<Empty>(call.params).map_err(|e| e.to_string());
                     let active = unsafe { GetForegroundWindow() } == HWND(window.hwnd() as *mut _);
                     let id = call.id;
@@ -753,6 +780,7 @@ pub fn run() -> Result<(), String> {
             }
             Event::UserEvent(UserEvent::Reply { method, body }) => {
                 if method == "location-current" { location_pending = false; }
+                if method == "update-check" { update_pending = false; }
                 if method == "desktop" {
                     if body["ok"] == true { previews.accept_catalog(&body["result"]); }
                     else { previews.clear(); }
@@ -775,6 +803,14 @@ pub fn show_error(error: &str) {
 mod tests {
     use super::*;
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
+
+    #[test]
+    fn update_actions_reject_webview_paths_and_urls() {
+        for method in ["update-status", "open-releases"] {
+            let call = Call { id: 1, method: method.into(), params: json!({"url":"file:///test"}) };
+            assert!(handle(&call, std::path::Path::new("fixture.toml"), false).is_err());
+        }
+    }
 
     #[test]
     fn only_a_missing_pipe_offers_to_start_the_daemon() {

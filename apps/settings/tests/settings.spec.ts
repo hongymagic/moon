@@ -15,6 +15,15 @@ type Host = {
   stopped?: boolean;
   startup: { available: boolean; enabled: boolean; message: string };
   startupGate?: Promise<void>;
+  update: {
+    version: string;
+    machine: boolean;
+    architecture: "arm64" | "x64";
+    state: string;
+    next_ms: number | null;
+  } | null;
+  updateGate?: Promise<void>;
+  updateResult: string;
   locationGate?: Promise<void>;
   location: { latitude: number; longitude: number; label: string };
   locations: {
@@ -196,6 +205,14 @@ async function open(
 ): Promise<Host> {
   const host: Host = {
     stopped: initial.stopped,
+    update: {
+      version: "2026.12.28-0",
+      machine: true,
+      architecture: "x64",
+      state: "current",
+      next_ms: Date.now() + 3_600_000,
+    },
+    updateResult: "current",
     startup: {
       available: true,
       enabled: true,
@@ -266,14 +283,20 @@ async function open(
   const loaded = {
     snapshot,
     path: "C:\\OwnedTest\\config.toml",
-    version: "0.1.0",
+    version: "2026.12.28-0",
     get runtime() {
       return {
         running: !host.stopped,
         message: host.stopped
           ? "Moon is stopped."
           : "Connected to the test fixture.",
-        stats: host.stopped ? undefined : { managed_windows: 4 },
+        stats: host.stopped
+          ? undefined
+          : {
+              managed_windows: 4,
+              paused: host.desktop.paused,
+              session_suspended: host.desktop.session_suspended,
+            },
       };
     },
   };
@@ -323,6 +346,12 @@ async function open(
         ok: false,
         error: { code: "stopped", message: "Moon is not running." },
       };
+    if (message.method === "update-status")
+      return { id: message.id, ok: true, result: host.update };
+    if (message.method === "update-check") {
+      await host.updateGate;
+      return { id: message.id, ok: true, result: host.updateResult };
+    }
     if (message.method === "startup-status")
       return { id: message.id, ok: true, result: host.startup };
     if (message.method === "startup-set") {
@@ -1290,10 +1319,11 @@ test("keyboard search and navigation expose labels, focus and current page", asy
   await page.getByRole("searchbox", { name: "Find a setting" }).fill("border");
   await page.getByRole("button", { name: "Window borders Appearance" }).click();
   const heading = page.getByRole("heading", {
-    name: "Appearance",
+    name: "Window borders",
     exact: true,
   });
   await expect(heading).toBeFocused();
+  await expect(heading).toBeInViewport();
   await expect(
     page
       .getByRole("navigation")
@@ -1308,6 +1338,249 @@ test("keyboard search and navigation expose labels, focus and current page", asy
   await expect(
     page.getByLabel("Corner radius", { exact: true }),
   ).toHaveAttribute("max", "128");
+});
+
+test("Section navigation moves keyboard focus and returns it on Escape", async ({
+  page,
+}) => {
+  await open(page);
+  const jump = page.getByRole("button", { name: "Jump to section" });
+  await jump.focus();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(
+    page.getByRole("button", { name: "Startup", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(jump).toBeFocused();
+  await jump.click();
+  await page.getByRole("button", { name: "Space between windows" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Space between windows" }),
+  ).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByLabel("Inner gap", { exact: true })).toBeFocused();
+  await navigate(page, "Workspaces");
+  await jump.click();
+  await page.getByRole("button", { name: "Workspace 9", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Workspace 9", exact: true }),
+  ).toBeInViewport();
+  await navigate(page, "General");
+  await expect(page.locator("h1")).toBeInViewport();
+  const refresh = page.getByRole("button", {
+    name: "Refresh workspace overview",
+  });
+  await refresh.focus();
+  await refresh.press("Enter");
+  await expect(refresh).toBeEnabled();
+  await expect(refresh).toBeFocused();
+});
+
+test("Settings navigation and controls fit across the sidebar breakpoint with enlarged text", async ({
+  page,
+}) => {
+  await open(page);
+  await page.addStyleTag({ content: ":root { font-size: 28px; }" });
+  for (const width of [320, 680, 681, 740, 1000]) {
+    await page.setViewportSize({ width, height: 720 });
+    for (const name of ["General", "Update", "About"]) {
+      await navigate(page, name);
+      await expect(page.locator(".nav [aria-current]")).toBeInViewport();
+      const overflow = await page
+        .locator(".sidebar, .brand, .main, .page, .row, .savebar")
+        .evaluateAll((elements) =>
+          elements
+            .filter((el) => el.scrollWidth > el.clientWidth + 1)
+            .map((el) => el.className),
+        );
+      expect(overflow, `${name} at ${width}px`).toEqual([]);
+    }
+  }
+});
+
+test("Narrow search opens the relevant group and accounts for external pause changes", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  const host = await open(page);
+  const search = page.getByRole("searchbox", { name: "Find a setting" });
+  for (const [term, heading] of [
+    ["weather", "Weather location"],
+    ["release", "Update"],
+    ["pause", "Desktop"],
+  ]) {
+    await search.fill(term);
+    await search.press("Enter");
+    const destination = page.getByRole("heading", {
+      name: heading,
+      exact: true,
+    });
+    await expect(destination).toBeFocused();
+    await expect(destination).toBeInViewport();
+    await expect(page.locator(".nav [aria-current]")).toBeInViewport({
+      ratio: 0.99,
+    });
+  }
+  const pause = page.getByRole("button", { name: "Pause Moon" });
+  await pause.focus();
+  host.desktop.paused = true;
+  await pause.press("Enter");
+  const resume = page.getByRole("button", { name: "Resume Moon" });
+  await expect(resume).toBeFocused();
+  expect(host.calls.some((call) => call.method === "desktop-action")).toBe(
+    false,
+  );
+  host.desktop.paused = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(pause).toBeFocused();
+  host.desktop.session_suspended = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(pause).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Restore windows and stop" }),
+  ).toBeDisabled();
+});
+
+test("Update checks only on request, survives navigation and preserves draft changes", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await change(page, "Inner gap", "38");
+  await navigate(page, "About");
+  const updates = page.getByRole("button", { name: "View updates" });
+  await updates.click();
+  await expect(page.getByText("All users · x64 · Stable")).toBeVisible();
+  await expect(page.getByText("2026.12.28-0", { exact: true })).toBeVisible();
+  await expect(page.getByText(/^After /)).toBeVisible();
+  const checks = () =>
+    host.calls.filter((call) => call.method === "update-check");
+  expect(checks()).toHaveLength(0);
+  let release!: () => void;
+  host.updateGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  host.updateResult = "2026.12.28-1";
+  const check = page.getByRole("button", { name: "Check for updates" });
+  await check.focus();
+  await page.keyboard.press("Enter");
+  await expect(check).toBeDisabled();
+  await expect(page.getByRole("status")).toContainText("Checking for updates");
+  await check.dispatchEvent("click");
+  await navigate(page, "General");
+  release();
+  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("38");
+  await navigate(page, "Update");
+  await expect(page.getByRole("status")).toContainText(
+    "Moon 2026.12.28-1 is available",
+  );
+  expect(checks()).toHaveLength(1);
+  expect(checks()[0]!.params).toEqual({});
+  expect(saveCalls(host)).toHaveLength(0);
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]!.params.edits).toEqual([
+    { op: "set", path: ["gaps", "inner"], value: 38 },
+  ]);
+  await expect(page.locator(".savebar")).toBeHidden();
+});
+
+test("Update search, retry, and release links work from the keyboard", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await page.keyboard.press("Control+f");
+  const search = page.getByRole("searchbox", { name: "Find a setting" });
+  await search.fill("something missing");
+  await expect(page.getByText(/No settings found/)).toBeVisible();
+  await search.press("Escape");
+  await expect(search).toHaveValue("");
+  await expect(search).toBeFocused();
+  await search.fill("check for updates");
+  await search.press("Enter");
+  await expect(page.locator("h1")).toHaveText("Update");
+  await expect(page.locator(".savebar")).toBeHidden();
+  const check = page.getByRole("button", { name: "Check for updates" });
+  const status = page.getByRole("status");
+  host.methodErrors["update-check"] = {
+    code: "offline",
+    message: "Could not verify the latest release.",
+    help: "Try again.",
+  };
+  await check.focus();
+  await check.press("Enter");
+  await expect(status).toContainText("Could not verify the latest release.");
+  await expect(check).toBeFocused();
+  delete host.methodErrors["update-check"];
+  await check.press("Space");
+  await expect(status).toContainText("Moon is up to date");
+  await expect(status).not.toContainText("Try again");
+  host.updateResult = "held";
+  await check.click();
+  await expect(status).toContainText("No eligible update");
+  await page.getByRole("button", { name: "View release" }).press("Enter");
+  await expect
+    .poll(() =>
+      host.calls
+        .filter((call) => call.method === "open-releases")
+        .map((call) => call.params),
+    )
+    .toEqual([{}]);
+  expect(saveCalls(host)).toHaveLength(0);
+});
+
+test("Update distinguishes an unregistered copy, a failed read, and a newer installation", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { stopped: true });
+  host.update = null;
+  await navigate(page, "Update");
+  await expect(page.getByRole("status")).toContainText(
+    "Automatic updates are unavailable",
+  );
+  await expect(
+    page.getByRole("button", { name: "Check for updates" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: "Automatic updates" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "View release" }),
+  ).toBeVisible();
+  host.methodErrors["update-status"] = {
+    code: "missing",
+    message: "The updater is missing.",
+    help: "Run setup.",
+  };
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByRole("status")).toContainText(
+    "The updater is missing",
+  );
+  delete host.methodErrors["update-status"];
+  host.update = {
+    version: "2026.12.28-2",
+    machine: false,
+    architecture: "arm64",
+    state: "pending",
+    next_ms: null,
+  };
+  await page.getByRole("button", { name: "Retry status" }).click();
+  await expect(page.getByText("Current user · arm64 · Stable")).toBeVisible();
+  await expect(
+    page.getByText(/This Settings window is still on/),
+  ).toBeVisible();
+  await expect(page.getByText(/waiting to finish/)).toBeVisible();
+  await expect(page.getByText("Next check")).toHaveCount(0);
+  host.update.state = "retry";
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText(/The last automatic check failed/)).toBeVisible();
+  expect(
+    host.calls.some((call) =>
+      ["update-check", "open-releases", "save", "start-moon"].includes(
+        call.method,
+      ),
+    ),
+  ).toBe(false);
 });
 
 test("a first invalid JSON edit can be discarded without any previously valid change", async ({
@@ -1622,6 +1895,7 @@ for (const width of [320, 370, 740]) {
       "Shortcuts",
       "Rules",
       "Advanced",
+      "Update",
       "About",
     ]) {
       await navigate(page, name);
@@ -1781,6 +2055,7 @@ test("polish: a 200 percent reflow viewport keeps navigation and saving reachabl
     "Shortcuts",
     "Rules",
     "Advanced",
+    "Update",
     "About",
     "General",
   ]) {
