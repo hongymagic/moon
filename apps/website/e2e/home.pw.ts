@@ -142,12 +142,18 @@ test("drag cancels with Escape, previews a split and commits the same frame", as
   const tile = page.locator("#workspace-3 article").first();
   await center(tile);
   const initial = await bounds(tile);
+  const title = tile.getByRole("button");
+  await page.locator("#workspace-3 article").last().getByRole("button").click();
+  await expect(title).toHaveAttribute("aria-pressed", "false");
   await startDrag(page, 0.5);
   await expect(tour.getByText("Swap", { exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
   await page.mouse.up();
   expect(await bounds(tile)).toEqual(initial);
+  await expect(title).toHaveAttribute("aria-pressed", "false");
   await expect(tour.getByRole("button", { name: "Undo" })).toBeDisabled();
+  await title.press("Enter");
+  await expect(title).toHaveAttribute("aria-pressed", "true");
 
   await startDrag(page, 0.9);
   const preview = await bounds(tour.getByText("Split below").locator(".."));

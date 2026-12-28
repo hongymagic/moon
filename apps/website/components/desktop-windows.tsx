@@ -48,6 +48,7 @@ export function DesktopWindows({
 }) {
   const windows = useRef<Array<HTMLElement | null>>([]);
   const drag = useRef<Drag | null>(null);
+  const suppressPointerClick = useRef(false);
   const [preview, setPreview] = useState<{ tile: Tile; zone: DropZone } | null>(null);
   const split = space.secondOpen && !space.floating.some(Boolean);
   const draggable = split && workspace === 3;
@@ -93,9 +94,16 @@ export function DesktopWindows({
               className={styles.titlebar}
               aria-label={"Focus " + appName(app)}
               aria-pressed={focused}
-              onClick={() => dispatch({ type: "select", tile })}
+              onClick={(event) => {
+                if (event.detail === 0 || !suppressPointerClick.current) {
+                  dispatch({ type: "select", tile });
+                }
+              }}
               onPointerDown={(event) => {
                 if (!draggable || !event.isPrimary || event.button !== 0) return;
+                // Capture can deliver a click even on a canceled or off-target drop.
+                // Only a release over this title bar counts as a pointer selection.
+                suppressPointerClick.current = true;
                 event.currentTarget.focus({ preventScroll: true });
                 event.currentTarget.setPointerCapture(event.pointerId);
                 drag.current = { id: event.pointerId, source: tile, start: space };
@@ -108,6 +116,9 @@ export function DesktopWindows({
               onPointerUp={(event) => {
                 if (drag.current?.id !== event.pointerId) return;
                 const drop = target(event);
+                suppressPointerClick.current = !event.currentTarget.contains(
+                  document.elementFromPoint(event.clientX, event.clientY),
+                );
                 cancel();
                 if (drop) dispatch({ type: "place", ...drop });
               }}
