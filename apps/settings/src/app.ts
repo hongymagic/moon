@@ -5698,7 +5698,7 @@ function paintUpdate(): void {
       infoRow(
         "Next check",
         next_ms > Date.now()
-          ? `After ${localTime.format(next_ms)}`
+          ? `${state === "current" ? "Around" : "After"} ${localTime.format(next_ms)}`
           : "Due the next time Moon’s updater runs.",
       ),
     );
@@ -5725,7 +5725,7 @@ function renderUpdate(): void {
     el(
       "p",
       "note update-note",
-      "Moon checks about every six hours and installs verified releases in the background. It switches versions when your desktop is idle.",
+      "Moon checks for updates about every 30 minutes. It installs verified releases in the background and switches versions when your desktop is idle.",
     ),
   );
   const release = button("View release", () => request("open-releases"));

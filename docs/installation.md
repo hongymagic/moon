@@ -33,7 +33,7 @@ GitHub. It leaves your draft and the automatic installation schedule alone.
 Copies without a registered updater can use that link to get the installer.
 
 The first check normally runs about 15 minutes after setup. Subsequent checks
-run roughly every six hours. If a download fails, Moon retries automatically.
+run about every 30 minutes. If a download fails, Moon retries automatically.
 Updates wait for a quiet moment on your unlocked desktop. Moon avoids
 switching during a drag, an active game, a fullscreen presentation or a
 credential prompt.

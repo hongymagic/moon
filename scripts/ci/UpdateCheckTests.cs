@@ -29,6 +29,26 @@ internal static class UpdateCheckTests
         if (!condition) throw new InvalidDataException(reason);
     }
 
+    static void CheckSchedule()
+    {
+        var start = new DateTime(2026, 12, 31, 23, 45, 6, DateTimeKind.Utc);
+        string next = Schedule.NextCheck(start);
+        Require(long.Parse(next) == start.AddMinutes(30).Ticks, "Expected a 30-minute check interval.");
+        Require(!Schedule.IsDue(start, next, "current") &&
+            !Schedule.IsDue(start.AddMinutes(15), next, "current") &&
+            !Schedule.IsDue(start.AddMinutes(29).AddSeconds(-1), next, "current"),
+            "A local wake contacted the feed early.");
+        Require(Schedule.IsDue(start.AddMinutes(30).AddSeconds(-5), next, "current") &&
+            Schedule.IsDue(start.AddMinutes(30), next, "current"), "Launch timing delayed a check to 45 minutes.");
+        Require(Schedule.IsDue(start.AddDays(1), next, "current"), "A missed check did not catch up after sleep.");
+        Require(!Schedule.IsDue(start.AddMinutes(30).AddSeconds(-5), next, "retry-WebException") &&
+            !Schedule.IsDue(start, start.AddHours(4).Ticks.ToString(), "retry-WebException"),
+            "A regular check shortened the retry backoff.");
+        Require(Schedule.IsDue(start, start.AddHours(6).Ticks.ToString(), "current") &&
+            Schedule.IsDue(start, null, null) && Schedule.IsDue(start, "invalid", "current"),
+            "A stale or missing deadline blocked updates.");
+    }
+
     static void Check(RegistryKey install)
     {
         string directory = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
@@ -45,13 +65,18 @@ internal static class UpdateCheckTests
         install.DeleteValue("UpdateStatus");
         install.SetValue("UpdateFloor", "43");
         Require(MoonUpdate.Query() == "held", "Settings offered a previously rejected update.");
+        var started = DateTime.UtcNow;
         MoonUpdate.Check();
         Require((string)install.GetValue("UpdateStatus") == "current", "Replayed release was not ignored.");
         Require(install.GetValue("UpdateCache") == null, "Replayed release was staged.");
 
         install.SetValue("UpdateFloor", UpdateBuild.Sequence);
         var next = (string)install.GetValue("UpdateNext");
-        Require(MoonUpdate.Query() == "2026.12.06-0", "Settings missed a signed release during backoff.");
+        long deadline = long.Parse(next);
+        Require(deadline >= started.AddMinutes(30).Ticks && deadline <= DateTime.UtcNow.AddMinutes(30).Ticks,
+            "Unexpected successful check deadline.");
+        MoonUpdate.Check();
+        Require(MoonUpdate.Query() == "2026.12.06-0", "Settings missed a signed release between checks.");
         Require((string)install.GetValue("UpdateNext") == next &&
             (string)install.GetValue("UpdateStatus") == "current" &&
             install.GetValue("UpdateCache") == null && !File.Exists(receipt),
@@ -103,6 +128,7 @@ internal static class UpdateCheckTests
                 return 0;
             }
             UpdateBuild.Modulus = args[0];
+            CheckSchedule();
             var hkcu = new IntPtr(unchecked((int)0x80000001));
             string scratch = @"Software\MoonCheckTest-" + Guid.NewGuid().ToString("N");
             using (var root = Registry.CurrentUser.CreateSubKey(scratch))
@@ -118,7 +144,7 @@ internal static class UpdateCheckTests
                     Registry.CurrentUser.DeleteSubKeyTree(scratch);
                 }
             }
-            Console.WriteLine("Verified update checks, replay rejection, backoff, silent launch and cleanup.");
+            Console.WriteLine("Verified 30-minute update checks, replay rejection, backoff, silent launch and cleanup.");
             return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }

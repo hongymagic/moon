@@ -210,7 +210,7 @@ async function open(
       machine: true,
       architecture: "x64",
       state: "current",
-      next_ms: Date.now() + 3_600_000,
+      next_ms: Date.now() + 30 * 60_000,
     },
     updateResult: "current",
     startup: {
@@ -1452,7 +1452,10 @@ test("Update checks only on request, survives navigation and preserves draft cha
   await updates.click();
   await expect(page.getByText("All users · x64 · Stable")).toBeVisible();
   await expect(page.getByText("2026.12.28-0", { exact: true })).toBeVisible();
-  await expect(page.getByText(/^After /)).toBeVisible();
+  await expect(page.getByText(/^Around /)).toBeVisible();
+  await expect(
+    page.getByText(/checks for updates about every 30 minutes/),
+  ).toBeVisible();
   const checks = () =>
     host.calls.filter((call) => call.method === "update-check");
   expect(checks()).toHaveLength(0);
@@ -1572,8 +1575,10 @@ test("Update distinguishes an unregistered copy, a failed read, and a newer inst
   await expect(page.getByText(/waiting to finish/)).toBeVisible();
   await expect(page.getByText("Next check")).toHaveCount(0);
   host.update.state = "retry";
+  host.update.next_ms = Date.now() + 15 * 60_000;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(page.getByText(/The last automatic check failed/)).toBeVisible();
+  await expect(page.getByText(/^After /)).toBeVisible();
   expect(
     host.calls.some((call) =>
       ["update-check", "open-releases", "save", "start-moon"].includes(

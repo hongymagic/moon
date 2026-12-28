@@ -116,6 +116,7 @@ test("all five steps and the recovery guidance can be read without scripting", a
   await expect(page.getByRole("button", { name: "Play demo" })).toHaveCount(0);
   await expect(page.locator("#recovery article:visible")).toHaveCount(4);
   await page.getByText("How often does Moon check?").click();
+  await expect(page.getByText(/then every 30 minutes/)).toBeVisible();
   await expect(page.getByText(/Windows runs a local task/)).toBeVisible();
   await expect(page.getByRole("link", { name: "Read the technical guide" })).toBeVisible();
   await context.close();

@@ -51,9 +51,9 @@ export default function UpdatesPage() {
             <details>
               <summary>How often does Moon check?</summary>
               <p>
-                Windows runs a local task every 15 minutes. It usually checks GitHub about 15
-                minutes after setup and roughly every six hours after that. The task can catch up
-                after sleep.
+                Moon checks GitHub about 15 minutes after setup, then every 30 minutes.
+                Windows runs a local task every 15 minutes so Moon can finish updates and
+                catch up after sleep.
               </p>
             </details>
             <details>

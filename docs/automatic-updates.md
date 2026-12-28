@@ -8,10 +8,11 @@ hands, and how to publish and verify a release.
 
 Setup registers one [Windows scheduled task](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskfolder-registertaskdefinition).
 Its only action is the installed `MoonUpdate.exe check`. It runs every 15
-minutes, including on battery. Most invocations only inspect local state.
-Successful network checks schedule the next check about six hours later.
-Failures back off from 15 minutes to four hours, plus jitter. Windows can
-catch up after sleep. An offline PC keeps working.
+minutes, including on battery. The first network check runs about 15 minutes
+after setup. Moon then checks GitHub every 30 minutes. Between checks, the
+task handles local recovery and cleanup. Failures back off from 15 minutes
+to four hours, plus jitter. Windows can catch up after sleep. An offline PC
+keeps working.
 
 | Edition | Task | Security context | Registration |
 | --- | --- | --- | --- |
@@ -99,8 +100,11 @@ images separately and collects them after the windows close.
 ## Inspect a client
 
 **Settings → Update** reads the registration for the running copy of Settings.
-The time under **Next check** comes from `UpdateNext`. It is the earliest
-scheduled network check. Windows may run the task later.
+The time under **Next check** comes from `UpdateNext`. Moon counts 30 minutes
+from the start of a successful check or the installation of a new release.
+It allows up to a minute of variation in the task start time so a slightly
+early wake can still check GitHub. Retries wait for the full backoff.
+Windows may run the task later.
 
 **Check for updates** runs the installed `MoonUpdate.exe query` as the signed-in
 user. It verifies the same signed feed and checks the installed sequence and

@@ -6,6 +6,30 @@ using System.Security.Principal;
 
 internal static class Schedule
 {
+    internal const int TaskMinutes = 15;
+    const int CheckMinutes = 30;
+
+    internal static string NextCheck(DateTime started)
+    {
+        return started.AddMinutes(CheckMinutes).Ticks.ToString(CultureInfo.InvariantCulture);
+    }
+
+    internal static bool IsDue(DateTime now, string deadline, string status)
+    {
+        long next;
+        if (!long.TryParse(deadline, NumberStyles.None, CultureInfo.InvariantCulture, out next) ||
+            next <= now.Ticks) return true;
+        long remaining = next - now.Ticks;
+        if (status == "current")
+        {
+            // Two task starts can be a few seconds short of 30 minutes. Missing
+            // that wake would add 15 minutes. Discard old six-hour deadlines too.
+            return remaining <= TimeSpan.TicksPerMinute || remaining > TimeSpan.FromMinutes(CheckMinutes).Ticks;
+        }
+        // Keep the existing clock rollback guard and never shorten a retry.
+        return remaining > TimeSpan.FromHours(7).Ticks;
+    }
+
     internal static string Name()
     {
         return "MoonWM.Update." + (UpdateBuild.Protected ? "Machine" : WindowsIdentity.GetCurrent().User.Value);
@@ -48,8 +72,8 @@ internal static class Schedule
         definition.Settings.MultipleInstances = 2; // IgnoreNew
         definition.Settings.ExecutionTimeLimit = "PT12M";
         dynamic trigger = definition.Triggers.Create(1); // time trigger with indefinite repetition
-        trigger.StartBoundary = DateTime.UtcNow.AddMinutes(15).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
-        trigger.Repetition.Interval = "PT15M";
+        trigger.StartBoundary = DateTime.UtcNow.AddMinutes(TaskMinutes).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+        trigger.Repetition.Interval = "PT" + TaskMinutes.ToString(CultureInfo.InvariantCulture) + "M";
         dynamic action = definition.Actions.Create(0);
         action.Path = file;
         action.WorkingDirectory = directory;

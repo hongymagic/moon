@@ -81,11 +81,12 @@ internal static class MoonUpdate
         return Value(key, "PendingUpdate") == null;
     }
 
-    static void Next(RegistryKey key, string status, bool failure)
+    static void ScheduleRetry(RegistryKey key, string status)
     {
-        int failures = failure ? Math.Min(5, Math.Max(0, Convert.ToInt32(key.GetValue("UpdateFailures", 0), Invariant)) + 1) : 0;
-        int minutes = failure ? 15 << (failures - 1) : 360;
-        key.SetValue("UpdateNext", DateTime.UtcNow.AddMinutes(minutes + new Random().Next(15)).Ticks.ToString(Invariant));
+        int failures = Math.Min(5, Math.Max(0, Convert.ToInt32(key.GetValue("UpdateFailures", 0), Invariant)) + 1);
+        int minutes = Schedule.TaskMinutes << (failures - 1);
+        int jitter = new Random().Next(Schedule.TaskMinutes);
+        key.SetValue("UpdateNext", DateTime.UtcNow.AddMinutes(minutes + jitter).Ticks.ToString(Invariant));
         key.SetValue("UpdateFailures", failures);
         key.SetValue("UpdateStatus", status);
     }
@@ -153,7 +154,7 @@ internal static class MoonUpdate
             if (Machine) InstallationSecurity.CheckInstallationPath();
             if (FileVersionInfo.GetVersionInfo(file).ProductVersion.TrimEnd() != feed.version)
                 throw new InvalidDataException("Installer version");
-            Next(key, "installing", true);
+            ScheduleRetry(key, "installing");
             // Setup performs another sequence and registration check under
             // this same lock. Retain the pinned file handle across the launch.
             gate.Dispose();
@@ -192,6 +193,7 @@ internal static class MoonUpdate
 
     internal static void Check()
     {
+        var started = DateTime.UtcNow;
         if (Machine && !WindowsIdentity.GetCurrent().IsSystem) throw new UnauthorizedAccessException();
         bool created;
         using (var single = new Mutex(false, @"Global\" + Schedule.Name(), out created))
@@ -209,17 +211,16 @@ internal static class MoonUpdate
                     LiveUpgrade.Run("live-recover", path);
                     Clean(key, path);
                     if (!ResolveTrial(key, path)) return;
-                    long next;
-                    long now = DateTime.UtcNow.Ticks;
-                    if (long.TryParse(Value(key, "UpdateNext"), out next) && next > now &&
-                        next - now <= TimeSpan.FromHours(7).Ticks) return;
+                    if (!Schedule.IsDue(started, Value(key, "UpdateNext"), Value(key, "UpdateStatus"))) return;
                 }
                 try
                 {
                     UpdateFeed feed = Latest();
                     if (!Newer(key, feed))
                     {
-                        Next(key, "current", false);
+                        key.SetValue("UpdateNext", Schedule.NextCheck(started));
+                        key.SetValue("UpdateFailures", 0);
+                        key.SetValue("UpdateStatus", "current");
                         return;
                     }
                     using (var bytes = new MemoryStream((int)feed.Selected().bytes))
@@ -240,7 +241,7 @@ internal static class MoonUpdate
                 catch (Exception error)
                 {
                     // Do not persist network URLs, proxy details or local paths.
-                    Next(key, "retry-" + error.GetType().Name, true);
+                    ScheduleRetry(key, "retry-" + error.GetType().Name);
                     throw;
                 }
             }

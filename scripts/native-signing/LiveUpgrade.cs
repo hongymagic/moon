@@ -147,7 +147,7 @@ internal static class LiveUpgrade
             throw new InvalidDataException("Moon update activation did not complete.");
         Publish(key);
         var now = DateTime.UtcNow;
-        key.SetValue("UpdateNext", now.AddHours(6).Ticks.ToString(CultureInfo.InvariantCulture));
+        key.SetValue("UpdateNext", Schedule.NextCheck(now));
         key.DeleteValue("UpdateFailures", false);
         key.SetValue("UpdateStatus", "pending");
         key.SetValue("PendingSince", now.Ticks.ToString(CultureInfo.InvariantCulture));

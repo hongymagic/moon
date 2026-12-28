@@ -96,6 +96,8 @@ internal static class LiveUpgradeTests
         Assert((string)key.GetValue("PendingUpdate") == UpdateBuild.Version &&
             (string)key.GetValue("UpdateStatus") == "pending" && key.GetValue("UpdateFailures") == null,
             "Missing desktop notification or retry reset.");
+        Assert(long.Parse((string)key.GetValue("UpdateNext")) - long.Parse((string)key.GetValue("PendingSince")) ==
+            TimeSpan.FromMinutes(30).Ticks, "An upgrade did not schedule the next check in 30 minutes.");
         Refuse("prepare");
     }
 
