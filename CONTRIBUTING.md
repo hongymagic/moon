@@ -24,7 +24,9 @@ From WSL, install Rustup and `just`, then run `just bootstrap` to install the pi
 
 The native Settings host embeds the TypeScript frontend from `apps/settings/dist`. For UI changes, use the Bun version in [package.json](apps/settings/package.json) and run `just settings-test`. Commit both the source changes and the regenerated assets.
 
-The [marketing website](https://moon.hongy.dev) lives in `apps/website`. From that directory, run `bun install --frozen-lockfile` and `bun run dev` to preview it. Run `bun test`, `bun run check` and `bun run build` before submitting a change. Vercel builds the same directory from GitHub.
+The [marketing website](https://moon.hongy.dev) lives in `apps/website`. From that directory, run `bun install --frozen-lockfile` and `bun run dev` to preview it. Vercel builds the same directory from GitHub.
+
+Run `bun test`, `bun run check` and `bun run build` before submitting a website change. Install Chromium once with `bunx playwright install chromium --only-shell` (add `--with-deps` for a fresh Linux host). Then run `bun run test:browser`. Playwright serves the production build on port 3471 and checks the interactive tour, keyboard and touch controls, reduced motion, accessibility and download redirects. Rebuild after edits before repeating the browser tests.
 
 ## Send a change
 
