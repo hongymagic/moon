@@ -80,48 +80,6 @@ fn candidate_reason(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sustained_device_signal_does_not_attach_another_fullscreen_process() {
-        let game = Identity { pid: 42, birth: 100 };
-        let mut sessions = Games::default();
-        assert!(candidate_reason(&sessions, game, false).is_some());
-        sessions.sessions.insert(
-            WindowId(1),
-            Game {
-                process: "fixture".into(),
-                process_id: game.pid,
-                process_birth: game.birth,
-                monitor: MonitorId(1),
-                presenting: false,
-                source: GameSource::Windows,
-                windows_attribution: None,
-            },
-        );
-        assert!(candidate_reason(&sessions, game, false).is_some());
-        let replacement = Identity { birth: 101, ..game };
-        assert_eq!(candidate_reason(&sessions, replacement, false), None);
-        assert!(candidate_reason(&sessions, replacement, true).is_some());
-        sessions.sessions.get_mut(&WindowId(1)).unwrap().source = GameSource::Rule;
-        assert_eq!(candidate_reason(&sessions, game, false), None);
-    }
-
-    #[test]
-    fn transient_metadata_retries_have_an_absolute_expiry() {
-        let start = Instant::now();
-        let mut failure = ObservationFailure { first: start, last: start };
-        assert!(failure.waiting(start + RETRY_INTERVAL / 2));
-        assert!(!failure.waiting(start + RETRY_INTERVAL));
-        failure.last = start + OBSERVATION_GRACE - Duration::from_millis(1);
-        assert!(failure.retain(failure.last));
-        assert!(!failure.waiting(start + OBSERVATION_GRACE));
-        assert!(!failure.retain(start + OBSERVATION_GRACE));
-    }
-}
-
 #[derive(Default)]
 pub struct Tracker {
     power: PowerSignal,
@@ -434,5 +392,47 @@ impl Tracker {
             self.last_game = Some(id);
         }
         games
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sustained_device_signal_does_not_attach_another_fullscreen_process() {
+        let game = Identity { pid: 42, birth: 100 };
+        let mut sessions = Games::default();
+        assert!(candidate_reason(&sessions, game, false).is_some());
+        sessions.sessions.insert(
+            WindowId(1),
+            Game {
+                process: "fixture".into(),
+                process_id: game.pid,
+                process_birth: game.birth,
+                monitor: MonitorId(1),
+                presenting: false,
+                source: GameSource::Windows,
+                windows_attribution: None,
+            },
+        );
+        assert!(candidate_reason(&sessions, game, false).is_some());
+        let replacement = Identity { birth: 101, ..game };
+        assert_eq!(candidate_reason(&sessions, replacement, false), None);
+        assert!(candidate_reason(&sessions, replacement, true).is_some());
+        sessions.sessions.get_mut(&WindowId(1)).unwrap().source = GameSource::Rule;
+        assert_eq!(candidate_reason(&sessions, game, false), None);
+    }
+
+    #[test]
+    fn transient_metadata_retries_have_an_absolute_expiry() {
+        let start = Instant::now();
+        let mut failure = ObservationFailure { first: start, last: start };
+        assert!(failure.waiting(start + RETRY_INTERVAL / 2));
+        assert!(!failure.waiting(start + RETRY_INTERVAL));
+        failure.last = start + OBSERVATION_GRACE - Duration::from_millis(1);
+        assert!(failure.retain(failure.last));
+        assert!(!failure.waiting(start + OBSERVATION_GRACE));
+        assert!(!failure.retain(start + OBSERVATION_GRACE));
     }
 }
