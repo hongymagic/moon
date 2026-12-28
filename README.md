@@ -26,8 +26,13 @@ Open two ordinary app windows on the same workspace, then try these default shor
 | Move the focused window to workspace 2 and follow it | **Alt + Shift + 2** |
 | Find a window across all workspaces | **Ctrl + Alt + Space** |
 | Undo your last layout change | **Ctrl + Alt + Z** |
+| Show or hide the shortcut guide | **Alt + Shift + /** |
 
-**Alt + Tab** and **Alt + Shift + Tab** switch apps using the Windows task switcher. Click the crescent in the bar for your current Moon shortcuts. To stop Moon and restore your windows, press **Ctrl + Alt + Shift + F12**.
+Click the crescent in the bar to keep a **shortcut guide** handy while you learn Moon. The guide floats above your apps and stays put when you switch workspaces. Drag its title to move it. Press **Alt + Shift + /** again or click **×** to close it. Edit bindings in **Settings → Shortcuts**.
+
+For screen recordings, turn on **Settings → Shortcuts → Show shortcut overlay** and save. Each time you use a Moon shortcut, its keys and action appear briefly in the center of the active display. The overlay is off by default.
+
+**Alt + Tab** and **Alt + Shift + Tab** switch apps using the Windows task switcher. To stop Moon and restore your windows, press **Ctrl + Alt + Shift + F12**.
 
 Moon remembers the last workspace for apps without a workspace rule, including after a restart. Move a window to choose where that app opens next time.
 

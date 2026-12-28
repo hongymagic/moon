@@ -248,7 +248,7 @@ impl Providers {
     pub fn sample(&mut self) -> Values {
         let mut values = Values::new();
         if self.demand.theme && self.com_initialized && self.ui_settings.is_none() {
-            self.ui_settings = UISettings::new().ok();
+            self.ui_settings = crate::platform::ui_settings().ok();
         }
         if let Some(settings) = &self.ui_settings {
             match settings.GetColorValue(UIColorType::Foreground) {

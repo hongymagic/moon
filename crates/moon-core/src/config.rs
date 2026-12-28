@@ -17,6 +17,9 @@ pub struct Config {
     /// Animate workspace switches without changing tiled window arrangements.
     #[serde(default = "enabled")]
     pub workspace_animation: bool,
+    /// Briefly show the keys and action in the center of the screen after a Moon shortcut.
+    #[serde(default)]
+    pub shortcut_overlay: bool,
     /// Maximum width of a lone tile in logical pixels. Zero uses the full work area.
     #[serde(default)]
     pub single_window_max_width: i32,

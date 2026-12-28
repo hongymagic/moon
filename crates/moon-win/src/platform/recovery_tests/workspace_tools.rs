@@ -281,6 +281,27 @@ fn tile_drop_outline_is_hollow_and_leaves_real_windows_in_place_until_commit() -
 }
 
 #[test]
+fn shortcut_windows_float_across_workspaces_without_moving_peers_or_taking_focus() -> Result<()> {
+    on_private_desktop(|f| {
+        let [a, b, c] = f.ids;
+        for id in f.ids {
+            f.add(id)?;
+        }
+        f.command("move-to-workspace 2")?;
+        let frames = (window_rect(a)?, window_rect(b)?);
+        f.world.config.shortcut_overlay = true;
+        crate::surfaces::check_shortcut_windows(&f.world.clone(), |workspace| {
+            f.command(workspace)?;
+            Ok(f.world.clone())
+        })?;
+        assert_eq!((window_rect(a)?, window_rect(b)?), frames);
+        assert!(!visible_on_screen(c, &f.world.monitors));
+        assert_eq!(window_rect(f.peer)?, f.peer_frame);
+        Ok(())
+    })
+}
+
+#[test]
 fn workspace_hover_is_nonactivating_and_does_not_reveal_hidden_windows() -> Result<()> {
     on_private_desktop(|f| {
         let [a, b, _] = f.ids;

@@ -3,10 +3,13 @@
 mod drop_preview;
 mod launch_previews;
 mod preview_window;
+mod shortcuts;
 mod workspace_preview;
 pub use drop_preview::DropPreview;
 pub(crate) use launch_previews::LaunchPreviews;
 use preview_window::PreviewWindow;
+#[cfg(test)]
+pub(crate) use shortcuts::tests::check_shortcut_windows;
 use workspace_preview::WorkspacePreview;
 #[cfg(test)]
 pub(crate) use workspace_preview::check_workspace_hover;
@@ -124,12 +127,14 @@ pub struct RendererDiagnostics {
     bar: SurfaceDrawDiagnostics,
     border: SurfaceDrawDiagnostics,
     feedback: SurfaceDrawDiagnostics,
+    shortcut: SurfaceDrawDiagnostics,
 }
 #[derive(Clone, Copy)]
 enum DrawKind {
     Bar,
     Border,
     Feedback,
+    Shortcut,
 }
 impl RendererDiagnostics {
     fn draw(&mut self, kind: DrawKind) -> &mut SurfaceDrawDiagnostics {
@@ -137,6 +142,7 @@ impl RendererDiagnostics {
             DrawKind::Bar => &mut self.bar,
             DrawKind::Border => &mut self.border,
             DrawKind::Feedback => &mut self.feedback,
+            DrawKind::Shortcut => &mut self.shortcut,
         }
     }
 }
@@ -287,7 +293,7 @@ pub fn system_accessibility() -> AccessibilityPreferences {
         );
         let high_contrast = contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0;
         let transparency_allowed = !high_contrast
-            && windows::UI::ViewManagement::UISettings::new()
+            && crate::platform::ui_settings()
                 .and_then(|settings| settings.AdvancedEffectsEnabled())
                 .unwrap_or(false);
         AccessibilityPreferences {
@@ -505,7 +511,7 @@ unsafe extern "system" fn window_proc(
                             ),
                             (2, "Reload configuration"),
                             (3, "Open configuration"),
-                            (4, "Keybindings"),
+                            (4, "Show or hide shortcut guide"),
                             (5, "Quit moon"),
                         ] {
                             let label = wide(label);
@@ -1904,6 +1910,7 @@ impl NativeEdge {
 
 /// Keep this on the message-loop thread, dropping it before COM is uninitialized.
 pub struct Surfaces {
+    shortcuts: shortcuts::ShortcutPanels,
     workspace_preview: WorkspacePreview,
     launch_previews: LaunchPreviews,
     bars: BTreeMap<MonitorId, Canvas>,
@@ -1933,7 +1940,7 @@ impl Surfaces {
             .map(|(capacity, _)| pixels(*capacity))
             .sum();
         let feedback = self.bars.values().filter(|canvas| canvas.feedback.is_some()).count() as u64;
-        (bars + borders + feedback) * 4
+        (bars + borders + feedback + self.shortcuts.pixels()) * 4
     }
     pub fn backend(&self) -> &'static str {
         self.graphics.backend
@@ -1941,6 +1948,7 @@ impl Surfaces {
     pub fn new() -> Result<Self> {
         let commands = Arc::default();
         Ok(Self {
+            shortcuts: shortcuts::ShortcutPanels::default(),
             workspace_preview: WorkspacePreview::default(),
             launch_previews: LaunchPreviews::default(),
             bars: BTreeMap::new(),
@@ -1957,6 +1965,7 @@ impl Surfaces {
         self.commands.lock().map(|mut commands| std::mem::take(&mut *commands)).unwrap_or_default()
     }
     pub fn hide_bars(&mut self) {
+        self.shortcuts.suspend();
         self.workspace_preview = WorkspacePreview::default();
         self.launch_previews = LaunchPreviews::default();
         // Dropping the canvases destroys the windows and releases their AppBar reservations.
@@ -1975,7 +1984,11 @@ impl Surfaces {
         if self._tray.data.borrow().preferences_dirty
             || self.bars.values().any(|canvas| canvas.data.borrow().preferences_dirty)
         {
-            self.preferences = Preferences::read();
+            let preferences = Preferences::read();
+            if preferences != self.preferences {
+                self.shortcuts.suspend();
+                self.preferences = preferences;
+            }
             self._tray.data.borrow_mut().preferences_dirty = false;
             for canvas in self.bars.values() {
                 let mut data = canvas.data.borrow_mut();
@@ -1997,6 +2010,7 @@ impl Surfaces {
                 // Invalidate before the fallible device creation: even if that
                 // fails, the next attempt must redraw all discarded canvases.
                 self.previous = None;
+                self.shortcuts.suspend();
                 self.workspace_preview = WorkspacePreview::default();
                 self.launch_previews = LaunchPreviews::default();
                 self.bars.clear();
@@ -2482,9 +2496,75 @@ fn clipped_rect(rect: Rect, bounds: Rect) -> Option<Rect> {
     (!clipped.is_empty()).then_some(clipped)
 }
 
+/// Render the production draw path to a transparent BGRA bitmap without
+/// capturing any pixels from the user's desktop.
+#[cfg(test)]
+fn render_pixels(
+    context: &ID2D1DeviceContext,
+    size: D2D_SIZE_U,
+    draw: impl FnOnce() -> Result<()>,
+) -> Result<Vec<[u8; 4]>> {
+    unsafe {
+        let bitmap = |options| {
+            context.CreateBitmap(
+                size,
+                None,
+                0,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    bitmapOptions: options,
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                },
+            )
+        };
+        let target = bitmap(D2D1_BITMAP_OPTIONS_TARGET)?;
+        let readback = bitmap(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW)?;
+        context.SetTarget(&target);
+        context.BeginDraw();
+        context.Clear(None);
+        let result = draw();
+        let end = context.EndDraw(None, None);
+        context.SetTarget(None);
+        result?;
+        end?;
+        readback.CopyFromBitmap(None, &target, None)?;
+        let mapped = readback.Map(D2D1_MAP_OPTIONS_READ)?;
+        let mut pixels = Vec::with_capacity((size.width * size.height) as usize);
+        for y in 0..size.height {
+            let row = std::slice::from_raw_parts(
+                mapped.bits.add((y * mapped.pitch) as usize).cast::<[u8; 4]>(),
+                size.width as usize,
+            );
+            pixels.extend_from_slice(row);
+        }
+        readback.Unmap()?;
+        Ok(pixels)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferences_survive_restarting_desktop_apartments() {
+        // Read settings after the previous apartment's last COM reference
+        // has gone away, just as successive private desktop fixtures do.
+        for _ in 0..3 {
+            std::thread::spawn(|| {
+                let _apartment = crate::platform::Apartment::new().unwrap();
+                let prefs = Preferences::read();
+                assert!(!prefs.contrast || !prefs.transparency);
+            })
+            .join()
+            .unwrap();
+        }
+    }
 
     #[test]
     fn default_bar_uses_bundled_faces_for_text_and_every_configured_icon() -> Result<()> {
@@ -2536,25 +2616,6 @@ mod tests {
         let context = &graphics.context;
         let size = D2D_SIZE_U { width: 128, height: 80 };
         unsafe {
-            let bitmap = |options| {
-                context.CreateBitmap(
-                    size,
-                    None,
-                    0,
-                    &D2D1_BITMAP_PROPERTIES1 {
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                        },
-                        bitmapOptions: options,
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                        ..Default::default()
-                    },
-                )
-            };
-            let target = bitmap(D2D1_BITMAP_OPTIONS_TARGET)?;
-            let readback = bitmap(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW)?;
             let brush = context.CreateSolidColorBrush(&parse_color("#ffffff", 1.0), None)?;
             let mut format = None;
             for scale in [1.0f32, 1.25, 1.5, 2.0] {
@@ -2581,24 +2642,15 @@ mod tests {
                         "Segoe UI",
                         font_size,
                     )?;
-                    context.SetTarget(&target);
-                    context.BeginDraw();
-                    context.Clear(None);
-                    draw_bar_text(context, &layout, bounds, &brush, true)?;
-                    context.EndDraw(None, None)?;
-                    context.SetTarget(None);
-                    readback.CopyFromBitmap(None, &target, None)?;
-                    let mapped = readback.Map(D2D1_MAP_OPTIONS_READ)?;
+                    let pixels = render_pixels(context, size, || {
+                        draw_bar_text(context, &layout, bounds, &brush, true)
+                    })?;
                     let mut left = size.width as i32;
                     let mut top = size.height as i32;
                     let mut right = 0;
                     let mut bottom = 0;
-                    // Each row contains BGRA pixels; ignore faint antialiasing fringes.
-                    for y in 0..size.height {
-                        let row = std::slice::from_raw_parts(
-                            mapped.bits.add((y * mapped.pitch) as usize).cast::<[u8; 4]>(),
-                            size.width as usize,
-                        );
+                    // Ignore faint antialiasing fringes.
+                    for (y, row) in pixels.chunks_exact(size.width as usize).enumerate() {
                         for (x, pixel) in row.iter().enumerate() {
                             if pixel[3] >= 32 {
                                 left = left.min(x as i32);
@@ -2608,7 +2660,6 @@ mod tests {
                             }
                         }
                     }
-                    readback.Unmap()?;
                     let horizontal = (left - bounds.x, bounds.right() - right);
                     let vertical = (top - bounds.y, bounds.bottom() - bottom);
                     assert!(left < right && top < bottom, "empty ink for {text} at scale {scale}");

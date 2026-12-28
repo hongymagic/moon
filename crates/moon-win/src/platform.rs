@@ -18,6 +18,7 @@ use std::{
 };
 pub use tile_drag::TileDrag;
 use windows::{
+    UI::ViewManagement::UISettings,
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
@@ -41,6 +42,16 @@ pub fn window_id(handle: HWND) -> WindowId {
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
+
+/// A process-wide cached activation factory can outlive the last apartment
+/// and point into an unloaded DLL when a later desktop starts. Acquire a
+/// scoped factory and let callers retain only their own settings instance.
+pub(crate) fn ui_settings() -> Result<UISettings> {
+    let factory =
+        windows::core::factory::<UISettings, windows::Win32::System::WinRT::IActivationFactory>()?;
+    unsafe { factory.ActivateInstance()?.cast() }
+}
+
 fn rect(value: RECT) -> Rect {
     Rect::from_edges(value.left, value.top, value.right, value.bottom)
 }

@@ -175,6 +175,9 @@ fn exercise_page(directory: &Path) -> Result<(), String> {
                         width.value = '1024';
                         width.dispatchEvent(new Event('input'));
                         field('tile-drag').click();
+                        document.querySelector('[data-page="Shortcuts"]').click();
+                        await Promise.resolve();
+                        field('shortcut-overlay').click();
                         document.querySelector('[data-page="Appearance"]').click();
                         await Promise.resolve();
                         field('workspace-previews').click();
@@ -212,6 +215,7 @@ fn exercise_page(directory: &Path) -> Result<(), String> {
     let config = store.load().map_err(|error| error.to_string())?.config;
     assert_eq!(config.single_window_max_width, 1024);
     assert!(config.tile_drag);
+    assert!(config.shortcut_overlay);
     assert!(!config.bar.workspace_previews);
     assert_eq!(config.workspace_launch[0].workspace, config.workspaces[0].name);
     assert_eq!(config.workspace_launch[0].apps, [r"C:\Fixture\Editor.exe"]);

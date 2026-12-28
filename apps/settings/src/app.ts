@@ -898,7 +898,7 @@ function describeCommand(command: string): string {
     restore: "Restore original window positions and stop Moon",
     close: "Close the focused window",
     settings: "Open Settings",
-    cheatsheet: "Show current shortcuts",
+    cheatsheet: "Show or hide the shortcut guide",
   };
   if (names[command]) return names[command]!;
   const words = command.split(/\s+/);
@@ -920,6 +920,12 @@ function describeCommand(command: string): string {
 }
 function paintShortcuts(): void {
   if (!shortcutPanel?.isConnected) return;
+  const guide = document.querySelector<HTMLButtonElement>("#shortcut-guide");
+  if (guide)
+    guide.disabled =
+      !shortcuts ||
+      shortcuts.game_focused === true ||
+      loaded.runtime.stats?.session_suspended === true;
   const recoveryKey = document.querySelector<HTMLElement>("#recovery-key");
   const recoveryText = document.querySelector<HTMLElement>(
     "#recovery-description",
@@ -1015,6 +1021,7 @@ async function refreshShortcuts(): Promise<void> {
     shortcutsError = error instanceof Error ? error.message : String(error);
   } finally {
     shortcutsLoading = false;
+    await syncRuntime(!!shortcuts);
     paintShortcuts();
   }
 }
@@ -3336,12 +3343,12 @@ function paintLibrary(kind: LibraryKind): void {
   if (!library && !libraryLoading && !libraryError) void refreshLibrary();
 }
 async function desktopControl(
-  action: "pause" | "reload" | "restore",
+  action: "pause" | "reload" | "restore" | "shortcut-guide",
 ): Promise<void> {
   if (desktopBusy || busy) return;
   desktopBusy = true;
   if (active === "About") renderPage();
-  let requested = false;
+  let refreshAfter = false;
   try {
     if (
       action === "restore" &&
@@ -3355,12 +3362,13 @@ async function desktopControl(
       return;
     const snapshot = await request<Desktop>("desktop");
     desktop = snapshot;
-    requested = true;
+    refreshAfter = action === "pause" || action === "reload";
     await request("desktop-action", {
       generation: snapshot.generation,
       revision: snapshot.revision,
       action,
     });
+    if (action === "shortcut-guide") return;
     toast(
       action === "restore"
         ? "Moon has been asked to restore your windows and stop."
@@ -3373,7 +3381,7 @@ async function desktopControl(
     await refreshStatus();
   } finally {
     desktopBusy = false;
-    if (requested && action !== "restore") await refreshDesktop();
+    if (refreshAfter) await refreshDesktop();
     if (active === "About") renderPage();
   }
 }
@@ -4163,7 +4171,7 @@ const barKinds = [
 const barActions = [
   ["", "No action"],
   ["overview", "Open window overview"],
-  ["cheatsheet", "Open shortcut help"],
+  ["cheatsheet", "Show or hide shortcut guide"],
   ["settings", "Open Settings"],
   ["pause", "Pause or resume Moon"],
   ["toggle-direction", "Change split direction"],
@@ -4777,6 +4785,30 @@ function renderWorkspaces(): void {
   resetButton(content, "Restore default workspaces", ["workspaces"]);
 }
 function renderShortcuts(): void {
+  const feedback = section("On screen");
+  const guide = el("div", "row");
+  const copy = el("div", "copy");
+  copy.append(
+    el("strong", "", "Shortcut guide"),
+    el(
+      "div",
+      "description",
+      "Keep a read-only guide above your apps on every workspace. Drag its title to move it.",
+    ),
+  );
+  const toggle = button("Show or hide guide", () =>
+    desktopControl("shortcut-guide"),
+  );
+  toggle.id = "shortcut-guide";
+  guide.append(copy, toggle);
+  feedback.append(guide);
+  field(
+    feedback,
+    "Show shortcut overlay",
+    "Briefly show the keys and action in the center of the screen when you use a Moon shortcut. Useful for screen recordings.",
+    ["shortcut-overlay"],
+    { type: "checkbox" },
+  );
   renderShortcutHelp(content);
   content.append(
     el("h2", "", "Edit saved shortcuts"),
@@ -5511,7 +5543,7 @@ const searchIndex: [string, string, string][] = [
   [
     "Shortcuts",
     "Keyboard shortcuts",
-    "keys bindings commands hotkey balance splits focus next previous cycle pin scratchpad stash hide release",
+    "keys bindings commands hotkey balance splits focus next previous cycle pin scratchpad stash hide release overlay screen recordings helper guide",
   ],
   [
     "Rules",

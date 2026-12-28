@@ -27,6 +27,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shortcut_guide_uses_the_guarded_control_without_command_text() {
+        let mut params = json!({"generation":"7:42","revision":"3","action":"shortcut-guide"});
+        let control = request("desktop-action", &params).unwrap();
+        assert_eq!(control["method"], "control");
+        assert_eq!(control["action"], "shortcut-guide");
+        params["revision"] = Value::Null;
+        assert!(request("desktop-action", &params).is_err());
+        params["revision"] = json!("3");
+        params["commands"] = json!(["cheatsheet"]);
+        assert!(request("desktop-action", &params).is_err());
+    }
+
+    #[test]
     fn tile_preview_and_commit_preserve_both_guarded_identities() {
         for preview in [true, false] {
             let mut params = json!({"generation":"1:2","revision":"3",

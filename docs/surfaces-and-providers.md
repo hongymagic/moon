@@ -14,6 +14,20 @@ and Symbols Nerd Font for icon glyphs. Other configured text families use the
 Windows font collection. The [font assets](../crates/moon-win/assets/README.md)
 list the pinned release, checksums and licenses.
 
+The [shortcut guide and overlay](settings-editing.md#live-help-and-draft-recovery)
+are topmost, nonactivating tool windows outside the tile tree. The guide is
+opaque. It keeps its position across workspace changes and rebuilds from
+committed bindings when the configuration, mode or pause state changes.
+Neither window appears over a foreground game or credential prompt.
+
+With `shortcut-overlay` enabled, a successful keyboard command can show
+one click-through panel on the active monitor. The hook passes the matched
+binding along with its commands. The most recent command replaces the
+previous panel content and restarts a 950 ms hold. DirectComposition handles
+the 167 ms fade, which Moon skips when Windows disables animations. A single
+message-loop deadline retires the panel. There is no per-frame redraw or
+keystroke history.
+
 Each tile's layered underlay sits immediately behind that application window.
 Moon checks their relative order even when the layout has not changed. An app
 behind the tile stays behind its border. A dialog in front of the tile can

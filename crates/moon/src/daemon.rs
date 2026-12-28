@@ -573,9 +573,13 @@ fn run_session(
             } else {
                 daemon.workspace_shortcuts.wait_ms(Instant::now()).unwrap_or(1000).min(1000)
             };
-            if !frame_timer.pump(wait_ms, daemon.carousel.next_frame_deadline())
-                || runtime::shutdown_requested()
-            {
+            let deadline = daemon
+                .carousel
+                .next_frame_deadline()
+                .into_iter()
+                .chain(daemon.surfaces.as_ref().and_then(Surfaces::shortcut_deadline))
+                .min();
+            if !frame_timer.pump(wait_ms, deadline) || runtime::shutdown_requested() {
                 break;
             }
             let mut changed = Vec::new();
@@ -588,6 +592,7 @@ fn run_session(
                         }
                     }
                     Intake::Platform(PlatformEvent::Commands {
+                        chord,
                         commands,
                         received,
                         foreground,
@@ -597,7 +602,7 @@ fn run_session(
                             continue;
                         }
                         let shortcut =
-                            Shortcut { commands, received, foreground, desktop_generation };
+                            Shortcut { chord, commands, received, foreground, desktop_generation };
                         if workspace_shortcuts::is_absolute_workspace(
                             &daemon.world.config,
                             &shortcut.commands,
@@ -852,8 +857,32 @@ impl Daemon {
         if self.dispatch_latencies.len() > 256 {
             self.dispatch_latencies.pop_front();
         }
-        if let Err(error) = self.run_commands(shortcut.commands.to_vec(), CommandSource::Keyboard) {
-            self.report(error);
+        let feedback = self.surfaces.as_ref().and_then(|_| {
+            moon_core::help::ShortcutFeedback::prepare(
+                &self.world,
+                shortcut.chord,
+                &shortcut.commands,
+            )
+        });
+        match self.run_commands(shortcut.commands.to_vec(), CommandSource::Keyboard) {
+            Err(error) => self.report(error),
+            Ok(())
+                if !self.quit
+                    && self.hooks.desktop().current() == Some(shortcut.desktop_generation) =>
+            {
+                if let (Some(feedback), Some(surfaces)) = (feedback, &mut self.surfaces) {
+                    let status = moon_core::help::ShortcutStatus {
+                        guide_open: surfaces.shortcut_guide_open(),
+                        has_error: self.error.is_some(),
+                    };
+                    surfaces.flash_shortcut(
+                        self.world.active_monitor,
+                        feedback.chord,
+                        feedback.caption(&self.world, status),
+                    );
+                }
+            }
+            Ok(()) => {}
         }
     }
     fn flush_workspace_shortcut(&mut self, changed: &mut Vec<(WindowId, u32)>, boundary: bool) {
@@ -1081,6 +1110,12 @@ impl Daemon {
             && let Some(surfaces) = &mut self.surfaces
         {
             surfaces.update(&self.world, &self.values, self.error.as_deref())?;
+            if let Err(error) = surfaces
+                .update_shortcuts(&self.world, self.hooks.credential_prompt_foreground().is_some())
+            {
+                // A failed accessory window must not stop tiling or input.
+                self.report(error.into());
+            }
         }
         Ok(())
     }
@@ -1148,6 +1183,9 @@ impl Daemon {
         let reduce_us = started.elapsed().as_micros();
         if transition.world.games != self.world.games {
             self.input_changed = Instant::now();
+            if let Some(surfaces) = &mut self.surfaces {
+                surfaces.bindings_changed();
+            }
             if transition.world.games.foreground.is_some()
                 && transition.world.games.foreground != self.world.games.foreground
             {
@@ -1336,6 +1374,9 @@ impl Daemon {
             || self.world.paused != previous_paused
         {
             self.hooks.update_bindings(bindings(&self.world))?;
+            if let Some(surfaces) = &mut self.surfaces {
+                surfaces.bindings_changed();
+            }
         }
         self.diagnostics.record(crate::diagnostics::Transaction {
             revision: self.world.revision,
@@ -2120,6 +2161,13 @@ impl Daemon {
                 if !self.desktop_active() && !is_lifecycle_command(&command) {
                     bail!("Windows session is suspended");
                 }
+                if command == Command::CheatSheet {
+                    // A reference window never edits the layout, advances its
+                    // revision, interrupts a drag or reapplies window positions.
+                    self.flush_resizes(&mut pending)?;
+                    self.cheatsheet()?;
+                    continue;
+                }
                 if command == Command::Undo {
                     self.flush_resizes(&mut pending)?;
                     self.undo_layout()?;
@@ -2225,7 +2273,18 @@ impl Daemon {
         self.error = None;
         self.run_commands(self.world.config.hooks.reload.clone(), CommandSource::Hook)
     }
-    fn cheatsheet(&self) -> Result<()> {
+    fn toggle_shortcut_guide(&mut self) -> Result<()> {
+        self.surfaces
+            .as_mut()
+            .context("Moon was started without desktop surfaces.")?
+            .toggle_shortcut_guide(self.world.active_monitor, self.options.hook_enabled());
+        Ok(())
+    }
+    fn cheatsheet(&mut self) -> Result<()> {
+        if self.surfaces.is_some() {
+            return self.toggle_shortcut_guide();
+        }
+        // Explicitly headless sessions keep their existing out-of-process help.
         if crate::settings_companion_present(&crate::settings_companion()?)? {
             return crate::open_settings_page(&self.options, Some("shortcuts"));
         }
@@ -2981,6 +3040,10 @@ impl Daemon {
                         DesktopControl::Pause => Command::Pause,
                         DesktopControl::Reload => Command::Reload,
                         DesktopControl::Restore => Command::Restore,
+                        DesktopControl::ShortcutGuide => {
+                            self.toggle_shortcut_guide()?;
+                            return Ok(Value::Null);
+                        }
                     };
                     self.commit(Event::Command(command), "command")?;
                     Ok(Value::Null)

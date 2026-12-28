@@ -64,6 +64,7 @@ pub enum DesktopControl {
     Pause,
     Reload,
     Restore,
+    ShortcutGuide,
 }
 
 pub fn decimal(value: &str) -> Result<u64, String> {

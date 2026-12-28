@@ -1,11 +1,12 @@
 //! Input callbacks match commands and neutralize consumed Alt chords before release.
-//! Physical key data is never sent to the main thread or retained in logs.
+//! Only a matched configuration entry reaches the main thread. Raw keyboard
+//! events stay inside the hook and are never logged.
 
 mod desktop;
 pub use desktop::InputDesktop;
 
 use crate::platform::{ForegroundKeys, wide, window_id};
-use moon_core::ids::WindowId;
+use moon_core::{config::KeyChord, ids::WindowId};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
@@ -50,6 +51,8 @@ pub enum PlatformEvent {
         id: WindowId,
     },
     Commands {
+        /// The matched configuration entry. Never forward the raw input event.
+        chord: KeyChord,
         commands: Arc<[String]>,
         received: std::time::Instant,
         foreground: Option<WindowId>,
@@ -84,8 +87,7 @@ pub enum SystemEvent {
 
 #[derive(Clone)]
 struct Binding {
-    key: u32,
-    modifiers: u8,
+    chord: KeyChord,
     commands: Arc<[String]>,
 }
 /// Published by the daemon after classifying the actual foreground. A newly
@@ -635,11 +637,7 @@ fn compile(bindings: Vec<HookBinding>) -> Result<Vec<Binding>> {
         .map(|binding| {
             let chord = moon_core::config::parse_chord(&binding.chord)
                 .map_err(|error| Error::new(E_INVALIDARG, error))?;
-            Ok(Binding {
-                key: chord.key,
-                modifiers: chord.modifiers,
-                commands: binding.commands.into(),
-            })
+            Ok(Binding { chord, commands: binding.commands.into() })
         })
         .collect()
 }
@@ -684,8 +682,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 Forward,
                 Swallow,
                 Command {
-                    key: u32,
-                    alt: bool,
+                    chord: KeyChord,
                     was_swallowed: bool,
                     desktop_generation: u64,
                     commands: Arc<[String]>,
@@ -727,7 +724,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 if let Some(binding) = state
                     .bindings
                     .iter()
-                    .find(|binding| binding.key == key && binding.modifiers == modifiers)
+                    .find(|binding| binding.chord == KeyChord { key, modifiers })
                 {
                     let foreground = crate::platform::foreground();
                     let forwards = match state.game.try_read() {
@@ -740,8 +737,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                         return if was_swallowed { Match::Swallow } else { Match::Forward };
                     }
                     Match::Command {
-                        key,
-                        alt: modifiers & 1 != 0,
+                        chord: binding.chord,
                         was_swallowed,
                         desktop_generation,
                         commands: binding.commands.clone(),
@@ -759,8 +755,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             match matched {
                 Match::Swallow => return LRESULT(1),
                 Match::Command {
-                    key,
-                    alt,
+                    chord,
                     was_swallowed,
                     desktop_generation,
                     commands,
@@ -771,7 +766,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     // SendInput can reenter the callback. No State borrow is
                     // held, and masking precedes both modifier release and any
                     // focus change caused by the queued command.
-                    let masked = if alt {
+                    let masked = if chord.modifiers & 1 != 0 {
                         let _phase = MASK_LATENCY.measure();
                         mask_alt_chord()
                     } else {
@@ -792,6 +787,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     } else if same_desktop()
                         && sender
                             .send(PlatformEvent::Commands {
+                                chord,
                                 commands,
                                 received,
                                 foreground,
@@ -801,7 +797,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     {
                         STATE.with(|cell| {
                             if let Some(state) = cell.borrow_mut().as_mut() {
-                                state.swallowed.insert(key);
+                                state.swallowed.insert(chord.key);
                             }
                         });
                         return LRESULT(1);
@@ -1808,25 +1804,28 @@ mod tests {
         };
         let default_routes = test_bindings.clone();
         let hook = Hooks::start(test_bindings, sender, true)?;
-        let expect = |expected: &[String]| -> std::result::Result<(), Box<dyn std::error::Error>> {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                if Instant::now() >= deadline {
-                    return Err(format!("expected {expected:?} trigger was not received").into());
-                }
-                if let Ok(PlatformEvent::Commands { commands, .. }) =
-                    receiver.recv_timeout(Duration::from_millis(10))
-                {
-                    if commands.as_ref() != expected {
-                        return Err(format!(
-                            "modifier mismatch: expected {expected:?}, received {commands:?}"
-                        )
-                        .into());
+        let expect =
+            |expected: &[String]| -> std::result::Result<KeyChord, Box<dyn std::error::Error>> {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    if Instant::now() >= deadline {
+                        return Err(
+                            format!("expected {expected:?} trigger was not received").into()
+                        );
                     }
-                    return Ok(());
+                    if let Ok(PlatformEvent::Commands { chord, commands, .. }) =
+                        receiver.recv_timeout(Duration::from_millis(10))
+                    {
+                        if commands.as_ref() != expected {
+                            return Err(format!(
+                                "modifier mismatch: expected {expected:?}, received {commands:?}"
+                            )
+                            .into());
+                        }
+                        return Ok(chord);
+                    }
                 }
-            }
-        };
+            };
         let modified = ["modified".to_owned()];
         let plain = ["plain".to_owned()];
         let renew = || -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -1990,7 +1989,8 @@ mod tests {
                     chord.push((key, true));
                 }
                 assert!(inject(&chord));
-                expect(&binding.commands)?;
+                let matched = expect(&binding.commands)?;
+                assert_eq!(matched, moon_core::config::parse_chord(&binding.chord)?);
                 thread::sleep(Duration::from_millis(20));
                 assert_eq!(
                     platform::foreground(),
@@ -2354,13 +2354,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bindings.len(), count);
-        assert!(!bindings.iter().any(
-            |binding| binding.key == u32::from(VK_TAB.0) && matches!(binding.modifiers, 1 | 3)
-        ));
+        assert!(!bindings.iter().any(|binding| binding.chord.is_task_switch()));
         assert!(
             bindings
                 .iter()
-                .any(|binding| binding.key == VK_OEM_2.0 as u32 && binding.modifiers == 1)
+                .any(|binding| binding.chord.key == VK_OEM_2.0 as u32
+                    && binding.chord.modifiers == 1)
         );
     }
     #[test]

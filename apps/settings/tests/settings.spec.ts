@@ -1801,6 +1801,50 @@ test("polish: a 200 percent reflow viewport keeps navigation and saving reachabl
   }
 });
 
+test("The guide uses live shortcuts and showing it leaves the overlay draft untouched", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Shortcuts" });
+  const overlay = page.getByRole("switch", { name: "Show shortcut overlay" });
+  await expect(overlay).not.toBeChecked();
+  await overlay.check();
+  await page.getByRole("button", { name: "Show or hide guide" }).click();
+  await expect
+    .poll(() => host.calls.find((c) => c.method === "desktop-action")?.params)
+    .toEqual({
+      generation: host.desktop.generation,
+      revision: host.desktop.revision,
+      action: "shortcut-guide",
+    });
+  expect(saveCalls(host)).toHaveLength(0);
+  await navigate(page, "General");
+  await navigate(page, "Shortcuts");
+  await expect(overlay).toBeChecked();
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    { op: "set", path: ["shortcut-overlay"], value: true },
+  ]);
+});
+
+test("The overlay can be configured while Moon is stopped", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Shortcuts", stopped: true });
+  const guide = page.getByRole("button", { name: "Show or hide guide" });
+  const overlay = page.getByRole("switch", { name: "Show shortcut overlay" });
+  await expect(guide).toBeDisabled();
+  await overlay.check();
+  host.stopped = false;
+  await page.getByRole("button", { name: "Refresh current shortcuts" }).click();
+  await expect(guide).toBeEnabled();
+  await expect(overlay).toBeChecked();
+  host.stopped = true;
+  await page.getByRole("button", { name: "Refresh current shortcuts" }).click();
+  await expect(guide).toBeDisabled();
+  await expect(overlay).toBeChecked();
+});
+
 test("live help: typed launch searches the active mode without changing saved bindings", async ({
   page,
 }) => {

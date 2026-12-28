@@ -637,6 +637,11 @@
       },
       "type": "array"
     },
+    "shortcut-overlay": {
+      "default": false,
+      "description": "Briefly show the keys and action in the center of the screen after a Moon shortcut.",
+      "type": "boolean"
+    },
     "single-window-max-width": {
       "default": 0,
       "description": "Maximum width of a lone tile in logical pixels. Zero uses the full work area.",

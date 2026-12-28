@@ -30,6 +30,25 @@ doesn't open an interactive file picker. The scoped daemon disables app
 launching, so use the private launch and reservation tests below for that
 path.
 
+### Shortcut guide and overlay
+
+Run the private desktop and rendering checks together to exercise teardown
+and reuse of Windows accessibility settings across apartments.
+
+```powershell
+cargo test --locked -p moon-win --lib -- platform::recovery_tests::workspace_tools:: surfaces::shortcuts::tests:: surfaces::tests::preferences_survive surfaces::tests::workspace_glyph_pixels --test-threads=1
+```
+
+The fixture dispatches mouse messages directly to the guide. It checks
+dragging, paging, dismissal, native styles and activation, workspace changes,
+blocked desktops, repeat timing and reduced motion. The pixel test renders
+offscreen at 100%, 125%, 150% and 200% scaling. Neither test injects keyboard
+or pointer input. Check actual key routing separately on an interactive,
+disposable desktop. Enable the overlay, move a tiled window, then try both
+**Alt + L** and **Alt + →**. Verify the overlay identifies each binding,
+the app keeps focus when opening the guide and the guide survives a workspace
+switch. Ordinary typing should produce no overlay.
+
 ### First hosted run
 
 At [`76c22b4`](https://github.com/hongymagic/moon/actions/runs/52037629594)

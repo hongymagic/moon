@@ -24,12 +24,14 @@ Replies contain `version`, the same `id`, `ok`, `result`, `error`, and the commi
 
 `restart-config` is a read-only setup preflight. It parses the current file with the daemon’s original explicit/default selection and returns the same Config JSON shape as `world.config`; it does not apply the file. Invalid or missing explicitly selected files return an error. Sessions started with `--only`, `--no-hook` or `--no-surfaces` are refused because setup does not preserve those diagnostic options. Setup compares this result with its captured committed config and separately rechecks file identity before shutdown.
 
-`shortcuts` returns `{mode, paused, hook_enabled, bindings: [{chord, commands}], emergency}`.
+`shortcuts` returns `{mode, paused, hook_enabled, bindings: [{chord, commands}], game_focused, emergency_enabled, emergency}`.
 It uses the same resolver as the live keyboard hook: modes replace normal bindings,
 paused operation keeps the recovery commands, and disabled bindings are omitted.
 It reflects the daemon's committed configuration even when the saved file is invalid.
-`moon cheatsheet` opens this help in Moon Settings. When the companion is absent
-from a standalone copy, it opens readable text help with the same bindings and session status.
+`moon cheatsheet` toggles the floating, read-only shortcut guide. In a diagnostic
+session with surfaces disabled, it opens the Settings shortcut page or falls
+back to text help if the companion is absent. Set `shortcut-overlay = true` at
+the top level of your TOML to flash shortcut keys and actions during recordings.
 `hook_enabled` is false when this session started with `--no-hook` or `--only`; the listed bindings remain configured, while the independent emergency recovery shortcut remains available.
 `moon query shortcuts` also works without the Settings companion.
 

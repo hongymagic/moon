@@ -2,6 +2,7 @@
 # Built-in app assignments apply when the named workspace exists.
 config-version = 1
 workspace-animation = true
+shortcut-overlay = false
 single-window-max-width = 0
 tile-drag = false
 workspace-launch = []

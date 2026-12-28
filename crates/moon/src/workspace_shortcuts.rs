@@ -1,6 +1,9 @@
 //! At most one deferred absolute workspace shortcut, with a fixed frame deadline.
 //! Other actions are ordering boundaries; their meaning must never be coalesced.
-use moon_core::{command::Command, config::Config};
+use moon_core::{
+    command::Command,
+    config::{Config, KeyChord},
+};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -9,6 +12,7 @@ use std::{
 const FRAME: Duration = Duration::from_millis(16);
 
 pub struct Shortcut {
+    pub chord: KeyChord,
     pub commands: Arc<[String]>,
     pub received: Instant,
     pub desktop_generation: u64,
@@ -73,6 +77,7 @@ mod tests {
 
     fn shortcut(name: &str, received: Instant) -> Shortcut {
         Shortcut {
+            chord: moon_core::config::parse_chord(&format!("alt+{name}")).unwrap(),
             commands: vec![format!("workspace {name}")].into(),
             received,
             foreground: None,
@@ -148,6 +153,7 @@ mod tests {
         }
         assert_eq!(queue.wait_ms(start + Duration::from_millis(15)), Some(1));
         let latest = queue.take_due(start + FRAME).unwrap();
+        assert_eq!(latest.chord, moon_core::config::parse_chord("alt+1").unwrap());
         assert_eq!(latest.received, start + Duration::from_micros(12800));
         assert_eq!(latest.foreground, Some(WindowId(128)));
         assert_eq!(latest.desktop_generation, 7);

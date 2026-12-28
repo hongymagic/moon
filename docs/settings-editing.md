@@ -80,14 +80,25 @@ built-in process rule keeps `moon-settings` outside managed tiling.
 
 ## Live help and draft recovery
 
-`moon cheatsheet` opens the Shortcuts page of the Settings companion. Its
-**Available now** list comes from the running daemon's committed binding mode,
-including its pause state. The same resolver supplies the keyboard hook, so
-disabled bindings and empty aliases do not appear as available actions. Searching
-matches keys and actions; the emergency recovery shortcut remains visible.
-Help still opens when the saved configuration is invalid. A standalone `moon.exe`
-without the companion retains its text help; a broken companion produces an
-actionable error rather than silently switching applications.
+Use **Alt + Shift + /**, the bar crescent, the tray menu or `moon cheatsheet`
+to toggle a read-only shortcut guide. You can also choose **Show or hide guide**
+under **Settings → Shortcuts** without saving your draft. The opaque guide
+floats above your apps across Moon workspaces. Drag its title to move it,
+use the arrows or mouse wheel to turn pages on a large keymap, and click
+**×** to dismiss it. Your app keeps keyboard focus.
+
+The guide and **Available now** in Settings follow the running daemon's
+committed binding mode and pause state. The same resolver supplies the keyboard
+hook. Disabled bindings and empty aliases disappear. The guide groups matching
+directions and workspace numbers, with **0** for workspace 10 by default.
+Remapped keys appear separately. Use Settings to search or edit individual
+bindings. Live help still works if the saved configuration is invalid.
+
+Enable **Show shortcut overlay** and save to see each Moon shortcut and
+its action briefly in the center of the active display. The setting is off
+by default (`shortcut-overlay = false`). The overlay displays configured keys
+and action labels, including workspace and mode names. It omits unrelated
+typing, command lines and window titles.
 
 The native launcher accepts only the named `general`, `overview` and `shortcuts` pages.
 It passes a typed page value to the local interface without changing navigation
