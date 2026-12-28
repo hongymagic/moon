@@ -2,7 +2,7 @@
   "name": "@moon/website",
   "version": "1.0.0",
   "private": true,
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "scripts": {
     "dev": "bun run --bun next dev",
     "build": "bun run --bun next build",
