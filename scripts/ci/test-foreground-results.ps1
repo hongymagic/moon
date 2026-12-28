@@ -26,6 +26,10 @@ if ($game.architecture -ne $Architecture -or $game.revision -ne $Revision -or
     $game.passed -notcontains 'The first desktop binding works after the native switch') {
     throw "Missing native $Architecture Alt+Tab round trip for $Revision."
 }
+if ($game.passed -notcontains 'Alt+Shift+/ opens the guide and a centered flash that clears without taking focus' -or
+    $game.passed -notcontains 'Shortcut guide hides in the game and returns on the desktop') {
+    throw "Missing foreground shortcut guide and overlay evidence on $Architecture at $Revision."
+}
 Assert-Check 'integration' 'native borderless fullscreen preserves manual state'
 Assert-Check 'startup-assignment' 'foreground reopen selects workspace 10 and reveals both assigned tiles'
 Assert-Check 'workspace-tools' 'desktop title-bar drag, native outline, center swap and Undo'

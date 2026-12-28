@@ -65,6 +65,19 @@ public static class MoonGameFixture {
         var h=FindWindow("MoonTestWindow",title);
         return Owner(h)==pid?h.ToInt64():0;
     }
+    public static long ShortcutPanel(string kind,uint pid) {
+        var h=FindWindow("moon.shortcut-"+kind,null);
+        return h!=IntPtr.Zero && Owner(h)==pid && IsWindowVisible(h)?h.ToInt64():0;
+    }
+    public static bool OverlayCentered(long target,uint pid) {
+        var h=ShortcutPanel("overlay",pid);
+        Rect r;
+        var m=new Monitor();m.size=Marshal.SizeOf(typeof(Monitor));
+        if(h==0 || !GetWindowRect(new IntPtr(h),out r) ||
+           !GetMonitorInfo(MonitorFromWindow(new IntPtr(target),2),ref m))return false;
+        return Math.Abs(r.left+r.right-m.bounds.left-m.bounds.right)<=2 &&
+               Math.Abs(r.top+r.bottom-m.bounds.top-m.bounds.bottom)<=2;
+    }
     public static string Frame(long window) {
         Rect r;if(!GetWindowRect(new IntPtr(window),out r))throw new Win32Exception();
         return String.Join(",",r.left,r.top,r.right,r.bottom);
@@ -120,6 +133,7 @@ $workspaceHistory=[IO.Path]::ChangeExtension($config,'app-workspaces-v1.json')
 config-version=1
 cursor-jump=false
 workspace-animation=false
+shortcut-overlay=true
 [gaming]
 automatic=false
 pass-every-key=true
@@ -175,10 +189,26 @@ try {
         [MoonGameFixture]::WorkTop($desktop) -gt $originalTop -and
         @(Query-GameFixture windows | Where-Object id -eq $desktop).Count -eq 1
     }
+    # Use the actual default binding on the foreground fixture. Watch both
+    # native windows independently so a missing flash cannot pass as a fade.
+    [MoonGameFixture]::Chord($desktop,$helper.Id,0xbf,$true)
+    Wait-MoonCondition -Seconds 5 -Description 'shortcut guide and centered key flash' -Condition {
+        [MoonGameFixture]::ShortcutPanel('guide',$owned) -and [MoonGameFixture]::OverlayCentered($desktop,$owned)
+    }
+    $guide=[MoonGameFixture]::ShortcutPanel('guide',$owned)
+    Wait-MoonCondition -Seconds 5 -Description 'key flash expires' -Condition {
+        ![MoonGameFixture]::ShortcutPanel('overlay',$owned)
+    }
+    if (!$guide -or [MoonGameFixture]::ShortcutPanel('guide',$owned) -ne $guide -or
+        [MoonTestForeground]::GetForegroundWindow().ToInt64() -ne $desktop) {
+        throw 'The shortcut guide closed early or a shortcut panel took keyboard focus.'
+    }
+    Passed 'Alt+Shift+/ opens the guide and a centered flash that clears without taking focus'
     if (!(Try-Set-MoonTestForeground $game $helper.Id)) {throw 'Windows did not activate the game fixture.'}
     Wait-GameFocus $game $true
     Wait-MoonCondition -Description 'released AppBar reservation and placement' -Condition {
         [MoonGameFixture]::Bars($game,$owned) -eq 0 -and [MoonGameFixture]::WorkTop($game) -eq $originalTop -and
+            ![MoonGameFixture]::ShortcutPanel('guide',$owned) -and ![MoonGameFixture]::ShortcutPanel('overlay',$owned) -and
             @(Query-GameFixture windows | Where-Object {$_}).Count -eq 0
     }
     if ([MoonGameFixture]::Frame($game) -ne $frame) {throw 'Moon moved the explicitly matched windowed game.'}
@@ -195,7 +225,14 @@ try {
     [MoonGameFixture]::Chord($game,$helper.Id,9,$false)
     Wait-GameFocus $desktop $false
     $roundTrip+=@([MoonTestForeground]::GetForegroundWindow().ToInt64())
-    Wait-MoonCondition -Description 'bar restored over desktop' -Condition {[MoonGameFixture]::Bars($desktop,$owned) -eq 1}
+    Wait-MoonCondition -Description 'bar and guide restored over desktop' -Condition {
+        [MoonGameFixture]::Bars($desktop,$owned) -eq 1 -and [MoonGameFixture]::ShortcutPanel('guide',$owned)
+    }
+    $null=Invoke-MoonRpc -Method command -Commands @('cheatsheet') -DevelopmentPath $moon
+    Wait-MoonCondition -Description 'reference dismissed without keyboard feedback' -Condition {
+        ![MoonGameFixture]::ShortcutPanel('guide',$owned) -and ![MoonGameFixture]::ShortcutPanel('overlay',$owned)
+    }
+    Passed 'Shortcut guide hides in the game and returns on the desktop'
     Wait-MoonCondition -Description 'emergency chord reserved again on the desktop' -Condition {![MoonGameFixture]::EmergencyAvailable()}
     [MoonGameFixture]::Chord($desktop,$helper.Id,9,$false)
     Wait-GameFocus $game $true

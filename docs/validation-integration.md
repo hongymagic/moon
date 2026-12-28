@@ -43,8 +43,11 @@ The fixture dispatches mouse messages directly to the guide. It checks
 dragging, paging, dismissal, native styles and activation, workspace changes,
 blocked desktops, repeat timing and reduced motion. The pixel test renders
 offscreen at 100%, 125%, 150% and 200% scaling. Neither test injects keyboard
-or pointer input. Check actual key routing separately on an interactive,
-disposable desktop. Enable the overlay, move a tiled window, then try both
+or pointer input. On the disposable Windows runners, the [foreground
+fixture](../scripts/game-mode-integration.ps1) presses **Alt + Shift + /**,
+checks the centered overlay and guide separately, waits for the flash to
+clear, then checks that the guide yields to the game and returns on the
+desktop. For a visual check, enable the overlay, move a tiled window and try both
 **Alt + L** and **Alt + →**. Verify the overlay identifies each binding,
 the app keeps focus when opening the guide and the guide survives a workspace
 switch. Ordinary typing should produce no overlay.
