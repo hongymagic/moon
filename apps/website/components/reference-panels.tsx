@@ -1,11 +1,13 @@
 import {
   ArrowDown,
   ArrowDownToLine,
+  ArrowRight,
   ArrowUp,
   ArrowUpRight,
   Keyboard,
   RefreshCw,
 } from "lucide-react";
+import Link from "next/link";
 import SettingsGallery from "./settings-gallery";
 import styles from "./reference-panels.module.css";
 
@@ -90,9 +92,9 @@ export function Updates() {
           workspaces, window positions and focus intact. Even an unsaved Settings draft can stay
           open.
         </p>
-        <a href={docs + "/automatic-updates.md"}>
-          How updates work <ArrowUpRight size={16} aria-hidden="true" />
-        </a>
+        <Link href="/updates">
+          How updates work <ArrowRight size={16} aria-hidden="true" />
+        </Link>
       </div>
     </section>
   );

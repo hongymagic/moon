@@ -130,7 +130,7 @@ inner = 12
 
 Run `moon config validate` to check the file. See the [configuration reference](docs/config-reference.md), [themes and workspace setups](docs/desktop-library.md), and [CLI and IPC example](examples/README.md).
 
-Installed releases [update automatically](docs/installation.md#automatic-updates), even if you leave Moon running. Moon switches to the new version during a quiet moment and keeps your workspaces and window layout.
+Installed releases [update automatically](docs/installation.md#automatic-updates), even if you leave Moon running. Moon switches to the new version during a quiet moment and keeps your workspaces and window layout. [Try an update on a sample desktop](https://moon.hongy.dev/updates).
 
 To remove Moon, open **Settings → Apps → Installed apps → Moon → Uninstall**. Choosing **Exit** from Moon's tray menu restores managed windows to their original positions. Minimized windows stay minimized, and apps that hid their own windows keep them hidden. Removal keeps your personal configuration.
 
