@@ -1,7 +1,6 @@
 import Image from "next/image";
 import { ArrowDown, Play } from "lucide-react";
 import moon from "../public/moonrise.webp";
-import horizon from "../public/horizon.webp";
 import styles from "./hero.module.css";
 
 function Orbit() {
@@ -31,7 +30,7 @@ export default function Hero() {
           <Image className={styles.moon} src={moon} alt="" loading="eager" fetchPriority="high" unoptimized />
           <Orbit />
         </div>
-        <Image className={styles.horizon} src={horizon} alt="" loading="eager" unoptimized />
+        <div className={styles.horizon} />
       </div>
 
       <div className={styles.intro}>

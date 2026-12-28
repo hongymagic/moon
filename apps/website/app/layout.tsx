@@ -5,7 +5,7 @@ import "./globals.css";
 
 const title = "Moon | Tiling window manager for Windows 11";
 const description =
-  "Try tiling, focus and workspace shortcuts in your browser. Download Moon for Windows 11.";
+  "Moon tiles your windows, reopens workspace apps and remembers your layouts. Try the interactive demo or download Moon for Windows 11.";
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://moon.hongy.dev"),
@@ -29,7 +29,7 @@ export const metadata: Metadata = {
   other: { "site-kind": "software", "page-type": "software" },
 };
 
-export const viewport: Viewport = { themeColor: "#111110" };
+export const viewport: Viewport = { themeColor: "#070708" };
 
 export default function RootLayout({
   children,

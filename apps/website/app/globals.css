@@ -1,25 +1,50 @@
 :root {
+  color-scheme: dark;
   --mono: var(--font-geist-mono), monospace;
   --sans: var(--font-geist-sans), "Segoe UI", sans-serif;
-  scroll-padding-block: 1rem calc(8.5rem + env(safe-area-inset-bottom, 0px));
+  --ink: #faf9f7;
+  --soft: #b6b5b3;
+  --peach: #ffb587;
+  --line: rgb(255 255 255 / 15%);
+  --night: #070708;
+  --gutter: clamp(1.25rem, 6.25vw, 8rem);
+  --page: min(100% - 2 * var(--gutter), 84rem);
+  --header: clamp(4.25rem, 6.4vw, 5.75rem);
+  scroll-padding-block-start: var(--header);
+  background: var(--night);
+  color: var(--ink);
 }
 
-* {
+*,
+*::before,
+*::after {
   box-sizing: border-box;
 }
 
 body {
   margin: 0;
-  font: 400 16px / 1.55 var(--sans);
+  font: 400 1rem / 1.55 var(--sans);
   -webkit-font-smoothing: antialiased;
 }
 
-h1,
-h2,
-h3,
-p,
-ol {
+h1, h2, h3, p, ol, ul, dl, dd, figure {
   margin: 0;
+}
+
+h1, h2, h3 {
+  color: var(--ink);
+  font-weight: 600;
+  line-height: 1.04;
+  letter-spacing: -0.055em;
+  text-wrap: balance;
+}
+
+h2 {
+  font-size: clamp(2.4rem, 5vw, 5rem);
+}
+
+p {
+  text-wrap: pretty;
 }
 
 a {
@@ -27,21 +52,100 @@ a {
   text-decoration: none;
 }
 
-:where(a[href], button, summary) {
+:where(a[href], button:enabled, summary) {
   cursor: pointer;
+  touch-action: manipulation;
 }
 
 button {
   color: inherit;
   font: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
 }
 
-img {
+img, svg {
   display: block;
   max-width: 100%;
 }
 
+svg {
+  flex-shrink: 0;
+}
+
+:focus-visible {
+  outline: 3px solid var(--peach);
+  outline-offset: 4px;
+}
+
+:where(a, button, summary) {
+  -webkit-tap-highlight-color: transparent;
+  transition: color .2s, background-color .2s, border-color .2s, transform .2s;
+}
+
+:where(a, button, summary):active {
+  transition-duration: 70ms;
+}
+
 ::selection {
   background: #ffc29b;
-  color: #1c2018;
+  color: #18100d;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.eyebrow {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  font: 500 .775rem / 1.4 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: .11em;
+  color: var(--peach);
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .625rem;
+  background: var(--ink);
+  color: #121212;
+  font-weight: 590;
+  line-height: 1.25;
+  letter-spacing: -.025em;
+  border-radius: 99rem;
+  min-height: 3.375rem;
+  padding: .95rem 1.55rem;
+}
+
+.pill:hover {
+  background: var(--peach);
+  transform: translateY(-2px);
+}
+
+.pill:active {
+  transform: scale(.98);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root {
+    scroll-behavior: smooth;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
 }

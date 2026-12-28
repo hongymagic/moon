@@ -25,6 +25,7 @@ export type Desktop = {
 };
 
 export type DesktopAction =
+  | { type: "reset" }
   | { type: "workspace"; workspace: WorkspaceNumber }
   | { type: "open-notes" | "move-guide" }
   | { type: "place"; tile: Tile; zone: DropZone }
@@ -96,6 +97,7 @@ export function updateDesktop(
   desktop: Desktop,
   action: DesktopAction,
 ): Desktop {
+  if (action.type === "reset") return initialDesktop;
   if (action.type === "workspace") {
     if (action.workspace === desktop.active) return desktop;
 
@@ -121,7 +123,7 @@ export function updateDesktop(
 
 function updateWorkspace(
   space: Workspace,
-  action: Exclude<DesktopAction, { type: "workspace" }>,
+  action: Exclude<DesktopAction, { type: "workspace" | "reset" }>,
 ): Workspace {
   switch (action.type) {
     case "move-guide":

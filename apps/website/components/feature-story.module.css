@@ -214,8 +214,20 @@
     animation-timeline: --features;
     animation-range: entry 1% entry 72%;
   }
+  /* The second app enters as the first desktop comes into view. End the
+     scroll effect before the controls reach the centre of the viewport. */
+  .stage .windows[data-layout="columns"][data-single="false"] .app:nth-child(2) {
+    animation: open-window linear both;
+    animation-timeline: --features;
+    animation-range: entry 30% entry 73%;
+  }
+
   @keyframes lift {
     from { transform: perspective(1200px) rotateX(15deg) scale(.81) translateY(7svh) }
+  }
+
+  @keyframes open-window {
+    from { transform: translateX(23%) scale(.9); opacity: .15 }
   }
 }
 
@@ -242,6 +254,17 @@
 
   .stage { display: none }
   .inline { display: block; width: 100%; margin-top: 2.25rem }
+
+  @supports (animation-timeline: view()) {
+    .inline {
+      animation: expand-in linear both;
+      animation-timeline: view();
+      animation-range: entry 0% entry 80%;
+    }
+    @keyframes expand-in {
+      from { transform: translateY(1.5rem) scale(.94) }
+    }
+  }
 
   .screen {
     width: 100%;

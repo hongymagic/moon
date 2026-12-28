@@ -1,151 +1,129 @@
-import { Braces, FileText, Folder, Image as ImageFile, ListChecks } from "lucide-react";
-import type { Tile, Workspace, WorkspaceNumber } from "./desktop-state";
+import { useRef, useState } from "react";
+import type { Dispatch, PointerEvent } from "react";
+import { arrange, dropZone, otherTile } from "./desktop-state";
+import type { DesktopAction, DropZone, Tile, Workspace, WorkspaceNumber } from "./desktop-state";
+import { WindowContent, WindowTitle, appName } from "./sample-apps";
+import type { AppName } from "./sample-apps";
 import styles from "./desktop-tour.module.css";
 
-const windowFiles = {
-  config: { name: "moon.toml", icon: Braces },
-  notes: { name: "Field notes", icon: FileText },
-  photo: { name: "Lunar surface", icon: ImageFile },
-  plan: { name: "Capture plan", icon: FileText },
-  files: { name: "Pictures", icon: Folder },
-  checklist: { name: "Checklist", icon: ListChecks },
-};
-
-type WindowFile = keyof typeof windowFiles;
-
 export const scenes = {
-  1: { name: "Tiling", files: ["config", "notes"] },
-  2: { name: "Focus", files: ["photo", "notes"] },
-  3: { name: "Move", files: ["plan", "files"] },
-  4: { name: "Floating", files: ["photo", "checklist"] },
-} as const satisfies Record<WorkspaceNumber, { name: string; files: [WindowFile, WindowFile] }>;
+  1: { name: "Tile", apps: ["photo", "notes"] },
+  2: { name: "Focus", apps: ["code", "terminal"] },
+  3: { name: "Move", apps: ["notes", "photo"] },
+  4: { name: "Float", apps: ["code", "notes"] },
+} as const satisfies Record<WorkspaceNumber, { name: string; apps: [AppName, AppName] }>;
 
 export function windowName(workspace: WorkspaceNumber, tile: Tile) {
-  return windowFiles[scenes[workspace].files[tile]].name;
+  return appName(scenes[workspace].apps[tile]);
 }
 
-const configLines = [
-  { text: 'theme = "dark"' },
-  { text: "workspace-animation = true" },
-  { text: "" },
-  { text: "[gaps]", section: true },
-  { text: "inner = 24" },
-  { text: "outer = 32" },
-  { text: "" },
-  { text: "[borders]", section: true },
-  { text: "width = 4" },
-  { text: 'focused = "terracotta"' },
-];
+const hints = {
+  center: "Swap",
+  up: "Split above",
+  down: "Split below",
+  left: "Split left",
+  right: "Split right",
+};
 
-function WindowContents({ file }: { file: WindowFile }) {
-  switch (file) {
-    case "config":
-      return (
-        <div className={styles.editor}>
-          <code>
-            {configLines.map(({ text, section }, index) => (
-              <span className={styles.codeLine} key={index}>
-                <span aria-hidden="true">{index + 1}</span>
-                <span data-section={section || undefined}>{text}</span>
-              </span>
-            ))}
-          </code>
-        </div>
-      );
-    case "notes":
-      return (
-        <div className={styles.paper}>
-          <strong>Field notes</strong>
-          <p>Look for the shadows along the crater rim.</p>
-          <p>Keep the lunar image open beside this note.</p>
-        </div>
-      );
-    case "photo":
-      return (
-        <div className={styles.photo}>
-          <img
-            src="/lunar.webp"
-            width={1152}
-            height={1152}
-            loading="lazy"
-            alt="A near-side image of the Moon with a bright rim and a cratered surface."
-          />
-        </div>
-      );
-    case "plan":
-      return (
-        <div className={styles.paper}>
-          <strong>Capture plan</strong>
-          <ol>
-            <li>Find the crater rim.</li>
-            <li>Compare the two edges.</li>
-            <li>Save a crop for the notes.</li>
-          </ol>
-        </div>
-      );
-    case "files":
-      return (
-        <ul className={styles.fileList}>
-          <li><ImageFile size={17} aria-hidden="true" /> Lunar surface.webp</li>
-          <li><FileText size={17} aria-hidden="true" /> Field notes.txt</li>
-        </ul>
-      );
-    case "checklist":
-      return (
-        <div className={styles.paper}>
-          <strong>Checklist</strong>
-          <ul>
-            <li>Compare the bright and dark edges.</li>
-            <li>Write down where the shadow starts.</li>
-          </ul>
-        </div>
-      );
-  }
-}
+type Drag = { id: number; source: Tile; start: Workspace };
 
 export function DesktopWindows({
   workspace,
   space,
-  onSelect,
+  dispatch,
 }: {
   workspace: WorkspaceNumber;
   space: Workspace;
-  onSelect: (tile: Tile) => void;
+  dispatch: Dispatch<DesktopAction>;
 }) {
+  const windows = useRef<Array<HTMLElement | null>>([]);
+  const drag = useRef<Drag | null>(null);
+  const [preview, setPreview] = useState<{ tile: Tile; zone: DropZone } | null>(null);
   const split = space.secondOpen && !space.floating.some(Boolean);
+  const draggable = split && workspace === 3;
+
+  function cancel() {
+    drag.current = null;
+    setPreview(null);
+  }
+
+  function target(event: PointerEvent<HTMLButtonElement>) {
+    const current = drag.current;
+    if (!current || current.id !== event.pointerId || current.start !== space) return null;
+    const bounds = windows.current[otherTile(current.source)]?.getBoundingClientRect();
+    if (!bounds) return null;
+    const zone = dropZone(
+      (event.clientX - bounds.left) / bounds.width,
+      (event.clientY - bounds.top) / bounds.height,
+    );
+    return zone && { tile: current.source, zone };
+  }
+
+  const planned = preview && arrange(space, preview.tile, preview.zone);
 
   return (
-    <div className={styles.tiles} data-split={split}>
+    <div className={styles.tiles} data-draggable={draggable}>
       {([0, 1] as const).map((tile) => {
-        const file = scenes[workspace].files[tile];
-        const { name, icon: Icon } = windowFiles[file];
+        const app = scenes[workspace].apps[tile];
         const closed = tile === 1 && !space.secondOpen;
         const focused = tile === space.focused;
         return (
           <article
             key={tile}
-            className={styles.windowFrame + " " + styles.tile}
+            ref={(el) => { windows.current[tile] = el; }}
+            className={styles.tile}
             inert={closed}
-            data-tile={tile}
-            data-side={(tile === 1) !== space.swapped ? "right" : "left"}
+            data-split={split}
+            data-stacked={space.stacked}
+            data-last={(tile === 1) !== space.swapped}
             data-floating={space.floating[tile]}
             data-focused={focused}
             data-closed={closed}
           >
             <button
               type="button"
-              className={styles.windowBar + " " + styles.titlebar}
+              className={styles.titlebar}
+              aria-label={"Focus " + appName(app)}
               aria-pressed={focused}
-              onClick={() => onSelect(tile)}
+              onClick={() => dispatch({ type: "select", tile })}
+              onPointerDown={(event) => {
+                if (!draggable || !event.isPrimary || event.button !== 0) return;
+                event.currentTarget.focus({ preventScroll: true });
+                event.currentTarget.setPointerCapture(event.pointerId);
+                drag.current = { id: event.pointerId, source: tile, start: space };
+              }}
+              onPointerMove={(event) => {
+                if (drag.current?.id !== event.pointerId) return;
+                const next = target(event);
+                if (next?.zone !== preview?.zone) setPreview(next);
+              }}
+              onPointerUp={(event) => {
+                if (drag.current?.id !== event.pointerId) return;
+                const drop = target(event);
+                cancel();
+                if (drop) dispatch({ type: "place", ...drop });
+              }}
+              onKeyDown={(event) => { if (event.key === "Escape") cancel(); }}
+              onBlur={cancel}
+              onLostPointerCapture={cancel}
             >
-              <Icon size={17} aria-hidden="true" />
-              <span>{name}</span>
-              {focused && <span className={styles.activeMark} aria-hidden="true">Focused</span>}
+              <WindowTitle app={app} />
             </button>
-            <WindowContents file={file} />
+            <WindowContent app={app} />
           </article>
         );
       })}
+      {preview && planned && (
+        <div
+          className={styles.drop}
+          data-split="true"
+          data-stacked={planned.stacked}
+          data-last={(preview.tile === 1) !== planned.swapped}
+          aria-hidden="true"
+        >
+          <span>{hints[preview.zone]}</span>
+        </div>
+      )}
     </div>
   );
 }

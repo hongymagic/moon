@@ -69,8 +69,15 @@
   bottom: -1%;
   width: 100%;
   height: 52%;
-  mix-blend-mode: screen;
-  mask-image: linear-gradient(transparent 18%, black 41%);
+  background: url("../public/horizon.webp") center / 100% 100% no-repeat;
+  /* Trace the ridge so the moving orbit passes behind solid rock. */
+  clip-path: polygon(
+    0 70.7%, 6.6% 67.9%, 13.8% 71.3%, 17.2% 71%, 19.8% 73.3%,
+    25.4% 73.9%, 27% 72.4%, 28.8% 72.4%, 31.2% 70.2%, 37.2% 69%,
+    41.2% 65.9%, 45.6% 66.7%, 48.6% 65.3%, 52.8% 65.9%, 56.6% 61.6%,
+    59.8% 62.1%, 67% 57%, 70.8% 58.7%, 77.8% 53%, 82% 52.7%,
+    91.4% 43%, 96% 43.3%, 98% 45.3%, 100% 45.9%, 100% 100%, 0 100%
+  );
 }
 
 .sky::after {
@@ -207,11 +214,24 @@
   }
 }
 
-@media (min-width: 48.0625rem) and (max-width: 62rem) {
+@media (48rem < width <= 66rem) {
+  .intro h1 { font-size: clamp(4rem, 9.7vw, 6.25rem) }
   .intro p { max-width: 44% }
   .actions { font-size: .9rem; gap: 1rem }
   .primary { padding-inline: 1.05rem }
-  .orb { left: 77%; width: 57vw }
+  .orb { left: 77%; width: 51vw }
+}
+
+@media (48rem < width <= 56rem) {
+  .actions { flex-direction: column; align-items: start; gap: .5rem }
+  .try { padding-left: .5rem }
+}
+
+@media (min-width: 48.0625rem) and (max-height: 44rem) {
+  .hero { min-height: max(37rem, 100svh) }
+  .intro { padding-block: calc(var(--header) + 1.5rem) max(9rem, 22svh) }
+  .orb { width: min(48vw, 72svh) }
+  .scroll { bottom: 1% }
 }
 
 @media (max-width: 48rem) {

@@ -1,14 +1,13 @@
 "use client";
 
 import { ArrowUpRight, Menu, X } from "lucide-react";
-import { useRef } from "react";
 import styles from "./site-header.module.css";
 
 const links = [
   ["Features", "#features"],
   ["Playground", "#navigation"],
   ["Shortcuts", "#shortcuts"],
-  ["Setup", "#quick-start"],
+  ["Settings", "#settings"],
 ] as const;
 
 function Links({ repository }: { repository: string }) {
@@ -23,7 +22,6 @@ function Links({ repository }: { repository: string }) {
 }
 
 export default function SiteHeader({ repository }: { repository: string }) {
-  const menu = useRef<HTMLElement>(null);
   return (
     <header className={styles.header}>
       <a className={styles.skip} href="#main">Skip to content</a>
@@ -42,14 +40,13 @@ export default function SiteHeader({ repository }: { repository: string }) {
           </button>
         </div>
         <nav
-          ref={menu}
           popover="auto"
           id="menu"
           aria-label="Mobile"
           className={styles.menu}
           onClick={(event) => {
             if (event.target instanceof Element && event.target.closest("a")) {
-              menu.current?.hidePopover();
+              event.currentTarget.hidePopover();
             }
           }}
         >

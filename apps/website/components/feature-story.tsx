@@ -42,7 +42,7 @@ function Preview({ scene }: { scene: Scene }) {
       </div>
       <div
         className={styles.windows}
-        data-layout={code ? "columns" : layout}
+        data-layout={code || notes !== "tiled" ? "columns" : layout}
         data-single={!code && notes !== "tiled"}
       >
         {apps.map((app) => (
