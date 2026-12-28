@@ -1,0 +1,305 @@
+.hero {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  align-items: center;
+  min-height: max(42rem, 100svh);
+  overflow: clip;
+  background: #040405;
+  view-timeline-name: --hero;
+}
+
+.sky, .stars, .sky::after {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.sky {
+  z-index: -1;
+  isolation: isolate;
+  background: radial-gradient(ellipse 47% 68% at 68% 44%, #4c301e80, transparent);
+}
+
+.stars {
+  background: url(/stars.webp) center / 85rem auto repeat;
+  mix-blend-mode: screen;
+  opacity: .76;
+}
+
+.orb {
+  position: absolute;
+  top: 48%;
+  left: min(73.5%, 50% + 25rem);
+  width: min(45.5vw, max(32rem, 74svh), 52rem);
+  translate: -50% -50%;
+}
+
+.moon {
+  width: 100%;
+  height: auto;
+  mask-image: radial-gradient(circle, black 64.8%, transparent 66.1%);
+  border-radius: 50%;
+}
+
+.orb::before {
+  content: "";
+  position: absolute;
+  inset: -20%;
+  background: radial-gradient(circle closest-side, #d68c4e54 60%, #fb9e521c 68%, transparent 100%);
+  mask-image: linear-gradient(135deg, black, transparent 63%);
+  z-index: -1;
+  opacity: .7;
+}
+
+.orbit {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  width: 100%;
+  height: 100%;
+}
+
+.satellite {
+  filter: drop-shadow(0 0 3px #ffd0a0) drop-shadow(0 0 10px #ff9853);
+}
+
+.horizon {
+  position: absolute;
+  bottom: -1%;
+  width: 100%;
+  height: 52%;
+  mix-blend-mode: screen;
+  mask-image: linear-gradient(transparent 18%, black 41%);
+}
+
+.sky::after {
+  content: "";
+  background:
+    linear-gradient(to top, var(--night), transparent 11%),
+    linear-gradient(75deg, #040405b3, transparent 58%);
+}
+
+.intro {
+  width: var(--page);
+  margin: 0 auto;
+  padding-block: calc(var(--header) + 2rem) max(11rem, 24svh);
+}
+
+.intro h1 {
+  font-size: clamp(5.5rem, min(9.65vw, 15.2svh), 10.25rem);
+  font-weight: 600;
+  letter-spacing: -.066em;
+  margin-left: -.043em;
+  line-height: .975;
+  text-wrap: initial;
+}
+
+.intro h1 span {
+  padding-right: .08em;
+  background: linear-gradient(105deg, #ffe6cf 2%, #ffbb8f 48%, #ef9262);
+  background-clip: text;
+  color: transparent;
+}
+
+.intro p {
+  margin-top: clamp(1.5rem, 2.6vw, 2.5rem);
+  color: #c4c2c1;
+  font-size: clamp(1.125rem, 1.57vw, 1.5rem);
+  letter-spacing: -.025em;
+  line-height: 1.45;
+  max-width: 21em;
+  text-wrap: balance;
+}
+
+.actions, .try, .scroll {
+  display: flex;
+  align-items: center;
+}
+
+.actions {
+  margin-top: clamp(1.75rem, 2.6vw, 2.75rem);
+  gap: clamp(1.25rem, 2vw, 2.25rem);
+  flex-wrap: wrap;
+}
+
+.primary {
+  background: var(--peach);
+  gap: .75rem;
+}
+
+.primary:hover {
+  background: #ffcdac;
+}
+
+.try {
+  gap: .7rem;
+  min-height: 3.125rem;
+  font-weight: 530;
+  letter-spacing: -.02em;
+}
+
+.try span {
+  display: grid;
+  place-items: center;
+  padding-left: 2px;
+  width: 2rem;
+  height: 2rem;
+  border: 1px solid #ffffff85;
+  border-radius: 50%;
+  transition: border-color .2s, transform .2s;
+}
+
+.try:hover, .scroll:hover {
+  color: var(--peach);
+}
+
+.try:hover span {
+  border-color: currentColor;
+  transform: scale(1.12);
+}
+
+.scroll {
+  position: absolute;
+  left: max(var(--gutter), 50% - 42rem);
+  bottom: 3.7%;
+  gap: .7rem;
+  min-height: 44px;
+  color: #f1eeea;
+  text-shadow: 0 1px 8px #050505;
+  font-size: .875rem;
+  letter-spacing: -.012em;
+}
+
+.scroll svg {
+  transition: transform .3s;
+}
+
+.scroll:hover svg {
+  transform: translateY(4px);
+}
+
+@supports (animation-timeline: view()) {
+  @media (prefers-reduced-motion: no-preference) {
+    .stars, .orb, .orbit, .intro, .scroll {
+      animation: drift linear both;
+      animation-timeline: --hero;
+      animation-range: exit 0% exit 100%;
+    }
+
+    .stars { --distance: 54% }
+    .orb { --distance: 35%; --zoom: 1.24 }
+    .orbit { animation-name: arc }
+    .intro { --distance: 16%; animation-name: recede; animation-range-end: exit 76% }
+    .scroll { animation-name: recede; animation-range-end: exit 18% }
+
+    @keyframes drift {
+      to { transform: translateY(var(--distance)) scale(var(--zoom, 1)) }
+    }
+
+    @keyframes arc {
+      to { transform: rotate(-24deg) }
+    }
+
+    @keyframes recede {
+      to { transform: translateY(var(--distance, 0)); opacity: 0 }
+    }
+  }
+}
+
+@media (min-width: 48.0625rem) and (max-width: 62rem) {
+  .intro p { max-width: 44% }
+  .actions { font-size: .9rem; gap: 1rem }
+  .primary { padding-inline: 1.05rem }
+  .orb { left: 77%; width: 57vw }
+}
+
+@media (max-width: 48rem) {
+  .hero {
+    --diameter: min(98vw, 45svh);
+    --clearance: clamp(.5rem, 100svh - 46rem, 4rem);
+    min-height: max(43rem, 100svh);
+    align-items: start;
+  }
+
+  .intro {
+    text-align: center;
+    padding-block: calc(var(--header) + clamp(1.5rem, 5svh, 4rem)) calc(var(--diameter) + var(--clearance) + 1.25rem);
+  }
+
+  .intro h1 {
+    font-size: clamp(3.875rem, min(18vw, 10.5svh), 6.75rem);
+  }
+
+  .intro p {
+    font-size: clamp(1rem, 3.6vw, 1.25rem);
+    margin: 1.25rem auto 0;
+    max-width: 20em;
+  }
+
+  .actions {
+    margin-top: 1.5rem;
+    justify-content: center;
+    gap: .9rem;
+    font-size: .875rem;
+  }
+
+  .primary {
+    padding: .75rem 1rem;
+    min-height: 3rem;
+    gap: .5rem;
+  }
+
+  .primary svg { width: 1rem }
+
+  .try { gap: .45rem }
+  .try span { width: 1.6rem; height: 1.6rem }
+  .try svg { width: .6rem }
+  .orb {
+    top: auto;
+    bottom: var(--clearance);
+    left: 52%;
+    translate: -50% 0;
+    width: var(--diameter);
+  }
+
+  .horizon {
+    width: 150%;
+    max-width: none;
+    right: 0;
+    height: 27%;
+  }
+
+  .sky::after {
+    background: linear-gradient(to top, var(--night), transparent 14%);
+  }
+
+  .scroll {
+    left: 50%;
+    translate: -50% 0;
+    bottom: .65rem;
+    white-space: nowrap;
+    font-size: .8rem;
+  }
+}
+
+@media (max-width: 24.5rem) {
+  .actions { gap: .65rem }
+  .primary { padding-inline: .8rem }
+}
+
+@media (max-width: 23rem) {
+  .actions {
+    flex-direction: column;
+    gap: .35rem;
+  }
+
+  .try { min-height: 2.75rem }
+}
+
+@media (forced-colors: active) {
+  .intro h1 span {
+    background: none;
+    color: CanvasText;
+  }
+}

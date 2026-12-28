@@ -1,5 +1,5 @@
 Moon website — third-party notices
-The lunar image is a color-treated presentation of NASA/GSFC/Arizona State University’s LROC Wide Angle Camera mosaic, “Nearside Spectacular” (PIA14011).
+The image in the desktop demo (lunar.webp) is a color-treated presentation of NASA/GSFC/Arizona State University’s LROC Wide Angle Camera mosaic, “Nearside Spectacular” (PIA14011).
 https://science.nasa.gov/photojournal/nearside-spectacular/
 
 Geist fonts
