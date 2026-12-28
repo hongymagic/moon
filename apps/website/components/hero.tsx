@@ -39,6 +39,7 @@ export default function Hero() {
             fetchPriority="high"
             unoptimized
           />
+          <div className={styles.shadow} />
           <Orbit />
         </div>
         <div className={styles.horizon} />

@@ -192,16 +192,50 @@ test("Settings opens the selected screenshot and direct links reach the guides",
   await expect(page.getByRole("link", { name: "Upgrade instructions" })).toBeVisible();
 });
 
+test("the header moon follows page progress in both directions", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/");
+  const moon = page.getByRole("link", { name: "Moon home" }).locator("span");
+  const angle = () =>
+    moon.evaluate((node) => {
+      const value = getComputedStyle(node).getPropertyValue("--moon-phase");
+      return Number.parseFloat(value);
+    });
+  // The page starts and ends on the same crescent, one full orbit apart.
+  for (const [progress, degrees] of [
+    [0, -60],
+    [0.08, 0],
+    [0.29, 90],
+    [0.5, 180],
+    [0.875, 270],
+    [1, 300],
+    [0.5, 180],
+    [0, -60],
+  ]) {
+    await page.evaluate((fraction) => {
+      const top = fraction * (document.documentElement.scrollHeight - window.innerHeight);
+      window.scrollTo({ top, behavior: "instant" });
+    }, progress);
+    await expect.poll(angle).toBeCloseTo(degrees, 0);
+  }
+});
+
 test("parallax follows scroll and turns off completely with reduced motion", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/");
   const orbit = page.locator("#main > section").first().locator("svg[viewBox='0 0 1000 1000']");
+  const shadow = page.locator("main img[fetchpriority=high] + div");
   await page.evaluate(() => window.scrollTo({ top: window.innerHeight / 2, behavior: "instant" }));
   if (await page.evaluate(() => CSS.supports("animation-timeline: view()"))) {
     await expect(orbit).not.toHaveCSS("transform", "none");
+    await expect(shadow).toHaveCSS("opacity", "0.975");
   }
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect(orbit).toHaveCSS("transform", "none");
+  await expect(shadow).toHaveCSS("animation-name", "none");
+  const moon = page.getByRole("link", { name: "Moon home" }).locator("span");
+  await expect(moon).toHaveCSS("background-image", /icon\.svg/);
+  await expect(moon).toHaveCSS("animation-name", "none");
   await expect(page.locator("html")).toHaveCSS("scroll-behavior", "auto");
   await expect(page.locator("#features h2").first()).toBeVisible();
 });

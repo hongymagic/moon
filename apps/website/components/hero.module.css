@@ -257,6 +257,51 @@
       --distance: 35%;
       --zoom: 1.24;
     }
+    /* Align the shadow with the photograph's terminator. Keep the night
+       side dark as the projected disc sweeps over the sunlit craters. */
+    .shadow {
+      position: absolute;
+      inset: 3.25%;
+      rotate: 46deg;
+      overflow: clip;
+      border-radius: 50%;
+      background: linear-gradient(90deg, transparent 43%, #030304 55%);
+      animation: nightfall linear both;
+      animation-timeline: --hero;
+      animation-range: exit 0% exit 12%;
+    }
+    .shadow::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      mask-image: linear-gradient(90deg, black 50%, transparent 60%);
+      background: radial-gradient(
+        closest-side,
+        #030304 54%,
+        #060505f0 78%,
+        #100a08b0 93%,
+        transparent
+      );
+      animation: wane linear both;
+      animation-timeline: --hero;
+      animation-range: exit 0% exit 58%;
+    }
+    @keyframes nightfall {
+      from {
+        opacity: 0;
+      }
+      to {
+        opacity: 0.975;
+      }
+    }
+    @keyframes wane {
+      from {
+        transform: rotateY(90deg);
+      }
+      to {
+        transform: rotateY(9deg);
+      }
+    }
     .orbit {
       animation-name: arc;
     }

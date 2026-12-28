@@ -33,7 +33,7 @@ export default function SiteHeader({ repository }: { repository: string }) {
       </a>
       <div className={styles.bar}>
         <a className={styles.brand} href="#top" aria-label="Moon home">
-          <img src="/icon.svg" alt="" width="38" height="38" />
+          <span className={styles.phase} aria-hidden="true" />
           Moon
         </a>
         <nav aria-label="Main" className={styles.links}>

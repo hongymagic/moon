@@ -78,6 +78,81 @@
   font-weight: 660;
 }
 
+.phase {
+  --size: 38px;
+  width: var(--size);
+  aspect-ratio: 1;
+  background: url(/icon.svg) center / contain no-repeat;
+}
+
+@property --moon-phase {
+  syntax: "<angle>";
+  inherits: true;
+  initial-value: -60deg;
+}
+
+@supports (animation-timeline: scroll(root)) and (scale: sign(1)) {
+  @media (prefers-reduced-motion: no-preference) {
+    .phase {
+      --shadow: #181312;
+      position: relative;
+      width: calc(var(--size) * 5 / 6);
+      margin: calc(var(--size) / 12);
+      rotate: -45deg;
+      overflow: clip;
+      border-radius: 50%;
+      background: var(--shadow);
+      animation: lunation linear both;
+      animation-timeline: scroll(root);
+    }
+
+    .phase::before,
+    .phase::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      --shade: 0%;
+      background: linear-gradient(
+        color-mix(in srgb, #efc08b, var(--shadow) var(--shade)),
+        color-mix(in srgb, #d17a4f, var(--shadow) var(--shade)) 55%,
+        color-mix(in srgb, #99492e, var(--shadow) var(--shade))
+      );
+    }
+
+    /* The lit half changes sides at new and full moon. The projected disc
+       is dark for crescents and light for gibbous phases. */
+    .phase::before {
+      clip-path: inset(0 0 0 50%);
+      transform: scaleX(sign(sin(var(--moon-phase))));
+    }
+
+    .phase::after {
+      --shade: max(0%, 100% * sign(cos(var(--moon-phase))));
+      border-radius: 50%;
+      transform: scaleX(cos(var(--moon-phase)));
+    }
+
+    @keyframes lunation {
+      8% {
+        --moon-phase: 0deg;
+        box-shadow:
+          0 0 0 1px #ffbf89,
+          0 0 14px #ff985394;
+      }
+      25% {
+        box-shadow: none;
+      }
+      50% {
+        --moon-phase: 180deg;
+        box-shadow: 0 0 16px #ff985359;
+      }
+      to {
+        --moon-phase: 300deg;
+      }
+    }
+  }
+}
+
 .links {
   gap: clamp(1.25rem, 2.75vw, 3.25rem);
   color: #d4d3d2;
@@ -133,9 +208,8 @@
     gap: 0.1rem;
   }
 
-  .brand img {
-    width: 32px;
-    height: 32px;
+  .phase {
+    --size: 32px;
   }
 
   .download {
