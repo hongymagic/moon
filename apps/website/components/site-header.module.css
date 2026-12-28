@@ -3,9 +3,9 @@
   inset: 0 0 auto;
   z-index: 10;
   background: linear-gradient(#050506eb, #050506c4 60%, transparent);
-  font-size: .9375rem;
+  font-size: 0.9375rem;
   font-weight: 500;
-  letter-spacing: -.015em;
+  letter-spacing: -0.015em;
 }
 
 .header::before {
@@ -27,8 +27,12 @@
     }
 
     @keyframes solid {
-      from { opacity: 0 }
-      to { opacity: 1 }
+      from {
+        opacity: 0;
+      }
+      to {
+        opacity: 1;
+      }
     }
   }
 }
@@ -36,9 +40,9 @@
 .skip {
   position: absolute;
   transform: translateY(-150%);
-  top: .5rem;
+  top: 0.5rem;
   left: 1rem;
-  padding: .8rem 1rem;
+  padding: 0.8rem 1rem;
   background: var(--ink);
   color: #000;
   z-index: 1;
@@ -57,17 +61,20 @@
   align-items: center;
 }
 
-.brand, .end, .source, .links {
+.brand,
+.end,
+.source,
+.links {
   display: flex;
   align-items: center;
 }
 
 .brand {
   justify-self: start;
-  gap: .32rem;
-  margin-left: -.35rem;
+  gap: 0.32rem;
+  margin-left: -0.35rem;
   font-size: 1.625rem;
-  letter-spacing: -.055em;
+  letter-spacing: -0.055em;
   font-weight: 660;
 }
 
@@ -77,24 +84,25 @@
 }
 
 .links a {
-  padding-block: .8rem;
+  padding-block: 0.8rem;
 }
 
 .source {
-  gap: .18rem;
+  gap: 0.18rem;
 }
 
-.links a:hover, .menu a:hover {
+.links a:hover,
+.menu a:hover {
   color: var(--peach);
 }
 
 .end {
   justify-self: end;
-  gap: .875rem;
+  gap: 0.875rem;
 }
 
 .download {
-  padding: .575rem 1.25rem;
+  padding: 0.575rem 1.25rem;
   line-height: 1.5;
   border: 1px solid rgb(255 255 255 / 36%);
   border-radius: 999px;
@@ -106,7 +114,8 @@
   color: #111;
 }
 
-.menu, .toggle {
+.menu,
+.toggle {
   display: none;
 }
 
@@ -121,7 +130,7 @@
 
   .brand {
     font-size: 1.4rem;
-    gap: .1rem;
+    gap: 0.1rem;
   }
 
   .brand img {
@@ -130,11 +139,12 @@
   }
 
   .download {
-    font-size: .85rem;
-    padding: .5rem 1rem;
+    font-size: 0.85rem;
+    padding: 0.5rem 1rem;
   }
 
-  .toggle, .close {
+  .toggle,
+  .close {
     display: grid;
     place-items: center;
     width: 44px;
@@ -142,13 +152,13 @@
   }
 
   .toggle {
-    margin-inline: -.4rem -.65rem;
+    margin-inline: -0.4rem -0.65rem;
   }
 
   .menu:popover-open {
     display: grid;
     position: fixed;
-    inset: .65rem var(--gutter) auto;
+    inset: 0.65rem var(--gutter) auto;
     width: auto;
     margin: 0;
     padding: 1rem 1.4rem;
@@ -160,14 +170,14 @@
 
   .menu a {
     width: fit-content;
-    padding-block: .72rem;
+    padding-block: 0.72rem;
     font-size: 1.1rem;
   }
 
   .close {
     position: absolute;
     top: 1.1rem;
-    right: .85rem;
+    right: 0.85rem;
     border-radius: 50%;
     background: #ffffff0d;
   }

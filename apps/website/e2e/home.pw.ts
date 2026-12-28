@@ -12,7 +12,10 @@ async function bounds(locator: Locator) {
   return box;
 }
 
-test("installer and ZIP links survive without JavaScript and use the stable assets", async ({ browser, request }) => {
+test("installer and ZIP links survive without JavaScript and use the stable assets", async ({
+  browser,
+  request,
+}) => {
   const context = await browser.newContext({ javaScriptEnabled: false });
   const page = await context.newPage();
   await page.goto("/#quick-start");
@@ -37,7 +40,9 @@ test("installer and ZIP links survive without JavaScript and use the stable asse
   await context.close();
 });
 
-test("scrolling selects the desktop, preserves layouts and carries pinned notes", async ({ page }) => {
+test("scrolling selects the desktop, preserves layouts and carries pinned notes", async ({
+  page,
+}) => {
   await page.goto("/");
   const preview = page.locator("#features [data-board]:visible");
   await center(page.locator("#tiling"));
@@ -54,6 +59,8 @@ test("scrolling selects the desktop, preserves layouts and carries pinned notes"
   await expect(preview).toHaveAttribute("data-board", "Code");
   await page.getByRole("button", { name: /Alt .*1 Photo/ }).click();
   await expect(stacked).toHaveCount(2);
+  await page.getByRole("button", { name: /Alt .*1 Photo/ }).press("Alt+2");
+  await expect(preview).toHaveAttribute("data-board", "Code");
   await center(page.locator("#scratchpad"));
   const pin = preview.locator('[data-floating="true"]');
   await expect(pin).toBeVisible();
@@ -72,7 +79,25 @@ test("scrolling selects the desktop, preserves layouts and carries pinned notes"
   await expect(page.locator("#scratchpad").getByRole("status")).toContainText("pinned");
 });
 
-test("playground shortcuts only apply inside the demo and preserve each lesson", async ({ page }) => {
+test("a workspace preview follows edits without switching workspaces", async ({ page }) => {
+  await page.goto("/#navigation");
+  const tour = page.locator("#navigation");
+  const move = tour.getByRole("button", { name: "3 Move" });
+  await move.click();
+  await tour.getByRole("button", { name: "Stack", exact: true }).click();
+  await tour.getByRole("button", { name: "1 Tile" }).click();
+  await move.hover();
+  const map = move.locator("[data-stacked=true]");
+  await expect(map).toHaveCount(2);
+  expect((await bounds(map.last())).y).toBeGreaterThan((await bounds(map.first())).y);
+  await expect(tour.getByRole("status")).toContainText("Workspace 1");
+  await page.keyboard.press("Escape");
+  await expect(map).toHaveCount(0);
+});
+
+test("playground shortcuts only apply inside the demo and preserve each lesson", async ({
+  page,
+}) => {
   await page.goto("/");
   const tour = page.locator("#navigation");
   const status = tour.getByRole("status");
@@ -117,25 +142,27 @@ test("drag cancels with Escape, previews a split and commits the same frame", as
   const tile = page.locator("#workspace-3 article").first();
   await center(tile);
   const initial = await bounds(tile);
-  await startDrag(page, .5);
+  await startDrag(page, 0.5);
   await expect(tour.getByText("Swap", { exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
   await page.mouse.up();
   expect(await bounds(tile)).toEqual(initial);
   await expect(tour.getByRole("button", { name: "Undo" })).toBeDisabled();
 
-  await startDrag(page, .9);
+  await startDrag(page, 0.9);
   const preview = await bounds(tour.getByText("Split below").locator(".."));
   await page.mouse.up();
   expect(await bounds(tile)).toEqual(preview);
   await tour.getByRole("button", { name: "Undo" }).click();
   expect(await bounds(tile)).toEqual(initial);
-  await startDrag(page, .5);
+  await startDrag(page, 0.5);
   await page.mouse.up();
   expect((await bounds(tile)).x).toBeGreaterThan(initial.x);
 });
 
-test("Settings opens the selected screenshot and direct links reach the guides", async ({ page }) => {
+test("Settings opens the selected screenshot and direct links reach the guides", async ({
+  page,
+}) => {
   await page.goto("/#settings");
   const settings = page.locator("#settings");
   for (const name of ["Appearance", "Shortcuts", "Overview"]) {
@@ -178,14 +205,41 @@ for (const width of [390, 1366]) {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/");
     const report = await new AxeBuilder({ page }).analyze();
-    expect(report.violations.map(({ id, nodes }) => [id, nodes.map(({ target }) => target)])).toEqual([]);
+    expect(
+      report.violations.map(({ id, nodes }) => [id, nodes.map(({ target }) => target)]),
+    ).toEqual([]);
   });
 }
 
 test.describe("Touch and narrow screens", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
-  test("menu closes on Escape and after a selection, with usable touch controls", async ({ page }) => {
+  test("a delayed web font does not move the moon or wrap the download actions", async ({
+    page,
+  }) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route("**/*.woff2", async (route) => {
+      await gate;
+      await route.continue();
+    });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    const moon = page.locator("main img[fetchpriority=high]");
+    const download = page.getByRole("link", { name: "Download for Windows" });
+    const demo = page.getByRole("link", { name: "Try the demo" });
+    const before = await bounds(moon);
+    expect(Math.abs((await bounds(download)).y - (await bounds(demo)).y)).toBeLessThan(2);
+    release();
+    await page.evaluate(() => document.fonts.ready);
+    expect(await bounds(moon)).toEqual(before);
+    expect(Math.abs((await bounds(download)).y - (await bounds(demo)).y)).toBeLessThan(2);
+  });
+
+  test("menu closes on Escape and after a selection, with usable touch controls", async ({
+    page,
+  }) => {
     await page.goto("/");
     const open = page.getByRole("button", { name: "Open navigation" });
     const menu = page.getByRole("navigation", { name: "Mobile" });
@@ -200,7 +254,49 @@ test.describe("Touch and narrow screens", () => {
     await page.getByRole("button", { name: "Open Field notes" }).tap();
     await page.getByRole("button", { name: "Move", exact: true }).tap();
     await page.locator("#navigation").getByRole("button", { name: "Stack" }).tap();
-    await expect(page.locator("#navigation").getByRole("status")).toContainText("Tiled at the top.");
+    await expect(page.locator("#navigation").getByRole("status")).toContainText(
+      "Tiled at the top.",
+    );
+  });
+
+  test("a horizontal swipe switches lessons, while a title bar drag moves a tile", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(
+      browserName !== "chromium",
+      "A continuous touch path requires Chromium’s DevTools protocol",
+    );
+    const input = await page.context().newCDPSession(page);
+    async function drag(x: number, y: number, toX: number, toY: number) {
+      await input.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+      for (let i = 1; i <= 8; i++) {
+        await input.send("Input.dispatchTouchEvent", {
+          type: "touchMove",
+          touchPoints: [{ x: x + ((toX - x) * i) / 8, y: y + ((toY - y) * i) / 8 }],
+        });
+      }
+      await input.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    }
+
+    await page.goto("/#navigation");
+    const status = page.locator("#navigation").getByRole("status");
+    const photo = await bounds(page.locator("#workspace-1 article").first());
+    const middle = photo.y + photo.height / 2;
+    await drag(photo.x + photo.width - 24, middle, photo.x + 24, middle);
+    await expect(status).toContainText("Workspace 2");
+    await drag(photo.x + photo.width - 24, middle, photo.x + 24, middle);
+    await expect(status).toContainText("Workspace 3");
+    const apps = page.locator("#workspace-3 article");
+    const source = await bounds(apps.first().getByRole("button"));
+    const target = await bounds(apps.last());
+    await drag(
+      source.x + source.width / 2,
+      source.y + 12,
+      target.x + target.width / 2,
+      target.y + target.height * 0.9,
+    );
+    await expect(status).toContainText("Tiled at the bottom.");
   });
 
   test("every chapter fits narrow and tablet screens", async ({ page }) => {

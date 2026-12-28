@@ -17,6 +17,16 @@ export function windowName(workspace: WorkspaceNumber, tile: Tile) {
   return appName(scenes[workspace].apps[tile]);
 }
 
+export function tileLayout(space: Workspace, tile: Tile) {
+  return {
+    "data-split": space.secondOpen && !space.floating.some(Boolean),
+    "data-stacked": space.stacked,
+    "data-last": (tile === 1) !== space.swapped,
+    "data-floating": space.floating[tile],
+    "data-focused": tile === space.focused,
+  };
+}
+
 const hints = {
   center: "Swap",
   up: "Split above",
@@ -70,14 +80,12 @@ export function DesktopWindows({
         return (
           <article
             key={tile}
-            ref={(el) => { windows.current[tile] = el; }}
+            ref={(el) => {
+              windows.current[tile] = el;
+            }}
             className={styles.tile}
             inert={closed}
-            data-split={split}
-            data-stacked={space.stacked}
-            data-last={(tile === 1) !== space.swapped}
-            data-floating={space.floating[tile]}
-            data-focused={focused}
+            {...tileLayout(space, tile)}
             data-closed={closed}
           >
             <button
@@ -103,7 +111,9 @@ export function DesktopWindows({
                 cancel();
                 if (drop) dispatch({ type: "place", ...drop });
               }}
-              onKeyDown={(event) => { if (event.key === "Escape") cancel(); }}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") cancel();
+              }}
               onBlur={cancel}
               onLostPointerCapture={cancel}
             >

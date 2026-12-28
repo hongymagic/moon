@@ -74,14 +74,14 @@ test("the guide moves with its workspace while the demo window keeps focus", () 
 });
 
 test("target edges split, the middle swaps, and releases outside the target cancel", () => {
-  assert.equal(dropZone(.25, .5), "left");
-  assert.equal(dropZone(.6, .5), "center");
-  assert.equal(dropZone(.75, .3), "right");
-  assert.equal(dropZone(.1, .05), "up");
-  assert.equal(dropZone(.8, .95), "down");
-  assert.equal(dropZone(-.1, .2), null);
-  assert.equal(dropZone(.2, 1.01), null);
-  assert.equal(dropZone(NaN, .4), null);
+  assert.equal(dropZone(0.25, 0.5), "left");
+  assert.equal(dropZone(0.6, 0.5), "center");
+  assert.equal(dropZone(0.75, 0.3), "right");
+  assert.equal(dropZone(0.1, 0.05), "up");
+  assert.equal(dropZone(0.8, 0.95), "down");
+  assert.equal(dropZone(-0.1, 0.2), null);
+  assert.equal(dropZone(0.2, 1.01), null);
+  assert.equal(dropZone(NaN, 0.4), null);
 });
 
 test("every placement agrees with its preview and can be undone once on that workspace", () => {
@@ -119,14 +119,25 @@ test("vertical placement follows the source and keeps focus changes out of Undo"
   assert.equal(directionFromFocus(focused.spaces[3]), "up");
   assert.equal(updateDesktop(focused, { type: "undo" }).spaces[3].stacked, false);
   const event = { altKey: true, ctrlKey: false, metaKey: false, shiftKey: false };
-  assert.deepEqual(shortcutAction({ ...event, code: "KeyJ", key: "j" }), { type: "focus", direction: "down" });
-  assert.deepEqual(shortcutAction({ ...event, ctrlKey: true, code: "KeyZ", key: "z" }), { type: "undo" });
-  assert.equal(shortcutAction({ ...event, ctrlKey: true, shiftKey: true, code: "KeyZ", key: "Z" }), undefined);
+  assert.deepEqual(shortcutAction({ ...event, code: "KeyJ", key: "j" }), {
+    type: "focus",
+    direction: "down",
+  });
+  assert.deepEqual(shortcutAction({ ...event, ctrlKey: true, code: "KeyZ", key: "z" }), {
+    type: "undo",
+  });
+  assert.equal(
+    shortcutAction({ ...event, ctrlKey: true, shiftKey: true, code: "KeyZ", key: "Z" }),
+    undefined,
+  );
 });
 
 test("a closed or floating window is never a drop target", () => {
   const move = { type: "place", tile: 0, zone: "down" } as const;
   assert.equal(updateDesktop(initialDesktop, move), initialDesktop);
-  const floating = updateDesktop(updateDesktop(initialDesktop, { type: "workspace", workspace: 4 }), { type: "float" });
+  const floating = updateDesktop(
+    updateDesktop(initialDesktop, { type: "workspace", workspace: 4 }),
+    { type: "float" },
+  );
   assert.equal(updateDesktop(floating, move), floating);
 });

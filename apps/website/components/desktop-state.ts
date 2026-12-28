@@ -35,7 +35,14 @@ export type DesktopAction =
   | { type: "float" };
 
 function workspace(secondOpen: boolean): Workspace {
-  return { secondOpen, focused: 0, swapped: false, stacked: false, floating: [false, false], guideOnRight: false };
+  return {
+    secondOpen,
+    focused: 0,
+    swapped: false,
+    stacked: false,
+    floating: [false, false],
+    guideOnRight: false,
+  };
 }
 
 export const initialDesktop: Desktop = {
@@ -63,7 +70,7 @@ export function directionFromFocus(space: Workspace): Direction {
 export function dropZone(x: number, y: number): DropZone | null {
   if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return null;
   const nearest = Math.min(x, 1 - x, y, 1 - y);
-  if (nearest > .25) return "center";
+  if (nearest > 0.25) return "center";
   if (nearest === x) return "left";
   if (nearest === 1 - x) return "right";
   return nearest === y ? "up" : "down";
@@ -85,18 +92,12 @@ function place(space: Workspace, tile: Tile, zone: DropZone) {
   return { ...space, ...next, focused: tile, undo };
 }
 
-export function adjacentWorkspace(
-  current: WorkspaceNumber,
-  offset: -1 | 1,
-): WorkspaceNumber {
+export function adjacentWorkspace(current: WorkspaceNumber, offset: -1 | 1): WorkspaceNumber {
   const count = workspaceNumbers.length;
   return workspaceNumbers[(current - 1 + offset + count) % count];
 }
 
-export function updateDesktop(
-  desktop: Desktop,
-  action: DesktopAction,
-): Desktop {
+export function updateDesktop(desktop: Desktop, action: DesktopAction): Desktop {
   if (action.type === "reset") return initialDesktop;
   if (action.type === "workspace") {
     if (action.workspace === desktop.active) return desktop;
@@ -104,9 +105,7 @@ export function updateDesktop(
     const count = workspaceNumbers.length;
     const distance = action.workspace - desktop.active;
     const shortest =
-      Math.abs(distance) > count / 2
-        ? distance - Math.sign(distance) * count
-        : distance;
+      Math.abs(distance) > count / 2 ? distance - Math.sign(distance) * count : distance;
 
     return { ...desktop, active: action.workspace, turn: desktop.turn + shortest };
   }
@@ -130,16 +129,20 @@ function updateWorkspace(
       return { ...space, guideOnRight: !space.guideOnRight };
     case "open-notes":
       return space.secondOpen
-        ? { ...space, secondOpen: false, focused: 0, floating: [space.floating[0], false], undo: undefined }
+        ? {
+            ...space,
+            secondOpen: false,
+            focused: 0,
+            floating: [space.floating[0], false],
+            undo: undefined,
+          }
         : { ...space, secondOpen: true, focused: 1 };
     case "place":
       return place(space, action.tile, action.zone);
     case "undo":
       return space.undo ? { ...space, ...space.undo, undo: undefined } : space;
     case "select":
-      return action.tile === 0 || space.secondOpen
-        ? { ...space, focused: action.tile }
-        : space;
+      return action.tile === 0 || space.secondOpen ? { ...space, focused: action.tile } : space;
     case "focus":
     case "move": {
       if (!space.secondOpen || action.direction !== directionFromFocus(space)) {
@@ -159,10 +162,7 @@ function updateWorkspace(
 }
 
 export function shortcutAction(
-  event: Pick<
-    KeyboardEvent,
-    "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "code" | "key"
-  >,
+  event: Pick<KeyboardEvent, "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "code" | "key">,
 ): DesktopAction | undefined {
   if (!event.altKey || event.metaKey) return;
   if (event.ctrlKey) {
@@ -181,8 +181,14 @@ export function shortcutAction(
   }
 
   const arrows: Record<string, Direction> = {
-    KeyH: "left", ArrowLeft: "left", KeyL: "right", ArrowRight: "right",
-    KeyK: "up", ArrowUp: "up", KeyJ: "down", ArrowDown: "down",
+    KeyH: "left",
+    ArrowLeft: "left",
+    KeyL: "right",
+    ArrowRight: "right",
+    KeyK: "up",
+    ArrowUp: "up",
+    KeyJ: "down",
+    ArrowDown: "down",
   };
   const direction = arrows[event.code] ?? arrows[event.key];
   if (direction) return { type: event.shiftKey ? "move" : "focus", direction };

@@ -45,7 +45,9 @@ export default function SettingsGallery() {
         ))}
         <div className={styles.caption} role="status">
           {screens.map(({ name, text }, index) => (
-            <span key={name} aria-hidden={index !== selected}>{text}</span>
+            <span key={name} aria-hidden={index !== selected}>
+              {text}
+            </span>
           ))}
         </div>
       </div>
@@ -62,10 +64,19 @@ export default function SettingsGallery() {
             data-active={selected === index}
           >
             <img src={file} width={1680} height={1140} loading="lazy" alt={alt} />
-            <span><Expand aria-hidden="true" size={17} /></span>
+            <span>
+              <Expand aria-hidden="true" size={17} />
+            </span>
           </a>
         ))}
       </div>
+      <noscript>
+        {screens.map(({ name, file }) => (
+          <p key={name}>
+            <a href={file}>View the {name} screenshot</a>
+          </p>
+        ))}
+      </noscript>
     </div>
   );
 }

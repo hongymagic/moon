@@ -1,10 +1,21 @@
 "use client";
 
 import {
-  ArrowLeftRight, ArrowRight, BatteryFull, Columns2, Eye, EyeOff,
-  Monitor, PanelsTopLeft, Pin, Rows2, Volume2, Wifi,
+  ArrowLeftRight,
+  ArrowRight,
+  BatteryFull,
+  Columns2,
+  Eye,
+  EyeOff,
+  Monitor,
+  PanelsTopLeft,
+  Pin,
+  Rows2,
+  Volume2,
+  Wifi,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { shortcutAction } from "./desktop-state";
 import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { WindowContent, WindowTitle } from "./sample-apps";
@@ -36,9 +47,11 @@ function Preview({ scene }: { scene: Scene }) {
     <div className={styles.screen} aria-hidden="true" data-board={board}>
       <div className={styles.bar}>
         <img src="/icon.svg" width={22} height={22} alt="" />
-        <span data-active={!code}>1　Photo</span>
-        <span data-active={code}>2　Code</span>
-        <Wifi /><Volume2 /><BatteryFull /> 10:24
+        <span data-active={!code}>1 Photo</span>
+        <span data-active={code}>2 Code</span>
+        <Wifi />
+        <Volume2 />
+        <BatteryFull /> 10:24
       </div>
       <div
         className={styles.windows}
@@ -75,7 +88,11 @@ function describe({ layout, board, notes }: Scene) {
     if (layout === "rows") return "Photo workspace. The photo is above the notes.";
     return "Photo workspace. The photo is on the " + (layout === "columns" ? "left." : "right.");
   }
-  const state = { pinned: "pinned over the apps", hidden: "hidden in the scratchpad", scratchpad: "visible from the scratchpad" };
+  const state = {
+    pinned: "pinned over the apps",
+    hidden: "hidden in the scratchpad",
+    scratchpad: "visible from the scratchpad",
+  };
   return board + " workspace. Field notes are " + state[notes] + ".";
 }
 
@@ -95,11 +112,14 @@ export default function FeatureStory() {
     function observe() {
       observer?.disconnect();
       const inset = Math.max(0, Math.floor(window.innerHeight / 2) - 1);
-      observer = new IntersectionObserver((entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) setActive(steps.indexOf(entry.target));
-        }
-      }, { rootMargin: "-" + inset + "px 0px" });
+      observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) setActive(steps.indexOf(entry.target));
+          }
+        },
+        { rootMargin: "-" + inset + "px 0px" },
+      );
       steps.forEach((step) => observer.observe(step));
     }
     observe();
@@ -115,12 +135,29 @@ export default function FeatureStory() {
       id: "tiling",
       icon: PanelsTopLeft,
       label: "Automatic tiling",
-      title: <>Open an app.<br /><span>The rest fit.</span></>,
-      body: <>Moon makes space as windows open and close. In Overview, drop a tile in the center to swap, or on an edge to split.</>,
+      title: (
+        <>
+          Open an app.
+          <br />
+          <span>The rest fit.</span>
+        </>
+      ),
+      body: (
+        <>
+          Moon makes space as windows open and close. In Overview, drop a tile in the center to
+          swap, or on an edge to split.
+        </>
+      ),
       scene: { board: "Photo", layout, notes: "tiled" },
       controls: layouts.map(({ title, value, icon: Icon }) => (
-        <button type="button" key={value} aria-pressed={layout === value} onClick={() => setLayout(value)}>
-          <Icon />{title}
+        <button
+          type="button"
+          key={value}
+          aria-pressed={layout === value}
+          onClick={() => setLayout(value === "swapped" && layout === value ? "columns" : value)}
+        >
+          <Icon />
+          {title}
         </button>
       )),
     },
@@ -128,12 +165,36 @@ export default function FeatureStory() {
       id: "workspaces",
       icon: Monitor,
       label: "Saved workspaces",
-      title: <>Right where<br /><span>you left it.</span></>,
-      body: <>Choose <strong>Apps on switch</strong> in Settings → Workspaces. Switch back and Moon opens missing apps in the last layout you used together.</>,
+      title: (
+        <>
+          Right where
+          <br />
+          <span>you left it.</span>
+        </>
+      ),
+      body: (
+        <>
+          Choose <strong>Apps on switch</strong> in Settings → Workspaces. Switch back and Moon
+          opens missing apps in the last layout you used together.
+        </>
+      ),
       scene: { board, layout, notes: "tiled" },
       controls: boards.map((name, index) => (
-        <button type="button" key={name} aria-pressed={board === name} onClick={() => setBoard(name)}>
-          <kbd>Alt + {index + 1}</kbd>{name}
+        <button
+          type="button"
+          key={name}
+          aria-pressed={board === name}
+          aria-keyshortcuts={"Alt+" + (index + 1)}
+          onKeyDown={(event) => {
+            const action = shortcutAction(event);
+            if (action?.type !== "workspace" || action.workspace > boards.length) return;
+            event.preventDefault();
+            setBoard(boards[action.workspace - 1]);
+          }}
+          onClick={() => setBoard(name)}
+        >
+          <kbd>Alt + {index + 1}</kbd>
+          {name}
         </button>
       )),
     },
@@ -141,25 +202,47 @@ export default function FeatureStory() {
       id: "scratchpad",
       icon: Pin,
       label: "Pins & scratchpad",
-      title: <>One window.<br /><span>Any workspace.</span></>,
-      body: <>Pin your notes to keep them visible as you switch workspaces. Stash them in the scratchpad and bring them back when you need them.</>,
+      title: (
+        <>
+          One window.
+          <br />
+          <span>Any workspace.</span>
+        </>
+      ),
+      body: (
+        <>
+          Pin your notes to keep them visible as you switch workspaces. Stash them in the scratchpad
+          and bring them back when you need them.
+        </>
+      ),
       scene: { board: background, layout, notes },
-      controls: <>
-        <button type="button" onClick={() => {
-          setBackground(background === "Photo" ? "Code" : "Photo");
-          if (notes === "scratchpad") setNotes("hidden");
-        }}>
-          Switch to {background === "Photo" ? "Code" : "Photo"} <ArrowRight />
-        </button>
-        {notes === "hidden" ? (
-          <button type="button" onClick={() => setNotes("scratchpad")}><Eye /> Show notes</button>
-        ) : (
-          <button type="button" onClick={() => setNotes("hidden")}><EyeOff /> Stash notes</button>
-        )}
-        {notes === "scratchpad" && (
-          <button type="button" onClick={() => setNotes("pinned")}><Pin /> Pin notes</button>
-        )}
-      </>,
+      controls: (
+        <>
+          <button
+            type="button"
+            onClick={() => {
+              setBackground(background === "Photo" ? "Code" : "Photo");
+              if (notes === "scratchpad") setNotes("hidden");
+            }}
+          >
+            Switch to {background === "Photo" ? "Code" : "Photo"} <ArrowRight />
+          </button>
+          {notes === "hidden" ? (
+            <button type="button" onClick={() => setNotes("scratchpad")}>
+              <Eye /> Show notes
+            </button>
+          ) : (
+            <button type="button" onClick={() => setNotes("hidden")}>
+              <EyeOff /> Stash notes
+            </button>
+          )}
+          {notes === "scratchpad" && (
+            <button type="button" onClick={() => setNotes("pinned")}>
+              <Pin /> Pin notes
+            </button>
+          )}
+        </>
+      ),
     },
   ];
 
@@ -168,10 +251,14 @@ export default function FeatureStory() {
       <div className={styles.chapters} ref={chapters}>
         {chaptersData.map(({ id, icon: Icon, label, title, body, scene, controls }, index) => (
           <section key={id} id={id} aria-labelledby={id + "-title"} className={styles.chapter}>
-            <div className="eyebrow"><Icon size={18} aria-hidden="true" /> {label}</div>
+            <div className="eyebrow">
+              <Icon size={18} aria-hidden="true" /> {label}
+            </div>
             <h2 id={id + "-title"}>{title}</h2>
             <p>{body}</p>
-            <div className={styles.inline}><Preview scene={scene} /></div>
+            <div className={styles.inline}>
+              <Preview scene={scene} />
+            </div>
             <div
               className={styles.controls}
               role="group"
@@ -181,7 +268,9 @@ export default function FeatureStory() {
             >
               {controls}
             </div>
-            <span className="sr-only" role="status">{describe(scene)}</span>
+            <span className="sr-only" role="status">
+              {describe(scene)}
+            </span>
           </section>
         ))}
       </div>

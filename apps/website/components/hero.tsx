@@ -14,7 +14,11 @@ function Orbit() {
         </linearGradient>
       </defs>
       <g transform="translate(500 500) rotate(-28)">
-        <path d="M -458 -97 A 638 139 0 1 0 458 -97" stroke="url(#orbit-light)" vectorEffect="non-scaling-stroke" />
+        <path
+          d="M -458 -97 A 638 139 0 1 0 458 -97"
+          stroke="url(#orbit-light)"
+          vectorEffect="non-scaling-stroke"
+        />
         <circle cx="462" cy="96" r="5" fill="#fff4da" className={styles.satellite} />
       </g>
     </svg>
@@ -27,14 +31,25 @@ export default function Hero() {
       <div className={styles.sky} aria-hidden="true">
         <div className={styles.stars} />
         <div className={styles.orb}>
-          <Image className={styles.moon} src={moon} alt="" loading="eager" fetchPriority="high" unoptimized />
+          <Image
+            className={styles.moon}
+            src={moon}
+            alt=""
+            loading="eager"
+            fetchPriority="high"
+            unoptimized
+          />
           <Orbit />
         </div>
         <div className={styles.horizon} />
       </div>
 
       <div className={styles.intro}>
-        <h1 id="headline">Windows,<br /><span>in orbit.</span></h1>
+        <h1 id="headline">
+          Windows,
+          <br />
+          <span>in orbit.</span>
+        </h1>
         <p>Moon is a free, open-source tiling window manager for Windows 11.</p>
         <div className={styles.actions}>
           <a href="#download" className={"pill " + styles.primary}>
@@ -44,7 +59,9 @@ export default function Hero() {
             Download for Windows
           </a>
           <a href="#navigation" className={styles.try}>
-            <span><Play size={13} strokeWidth={1.6} fill="currentColor" aria-hidden="true" /></span>
+            <span>
+              <Play size={13} strokeWidth={1.6} fill="currentColor" aria-hidden="true" />
+            </span>
             Try the demo
           </a>
         </div>

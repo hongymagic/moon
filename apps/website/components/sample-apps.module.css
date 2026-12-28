@@ -1,6 +1,6 @@
 .title {
   display: flex;
-  gap: .6em;
+  gap: 0.6em;
   align-items: center;
   width: 100%;
   padding-inline: 1em;
@@ -21,13 +21,15 @@
 .chrome {
   margin-left: auto;
   color: #aeaeaf;
-  font-size: .9em;
+  font-size: 0.9em;
+  word-spacing: 0.75em;
 }
 
 .content {
   flex: 1;
   overflow: hidden;
   container-type: size;
+  content-visibility: auto;
   text-align: left;
   background: #131317;
 }
@@ -45,51 +47,52 @@
 }
 
 .note {
-  padding: 9cqi 10cqi;
-  font-size: min(5.1cqi, 7.5cqb);
+  padding: min(9cqi, 7cqb) 10cqi;
+  font-size: min(5.1cqi, 4.2cqb);
   line-height: 1.5;
 }
 
 .note span {
-  font: 500 .72em var(--mono);
-  letter-spacing: .05em;
+  font: 500 0.72em var(--mono);
+  letter-spacing: 0.05em;
   color: #835137;
 }
 
 .note strong {
   display: block;
-  margin-top: .65em;
+  margin-top: 0.65em;
   font-size: 1.6em;
   font-weight: 600;
-  letter-spacing: -.055em;
+  letter-spacing: -0.055em;
   line-height: 1.1;
 }
 
 .note p {
-  margin-block: .8em 1.4em;
+  margin-block: 0.8em 1.4em;
   color: #625951;
 }
 
 .note div {
   display: flex;
   align-items: center;
-  gap: .65em;
-  font-size: .93em;
-  padding: .45em 0;
+  gap: 0.65em;
+  font-size: 0.93em;
+  padding: 0.45em 0;
   border-bottom: 1px solid #d5d0c9;
 }
 
-.note svg, .note div:last-child::before {
+.note svg,
+.note div:last-child::before {
   width: 1.05em;
   height: 1.05em;
-  border-radius: .25em;
+  border-radius: 0.25em;
 }
 
 .note svg {
   background: #bc623b;
   color: white;
   stroke-width: 3;
-  padding: .11em;
+  padding: 0.11em;
 }
 
 .note div:last-child::before {
@@ -105,23 +108,48 @@
   tab-size: 2;
 }
 
-.code span { color: #959597 }
-.code strong { color: var(--peach); font-weight: 500 }
-.code b { color: #b6b4ff; font-weight: 400 }
-.code em { color: #9fd4b2; font-style: normal }
+.code span {
+  color: #959597;
+}
+.code strong {
+  color: var(--peach);
+  font-weight: 500;
+}
+.code b {
+  color: #b6b4ff;
+  font-weight: 400;
+}
+.code em {
+  color: #9fd4b2;
+  font-style: normal;
+}
 
 .content[data-app="code"] .code {
   font-size: min(3.25cqi, 4.42cqb);
 }
 
-@container (aspect-ratio > 2) {
+@container (aspect-ratio > 1.4) {
   .note {
-    padding: 6cqb 5cqi;
+    display: grid;
+    column-gap: 6cqi;
+    grid-template-columns: 3fr 2fr;
+    grid-template-rows: repeat(3, 1fr);
+    grid-auto-flow: column;
+    align-items: center;
+    padding: 7cqb 6cqi;
+    height: 100%;
+    font-size: min(3.3cqi, 6.7cqb);
+  }
+
+  .note strong,
+  .note p {
+    margin: 0;
   }
 }
 
 @media (forced-colors: active) {
-  .title, .note div {
+  .title,
+  .note div {
     border-block-end: 1px solid CanvasText;
   }
 }

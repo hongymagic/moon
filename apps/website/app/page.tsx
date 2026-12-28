@@ -2,7 +2,14 @@ import Hero from "../components/hero";
 import DesktopTour from "../components/desktop-tour";
 import FeatureStory from "../components/feature-story";
 import SiteHeader from "../components/site-header";
-import { Footer, InstallReference, repository, SettingsReference, ShortcutReference, Updates } from "../components/reference-panels";
+import {
+  Footer,
+  InstallReference,
+  repository,
+  SettingsReference,
+  ShortcutReference,
+  Updates,
+} from "../components/reference-panels";
 
 export default function Home() {
   return (

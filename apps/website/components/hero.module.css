@@ -9,7 +9,9 @@
   view-timeline-name: --hero;
 }
 
-.sky, .stars, .sky::after {
+.sky,
+.stars,
+.sky::after {
   position: absolute;
   inset: 0;
   pointer-events: none;
@@ -24,7 +26,7 @@
 .stars {
   background: url(/stars.webp) center / 85rem auto repeat;
   mix-blend-mode: screen;
-  opacity: .76;
+  opacity: 0.76;
 }
 
 .orb {
@@ -49,7 +51,7 @@
   background: radial-gradient(circle closest-side, #d68c4e54 60%, #fb9e521c 68%, transparent 100%);
   mask-image: linear-gradient(135deg, black, transparent 63%);
   z-index: -1;
-  opacity: .7;
+  opacity: 0.7;
 }
 
 .orbit {
@@ -60,8 +62,32 @@
   height: 100%;
 }
 
+.orbit path {
+  animation: trace-orbit 1.25s cubic-bezier(0.32, 0.58, 0.23, 1) both;
+  stroke-dasharray: 2600;
+}
+
+@keyframes trace-orbit {
+  from {
+    stroke-dashoffset: 2600;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
 .satellite {
   filter: drop-shadow(0 0 3px #ffd0a0) drop-shadow(0 0 10px #ff9853);
+  animation: light 0.55s 0.36s ease-out both;
+}
+
+@keyframes light {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
 .horizon {
@@ -72,11 +98,32 @@
   background: url("../public/horizon.webp") center / 100% 100% no-repeat;
   /* Trace the ridge so the moving orbit passes behind solid rock. */
   clip-path: polygon(
-    0 70.7%, 6.6% 67.9%, 13.8% 71.3%, 17.2% 71%, 19.8% 73.3%,
-    25.4% 73.9%, 27% 72.4%, 28.8% 72.4%, 31.2% 70.2%, 37.2% 69%,
-    41.2% 65.9%, 45.6% 66.7%, 48.6% 65.3%, 52.8% 65.9%, 56.6% 61.6%,
-    59.8% 62.1%, 67% 57%, 70.8% 58.7%, 77.8% 53%, 82% 52.7%,
-    91.4% 43%, 96% 43.3%, 98% 45.3%, 100% 45.9%, 100% 100%, 0 100%
+    0 70.7%,
+    6.6% 67.9%,
+    13.8% 71.3%,
+    17.2% 71%,
+    19.8% 73.3%,
+    25.4% 73.9%,
+    27% 72.4%,
+    28.8% 72.4%,
+    31.2% 70.2%,
+    37.2% 69%,
+    41.2% 65.9%,
+    45.6% 66.7%,
+    48.6% 65.3%,
+    52.8% 65.9%,
+    56.6% 61.6%,
+    59.8% 62.1%,
+    67% 57%,
+    70.8% 58.7%,
+    77.8% 53%,
+    82% 52.7%,
+    91.4% 43%,
+    96% 43.3%,
+    98% 45.3%,
+    100% 45.9%,
+    100% 100%,
+    0 100%
   );
 }
 
@@ -96,14 +143,14 @@
 .intro h1 {
   font-size: clamp(5.5rem, min(9.65vw, 15.2svh), 10.25rem);
   font-weight: 600;
-  letter-spacing: -.066em;
-  margin-left: -.043em;
-  line-height: .975;
+  letter-spacing: -0.066em;
+  margin-left: -0.043em;
+  line-height: 0.975;
   text-wrap: initial;
 }
 
 .intro h1 span {
-  padding-right: .08em;
+  padding-right: 0.08em;
   background: linear-gradient(105deg, #ffe6cf 2%, #ffbb8f 48%, #ef9262);
   background-clip: text;
   color: transparent;
@@ -113,13 +160,15 @@
   margin-top: clamp(1.5rem, 2.6vw, 2.5rem);
   color: #c4c2c1;
   font-size: clamp(1.125rem, 1.57vw, 1.5rem);
-  letter-spacing: -.025em;
+  letter-spacing: -0.025em;
   line-height: 1.45;
   max-width: 21em;
   text-wrap: balance;
 }
 
-.actions, .try, .scroll {
+.actions,
+.try,
+.scroll {
   display: flex;
   align-items: center;
 }
@@ -132,7 +181,7 @@
 
 .primary {
   background: var(--peach);
-  gap: .75rem;
+  gap: 0.75rem;
 }
 
 .primary:hover {
@@ -140,10 +189,10 @@
 }
 
 .try {
-  gap: .7rem;
+  gap: 0.7rem;
   min-height: 3.125rem;
   font-weight: 530;
-  letter-spacing: -.02em;
+  letter-spacing: -0.02em;
 }
 
 .try span {
@@ -154,10 +203,13 @@
   height: 2rem;
   border: 1px solid #ffffff85;
   border-radius: 50%;
-  transition: border-color .2s, transform .2s;
+  transition:
+    border-color 0.2s,
+    transform 0.2s;
 }
 
-.try:hover, .scroll:hover {
+.try:hover,
+.scroll:hover {
   color: var(--peach);
 }
 
@@ -170,16 +222,16 @@
   position: absolute;
   left: max(var(--gutter), 50% - 42rem);
   bottom: 3.7%;
-  gap: .7rem;
+  gap: 0.7rem;
   min-height: 44px;
   color: #f1eeea;
   text-shadow: 0 1px 8px #050505;
-  font-size: .875rem;
-  letter-spacing: -.012em;
+  font-size: 0.875rem;
+  letter-spacing: -0.012em;
 }
 
 .scroll svg {
-  transition: transform .3s;
+  transition: transform 0.3s;
 }
 
 .scroll:hover svg {
@@ -188,50 +240,101 @@
 
 @supports (animation-timeline: view()) {
   @media (prefers-reduced-motion: no-preference) {
-    .stars, .orb, .orbit, .intro, .scroll {
+    .stars,
+    .orb,
+    .orbit,
+    .intro,
+    .scroll {
       animation: drift linear both;
       animation-timeline: --hero;
       animation-range: exit 0% exit 100%;
     }
 
-    .stars { --distance: 54% }
-    .orb { --distance: 35%; --zoom: 1.24 }
-    .orbit { animation-name: arc }
-    .intro { --distance: 16%; animation-name: recede; animation-range-end: exit 76% }
-    .scroll { animation-name: recede; animation-range-end: exit 18% }
+    .stars {
+      --distance: 54%;
+    }
+    .orb {
+      --distance: 35%;
+      --zoom: 1.24;
+    }
+    .orbit {
+      animation-name: arc;
+    }
+    .intro {
+      --distance: 16%;
+      animation-name: recede;
+      animation-range-end: exit 76%;
+    }
+    .scroll {
+      animation-name: recede;
+      animation-range-end: exit 18%;
+    }
 
     @keyframes drift {
-      to { transform: translateY(var(--distance)) scale(var(--zoom, 1)) }
+      to {
+        transform: translateY(var(--distance)) scale(var(--zoom, 1));
+      }
     }
 
     @keyframes arc {
-      to { transform: rotate(-24deg) }
+      to {
+        transform: rotate(-24deg);
+      }
     }
 
     @keyframes recede {
-      to { transform: translateY(var(--distance, 0)); opacity: 0 }
+      to {
+        transform: translateY(var(--distance, 0));
+        opacity: 0;
+      }
     }
   }
 }
 
 @media (48rem < width <= 66rem) {
-  .intro h1 { font-size: clamp(4rem, 9.7vw, 6.25rem) }
-  .intro p { max-width: 44% }
-  .actions { font-size: .9rem; gap: 1rem }
-  .primary { padding-inline: 1.05rem }
-  .orb { left: 77%; width: 51vw }
+  .intro h1 {
+    font-size: clamp(4rem, 9.7vw, 6.25rem);
+  }
+  .intro p {
+    max-width: 44%;
+  }
+  .actions {
+    font-size: 0.9rem;
+    gap: 1rem;
+  }
+  .primary {
+    padding-inline: 1.05rem;
+  }
+  .orb {
+    left: 77%;
+    width: 51vw;
+  }
 }
 
 @media (48rem < width <= 56rem) {
-  .actions { flex-direction: column; align-items: start; gap: .5rem }
-  .try { padding-left: .5rem }
+  .actions {
+    flex-direction: column;
+    align-items: start;
+    gap: 0.5rem;
+  }
+  .try {
+    padding-left: 0.5rem;
+  }
 }
 
 @media (min-width: 48.0625rem) and (max-height: 44rem) {
-  .hero { min-height: max(37rem, 100svh) }
-  .intro { padding-block: calc(var(--header) + 1.5rem) max(9rem, 22svh) }
-  .orb { width: min(48vw, 72svh) }
-  .scroll { bottom: 1% }
+  .hero {
+    min-height: max(37rem, 100svh);
+  }
+  .intro {
+    padding-block: calc(var(--header) + 1.5rem) max(9rem, 22svh);
+  }
+  .orb {
+    width: min(48vw, 72svh);
+  }
+  .scroll {
+    bottom: 1%;
+  }
 }
 
 @media (max-width: 48rem) {
@@ -244,7 +347,8 @@
 
   .intro {
     text-align: center;
-    padding-block: calc(var(--header) + clamp(1.5rem, 5svh, 4rem)) calc(var(--diameter) + var(--clearance) + 1.25rem);
+    padding-block: calc(var(--header) + clamp(1.5rem, 5svh, 4rem))
+      calc(var(--diameter) + var(--clearance) + 1.25rem);
   }
 
   .intro h1 {
@@ -260,21 +364,32 @@
   .actions {
     margin-top: 1.5rem;
     justify-content: center;
-    gap: .9rem;
-    font-size: .875rem;
+    flex-wrap: nowrap;
+    white-space: nowrap;
+    gap: 0.9rem;
+    font-size: 0.875rem;
   }
 
   .primary {
-    padding: .75rem 1rem;
+    padding: 0.75rem 1rem;
     min-height: 3rem;
-    gap: .5rem;
+    gap: 0.5rem;
   }
 
-  .primary svg { width: 1rem }
+  .primary svg {
+    width: 1rem;
+  }
 
-  .try { gap: .45rem }
-  .try span { width: 1.6rem; height: 1.6rem }
-  .try svg { width: .6rem }
+  .try {
+    gap: 0.45rem;
+  }
+  .try span {
+    width: 1.6rem;
+    height: 1.6rem;
+  }
+  .try svg {
+    width: 0.6rem;
+  }
   .orb {
     top: auto;
     bottom: var(--clearance);
@@ -297,24 +412,33 @@
   .scroll {
     left: 50%;
     translate: -50% 0;
-    bottom: .65rem;
+    bottom: 0.65rem;
     white-space: nowrap;
-    font-size: .8rem;
+    font-size: 0.8rem;
   }
 }
 
-@media (max-width: 24.5rem) {
-  .actions { gap: .65rem }
-  .primary { padding-inline: .8rem }
+@media (max-width: 27rem) {
+  /* Reserve enough space for the wider fallback font during loading. */
+  .actions {
+    margin-inline: -1rem;
+    gap: 0.8rem;
+    font-size: clamp(0.825rem, 3.5vw, 0.875rem);
+  }
+  .primary {
+    padding-inline: 0.8rem;
+  }
 }
 
 @media (max-width: 23rem) {
   .actions {
     flex-direction: column;
-    gap: .35rem;
+    gap: 0.35rem;
   }
 
-  .try { min-height: 2.75rem }
+  .try {
+    min-height: 2.75rem;
+  }
 }
 
 @media (forced-colors: active) {

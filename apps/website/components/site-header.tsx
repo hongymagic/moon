@@ -13,7 +13,11 @@ const links = [
 function Links({ repository }: { repository: string }) {
   return (
     <>
-      {links.map(([name, href]) => <a key={name} href={href}>{name}</a>)}
+      {links.map(([name, href]) => (
+        <a key={name} href={href}>
+          {name}
+        </a>
+      ))}
       <a href={repository} className={styles.source}>
         GitHub <ArrowUpRight size={15} aria-hidden="true" />
       </a>
@@ -24,7 +28,9 @@ function Links({ repository }: { repository: string }) {
 export default function SiteHeader({ repository }: { repository: string }) {
   return (
     <header className={styles.header}>
-      <a className={styles.skip} href="#main">Skip to content</a>
+      <a className={styles.skip} href="#main">
+        Skip to content
+      </a>
       <div className={styles.bar}>
         <a className={styles.brand} href="#top" aria-label="Moon home">
           <img src="/icon.svg" alt="" width="38" height="38" />
@@ -34,8 +40,15 @@ export default function SiteHeader({ repository }: { repository: string }) {
           <Links repository={repository} />
         </nav>
         <div className={styles.end}>
-          <a className={styles.download} href="#download">Download</a>
-          <button type="button" aria-label="Open navigation" className={styles.toggle} popoverTarget="menu">
+          <a className={styles.download} href="#download">
+            Download
+          </a>
+          <button
+            type="button"
+            aria-label="Open navigation"
+            className={styles.toggle}
+            popoverTarget="menu"
+          >
             <Menu aria-hidden="true" />
           </button>
         </div>
@@ -50,7 +63,13 @@ export default function SiteHeader({ repository }: { repository: string }) {
             }
           }}
         >
-          <button className={styles.close} type="button" popoverTarget="menu" popoverTargetAction="hide" aria-label="Close navigation">
+          <button
+            className={styles.close}
+            type="button"
+            popoverTarget="menu"
+            popoverTargetAction="hide"
+            aria-label="Close navigation"
+          >
             <X aria-hidden="true" size={19} />
           </button>
           <Links repository={repository} />
