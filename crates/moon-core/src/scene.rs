@@ -2,7 +2,7 @@
 use crate::{
     command::workspace_command,
     geometry::Rect,
-    ids::{MonitorId, WindowId},
+    ids::{MonitorId, WindowId, WorkspaceId},
     world::World,
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,10 @@ pub struct BarScene {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BarItem {
     pub rect: Rect,
+    /// A button in the workspace strip. Other widgets can run workspace
+    /// commands too, but must never become part of the moving highlight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceId>,
     #[serde(default)]
     pub label: String,
     #[serde(default)]
@@ -198,6 +202,7 @@ pub fn derive_with_bar_bounds<E>(
                     .clamp(34.0 * scale, widget.max_width.max(34) as f32 * scale);
                     items.push(BarItem {
                         rect: Rect::default(),
+                        workspace: Some(ws.id),
                         label: format!(
                             "Workspace {}{}",
                             ws.name,
@@ -257,6 +262,7 @@ pub fn derive_with_bar_bounds<E>(
             if let Some(icon) = &widget.icon {
                 items.push(BarItem {
                     rect: Rect::default(),
+                    workspace: None,
                     label: label.clone(),
                     selected: false,
                     center_content: false,
@@ -270,6 +276,7 @@ pub fn derive_with_bar_bounds<E>(
             }
             items.push(BarItem {
                 rect: Rect::default(),
+                workspace: None,
                 label,
                 selected: false,
                 center_content: false,
@@ -300,6 +307,7 @@ pub fn derive_with_bar_bounds<E>(
             }
             items.push(BarItem {
                 rect,
+                workspace: None,
                 label: format!("Moon: {error}. Click to reload configuration."),
                 selected: false,
                 center_content: false,
@@ -726,6 +734,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn each_monitor_selects_its_own_button_and_excludes_shortcut_widgets() {
+        let mut config = Config::load(
+            r#"
+            [bar]
+            widgets = [
+                { id = 'jump', format = 'Jump', click = 'workspace 10' },
+                { id = 'workspaces', format = '' }
+            ]
+            "#,
+        )
+        .unwrap();
+        config.workspaces[1].monitor = Some("second".into());
+        config.workspaces[9].monitor = Some("first".into());
+        let monitor = |id, name: &str, x, scale| {
+            let bounds = Rect::new(x, 0, 1920, 1080);
+            Monitor { id: MonitorId(id), name: name.into(), bounds, work_area: bounds, scale }
+        };
+        let world =
+            World::new(config, vec![monitor(1, "first", 0, 1.0), monitor(2, "second", -1920, 1.5)])
+                .unwrap();
+        let before = derive(&world, &BTreeMap::new(), None);
+        let switched = reduce(&world, Event::Command("workspace 10".parse().unwrap())).unwrap();
+        let after = derive(&switched.world, &BTreeMap::new(), None);
+        assert_eq!(before.bars[1], after.bars[1]);
+        for (bar, id) in after.bars.iter().zip([WorkspaceId(9), WorkspaceId(1)]) {
+            let shortcut = &bar.items[0];
+            assert_eq!(shortcut.command.as_deref(), Some("workspace 10"));
+            assert_eq!(shortcut.workspace, None);
+            let mut selected = bar.items.iter().filter(|item| item.selected);
+            assert_eq!(selected.next().unwrap().workspace, Some(id));
+            assert!(selected.next().is_none());
+        }
+    }
     #[test]
     fn a_multiword_workspace_button_uses_the_same_command_as_the_reducer() {
         let config = Config::load("workspaces=[{name='1'},{name='Web Browsing'}]").unwrap();

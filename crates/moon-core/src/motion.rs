@@ -1,6 +1,8 @@
 //! Bounded workspace presentation; native layout and focus do not wait for motion.
 use crate::ids::WorkspaceId;
 
+pub mod indicator;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Page {
     pub workspace: WorkspaceId,

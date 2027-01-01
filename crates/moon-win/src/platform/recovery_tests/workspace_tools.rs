@@ -302,6 +302,27 @@ fn shortcut_windows_float_across_workspaces_without_moving_peers_or_taking_focus
 }
 
 #[test]
+fn workspace_indicator_tracks_switches_without_changing_tiles_or_focus() -> Result<()> {
+    on_private_desktop(|f| {
+        let [a, b, c] = f.ids;
+        for id in f.ids {
+            f.add(id)?;
+        }
+        f.command("move-to-workspace 10")?;
+        let frames = (window_rect(a)?, window_rect(b)?);
+        f.world.config.borders.enabled = false;
+        crate::surfaces::check_workspace_indicator(&f.world.clone(), |command| {
+            f.command(command)?;
+            Ok(f.world.clone())
+        })?;
+        assert_eq!((window_rect(a)?, window_rect(b)?), frames);
+        assert!(!visible_on_screen(c, &f.world.monitors));
+        assert_eq!(window_rect(f.peer)?, f.peer_frame);
+        Ok(())
+    })
+}
+
+#[test]
 fn workspace_hover_is_nonactivating_and_does_not_reveal_hidden_windows() -> Result<()> {
     on_private_desktop(|f| {
         let [a, b, _] = f.ids;

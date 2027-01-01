@@ -5,12 +5,16 @@ mod launch_previews;
 mod panel;
 mod preview_window;
 mod shortcuts;
+mod workspace_indicator;
 mod workspace_preview;
 pub use drop_preview::DropPreview;
 pub(crate) use launch_previews::LaunchPreviews;
 use preview_window::PreviewWindow;
 #[cfg(test)]
 pub(crate) use shortcuts::tests::check_shortcut_windows;
+use workspace_indicator::WorkspaceIndicator;
+#[cfg(test)]
+pub(crate) use workspace_indicator::tests::check_workspace_indicator;
 use workspace_preview::WorkspacePreview;
 #[cfg(test)]
 pub(crate) use workspace_preview::check_workspace_hover;
@@ -119,6 +123,7 @@ pub struct RendererDiagnostics {
     surface_factories_created: u64,
     device_recreation_attempts: u64,
     bar_canvases_created: u64,
+    indicator_fallbacks: u64,
     border_canvases_created: u64,
     border_atlases_created: u64,
     text_formats_created: u64,
@@ -126,6 +131,7 @@ pub struct RendererDiagnostics {
     text_layouts_retained: usize,
     gradient_brushes_created: u64,
     bar: SurfaceDrawDiagnostics,
+    indicator: SurfaceDrawDiagnostics,
     border: SurfaceDrawDiagnostics,
     feedback: SurfaceDrawDiagnostics,
     shortcut: SurfaceDrawDiagnostics,
@@ -134,6 +140,7 @@ pub struct RendererDiagnostics {
 #[derive(Clone, Copy)]
 enum DrawKind {
     Bar,
+    Indicator,
     Border,
     Feedback,
     Shortcut,
@@ -143,6 +150,7 @@ impl RendererDiagnostics {
     fn draw(&mut self, kind: DrawKind) -> &mut SurfaceDrawDiagnostics {
         match kind {
             DrawKind::Bar => &mut self.bar,
+            DrawKind::Indicator => &mut self.indicator,
             DrawKind::Border => &mut self.border,
             DrawKind::Feedback => &mut self.feedback,
             DrawKind::Shortcut => &mut self.shortcut,
@@ -728,6 +736,20 @@ struct Feedback {
     color: String,
     rect: Option<Rect>,
 }
+
+fn round_clip(clip: &IDCompositionRectangleClip, rx: f32, ry: f32) -> Result<()> {
+    unsafe {
+        clip.SetTopLeftRadiusX2(rx)?;
+        clip.SetTopRightRadiusX2(rx)?;
+        clip.SetBottomLeftRadiusX2(rx)?;
+        clip.SetBottomRightRadiusX2(rx)?;
+        clip.SetTopLeftRadiusY2(ry)?;
+        clip.SetTopRightRadiusY2(ry)?;
+        clip.SetBottomLeftRadiusY2(ry)?;
+        clip.SetBottomRightRadiusY2(ry)
+    }
+}
+
 impl Feedback {
     fn new(graphics: &Graphics, parent: &IDCompositionVisual) -> Result<Self> {
         unsafe {
@@ -786,14 +808,7 @@ impl Feedback {
                 let radius = bounds.height as f32 * (5.0 / 28.0);
                 let rx = radius / bounds.width as f32;
                 let ry = radius / bounds.height as f32;
-                self.clip.SetTopLeftRadiusX2(rx)?;
-                self.clip.SetTopRightRadiusX2(rx)?;
-                self.clip.SetBottomLeftRadiusX2(rx)?;
-                self.clip.SetBottomRightRadiusX2(rx)?;
-                self.clip.SetTopLeftRadiusY2(ry)?;
-                self.clip.SetTopRightRadiusY2(ry)?;
-                self.clip.SetBottomLeftRadiusY2(ry)?;
-                self.clip.SetBottomRightRadiusY2(ry)?;
+                round_clip(&self.clip, rx, ry)?;
                 self.visual.SetTransform2(&Matrix3x2 {
                     m11: bounds.width as f32,
                     m12: 0.0,
@@ -1073,6 +1088,32 @@ fn draw_bar_text(
     Ok(())
 }
 
+fn text_bounds(bounds: Rect, scale: f32) -> Rect {
+    let inset = ((7.0 * scale).round() as i32).min((bounds.width - 1) / 2);
+    bounds.inset(moon_core::geometry::Edges { left: inset, right: inset, top: 0, bottom: 0 })
+}
+
+fn draw_underline(
+    context: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    bounds: Rect,
+    scale: f32,
+) {
+    let width = (10.0 * scale).min(bounds.width as f32);
+    let left = bounds.x as f32 + (bounds.width as f32 - width) / 2.0;
+    let bottom = bounds.bottom() as f32 - 2.0 * scale;
+    unsafe {
+        context.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left, top: bottom - scale, right: left + width, bottom },
+                radiusX: scale / 2.0,
+                radiusY: scale / 2.0,
+            },
+            brush,
+        );
+    }
+}
+
 struct BorderBrush {
     colors: [String; 2],
     brush: ID2D1LinearGradientBrush,
@@ -1127,6 +1168,7 @@ struct Canvas {
     visible: bool,
     reservation: Option<(windows::Win32::Foundation::RECT, windows::Win32::Foundation::RECT)>,
     feedback: Option<Feedback>,
+    indicator: Option<Box<WorkspaceIndicator>>,
     entrance: Option<IDCompositionEffectGroup>,
     tooltip: Option<Tooltips>,
 }
@@ -1323,6 +1365,7 @@ impl Canvas {
                 visible: false,
                 reservation: None,
                 feedback,
+                indicator: None,
                 entrance,
                 tooltip,
             })
@@ -1338,6 +1381,7 @@ impl Canvas {
                 self.rect
             };
             if self.visible && !visible {
+                self.clear_indicator()?;
                 if let Some(tooltip) = &mut self.tooltip {
                     tooltip.update(&[]);
                 }
@@ -1490,6 +1534,7 @@ impl Canvas {
         bar: &BarScene,
         preferences: &Preferences,
         workspace_previews: bool,
+        animate_from: Option<&BarScene>,
     ) -> Result<()> {
         unsafe {
             if self.surface.is_none() {
@@ -1502,6 +1547,8 @@ impl Canvas {
                 self.visual.SetContent(&surface)?;
                 self.surface = Some(surface);
             }
+            let scale = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
+            let inactive = self.update_indicator(graphics, bar, animate_from, scale)?;
             let drawing = Drawing::begin(
                 graphics,
                 self.surface.as_ref().expect("bar surface"),
@@ -1524,7 +1571,6 @@ impl Canvas {
                     .collect();
                 data.hovered
             };
-            let scale = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
             for (index, item) in bar.items.iter().enumerate() {
                 let bounds = item.rect.translated(-bar.rect.x, -bar.rect.y);
                 if bounds.is_empty() {
@@ -1534,10 +1580,15 @@ impl Canvas {
                 let highlighted = preferences.contrast
                     && item.command.is_some()
                     && hovered.is_some_and(|hover| hover.intersects(&bounds));
-                let background = if highlighted {
-                    Some(&preferences.highlight)
+                let (foreground, background) = if highlighted {
+                    (preferences.highlight_text.as_str(), Some(preferences.highlight.as_str()))
+                } else if item.selected
+                    && let Some(background) = inactive
+                {
+                    // Paint a stationary, unselected row beneath the moving clip.
+                    (item.background.as_deref().unwrap_or(&item.foreground), Some(background))
                 } else {
-                    item.background.as_ref()
+                    (item.foreground.as_str(), item.background.as_deref())
                 };
                 if let Some(background) = background {
                     let brush =
@@ -1552,40 +1603,19 @@ impl Canvas {
                         &brush,
                     );
                 }
-                let inset = ((7.0 * scale).round() as i32).min((bounds.width - 1) / 2);
                 self.text(
                     graphics,
                     index,
                     item,
-                    bounds.inset(moon_core::geometry::Edges {
-                        left: inset,
-                        right: inset,
-                        top: 0,
-                        bottom: 0,
-                    }),
+                    text_bounds(bounds, scale),
                     &bar.font,
-                    if highlighted { &preferences.highlight_text } else { &item.foreground },
+                    foreground,
                 )?;
-                if item.selected {
+                if item.selected && inactive.is_none() {
                     let brush = self
                         .context
                         .CreateSolidColorBrush(&parse_color(&item.foreground, 1.0), None)?;
-                    let width = 10.0 * scale;
-                    let left = bounds.x as f32 + (bounds.width as f32 - width) / 2.0;
-                    let bottom = bounds.bottom() as f32 - 2.0 * scale;
-                    self.context.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left,
-                                top: bottom - scale,
-                                right: left + width,
-                                bottom,
-                            },
-                            radiusX: scale / 2.0,
-                            radiusY: scale / 2.0,
-                        },
-                        &brush,
-                    );
+                    draw_underline(&self.context, &brush, bounds, scale);
                 }
             }
             drawing.finish()?;
@@ -1911,6 +1941,12 @@ impl Surfaces {
     pub fn surface_pixel_bytes(&self) -> u64 {
         let pixels = |rect: Rect| rect.width.max(0) as u64 * rect.height.max(0) as u64;
         let bars: u64 = self.bars.values().map(|canvas| pixels(canvas.rect)).sum();
+        let indicators: u64 = self
+            .bars
+            .values()
+            .filter_map(|canvas| canvas.indicator.as_ref())
+            .map(|indicator| pixels(indicator.atlas))
+            .sum();
         let borders: u64 = self
             .borders
             .values()
@@ -1918,7 +1954,13 @@ impl Surfaces {
             .map(|(capacity, _)| pixels(*capacity))
             .sum();
         let feedback = self.bars.values().filter(|canvas| canvas.feedback.is_some()).count() as u64;
-        (bars + borders + feedback + self.shortcuts.pixels() + self.workspace_preview.pixels()) * 4
+        (bars
+            + indicators
+            + borders
+            + feedback
+            + self.shortcuts.pixels()
+            + self.workspace_preview.pixels())
+            * 4
     }
     pub fn backend(&self) -> &'static str {
         self.graphics.backend
@@ -2136,11 +2178,18 @@ impl Surfaces {
         }
         self.borders.retain(|id, _| visible_borders.contains(id));
         let previews = world.config.bar.workspace_previews && !world.paused;
+        let animate = world.config.workspace_animation
+            && self.preferences.animations
+            && !self.preferences.contrast
+            && !world.paused;
+        let cancel_indicator = |canvas: &Canvas| !animate && canvas.indicator.is_some();
         let changed = !redraw_borders.is_empty()
             || self.previous.as_ref() != Some(&scene)
             || self.bars.values().any(|canvas| {
                 let data = canvas.data.borrow();
-                data.interaction_dirty || (canvas.visible && data.workspace_previews != previews)
+                data.interaction_dirty
+                    || cancel_indicator(canvas)
+                    || (canvas.visible && data.workspace_previews != previews)
             });
         if changed {
             let mut counters = self.graphics.diagnostics.borrow_mut();
@@ -2159,16 +2208,25 @@ impl Surfaces {
             let Some(canvas) = self.bars.get_mut(&bar.monitor) else { continue };
             canvas.text_layouts.prepare(bar.items.len(), bar.visible);
             let interaction_dirty = canvas.data.borrow().interaction_dirty;
-            let same = self
+            let previous = self
                 .previous
                 .as_ref()
-                .and_then(|previous| previous.bars.iter().find(|old| old.monitor == bar.monitor))
-                .is_some_and(|old| old == bar);
+                .and_then(|previous| previous.bars.iter().find(|old| old.monitor == bar.monitor));
+            let same = previous == Some(bar);
             let previews_changed = canvas.data.borrow().workspace_previews != previews;
-            if (!same || previews_changed || (self.preferences.contrast && interaction_dirty))
+            if (!same
+                || previews_changed
+                || cancel_indicator(canvas)
+                || (self.preferences.contrast && interaction_dirty))
                 && bar.visible
             {
-                canvas.draw_bar(&self.graphics, bar, &self.preferences, previews)?;
+                canvas.draw_bar(
+                    &self.graphics,
+                    bar,
+                    &self.preferences,
+                    previews,
+                    previous.filter(|_| animate),
+                )?;
             }
             if bar.visible && (!same || interaction_dirty) {
                 let (hovered, pressed) = {
@@ -2999,6 +3057,7 @@ mod tests {
     #[test]
     fn adjacent_icon_and_text_share_an_action_without_merging_other_controls() {
         let item = |x, width, label: &str| moon_core::scene::BarItem {
+            workspace: None,
             rect: Rect::new(x, -194, width, 28),
             label: label.into(),
             selected: false,

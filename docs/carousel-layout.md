@@ -11,6 +11,23 @@ or turn off workspace animation in Moon Settings for immediate switches. Windows
 reduced-motion and high-contrast preferences also disable animated presentation.
 There is no separate window-per-page layout.
 
+The top bar's highlight and underline slide across the actual workspace buttons
+on the switching monitor. A jump from 10 to 1 travels left across the whole row.
+The highlight changes between the two workspace colors and bounces once.
+The spring runs for 190–240 ms depending on distance. A new selection redirects
+it from its current position. The buttons stay clickable throughout. The
+highlight follows the same motion settings as the windows and switches
+instantly while Moon is paused.
+
+Run `cargo test --locked -p moon-core motion::indicator` to check the spring
+and interruptions. On Windows, `cargo test --locked -p moon-win --lib workspace_indicator -- --test-threads=1`
+checks the rendered labels, repeated switches, layout changes and a private
+desktop round trip. To check the visible motion, switch from 10 to 1 and
+reverse before it lands. Look for one moving highlight, stationary labels
+and a single underline centered on the last selection.
+
+## Window motion
+
 A workspace change during motion continues from the currently displayed positions.
 Reversing direction returns to an already visible workspace without first snapping
 to the previous destination. Only the visible pages and one incoming page are
