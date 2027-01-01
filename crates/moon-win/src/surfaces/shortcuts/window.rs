@@ -161,10 +161,7 @@ impl Drop for ToolWindow {
 
 pub(super) struct Popup {
     window: ToolWindow,
-    _target: IDCompositionTarget,
-    visual: IDCompositionVisual,
-    opacity: IDCompositionEffectGroup,
-    surface: Option<IDCompositionSurface>,
+    panel: panel::Panel,
     pub rect: Rect,
 }
 
@@ -213,19 +210,7 @@ impl Popup {
             if !guide {
                 SetLayeredWindowAttributes(hwnd, Default::default(), 255, LWA_ALPHA)?;
             }
-            let target = graphics.composition.CreateTargetForHwnd(hwnd, true)?;
-            let visual = graphics.composition.CreateVisual()?;
-            let opacity = graphics.composition.CreateEffectGroup()?;
-            visual.SetEffect(&opacity)?;
-            target.SetRoot(&visual)?;
-            Ok(Self {
-                window,
-                _target: target,
-                visual,
-                opacity,
-                surface: None,
-                rect: Rect::default(),
-            })
+            Ok(Self { window, panel: panel::Panel::new(graphics, hwnd)?, rect: Rect::default() })
         }
     }
 
@@ -237,29 +222,11 @@ impl Popup {
         &mut self,
         graphics: &Graphics,
         rect: Rect,
-        draw: impl FnOnce(&Self) -> Result<()>,
+        draw: impl FnOnce(Option<&Input>) -> Result<()>,
     ) -> Result<()> {
         unsafe {
-            if self.rect.width != rect.width || self.rect.height != rect.height {
-                let surface = graphics.border_surfaces.CreateSurface(
-                    rect.width as u32,
-                    rect.height as u32,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_ALPHA_MODE_PREMULTIPLIED,
-                )?;
-                self.visual.SetContent(&surface)?;
-                self.surface = Some(surface);
-            }
-            let region = Rect::new(0, 0, rect.width, rect.height);
-            let drawing = Drawing::begin(
-                graphics,
-                self.surface.as_ref().expect("non-empty popup"),
-                region,
-                DrawKind::Shortcut,
-            )?;
-            graphics.context.Clear(None);
-            draw(self)?;
-            drawing.finish()?;
+            self.panel
+                .draw(graphics, rect, DrawKind::Shortcut, || draw(self.window.input.as_deref()))?;
             graphics.composition.Commit()?;
             let mut counters = graphics.diagnostics.borrow_mut();
             counters.commits = counters.commits.saturating_add(1);
@@ -290,7 +257,7 @@ impl Popup {
     pub fn fade(&self, graphics: &Graphics, animate: bool) -> Result<()> {
         unsafe {
             if !animate {
-                return self.opacity.SetOpacity2(1.0);
+                return self.panel.opacity.SetOpacity2(1.0);
             }
             // Hold still for the recording, then ease from opaque to clear.
             // Replacing this animation restarts the hold on a repeated chord.
@@ -299,7 +266,7 @@ impl Popup {
             animation.AddCubic(0.0, 1., 0., 0., 0.)?;
             animation.AddCubic(HOLD.as_secs_f64(), 1., 0., -3. / (t * t), 2. / (t * t * t))?;
             animation.End((HOLD + FADE).as_secs_f64(), 0.)?;
-            self.opacity.SetOpacity(&animation)
+            self.panel.opacity.SetOpacity(&animation)
         }
     }
 

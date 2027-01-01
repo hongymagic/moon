@@ -2,6 +2,7 @@
 //! A shared D3D/D2D device serves every monitor; unchanged scenes are never redrawn.
 mod drop_preview;
 mod launch_previews;
+mod panel;
 mod preview_window;
 mod shortcuts;
 mod workspace_preview;
@@ -128,6 +129,7 @@ pub struct RendererDiagnostics {
     border: SurfaceDrawDiagnostics,
     feedback: SurfaceDrawDiagnostics,
     shortcut: SurfaceDrawDiagnostics,
+    workspace_preview: SurfaceDrawDiagnostics,
 }
 #[derive(Clone, Copy)]
 enum DrawKind {
@@ -135,6 +137,7 @@ enum DrawKind {
     Border,
     Feedback,
     Shortcut,
+    WorkspacePreview,
 }
 impl RendererDiagnostics {
     fn draw(&mut self, kind: DrawKind) -> &mut SurfaceDrawDiagnostics {
@@ -143,6 +146,7 @@ impl RendererDiagnostics {
             DrawKind::Border => &mut self.border,
             DrawKind::Feedback => &mut self.feedback,
             DrawKind::Shortcut => &mut self.shortcut,
+            DrawKind::WorkspacePreview => &mut self.workspace_preview,
         }
     }
 }
@@ -403,7 +407,7 @@ enum PreviewHover {
     #[default]
     Idle,
     Waiting,
-    Ready,
+    Ready(Rect),
 }
 
 #[derive(Default)]
@@ -589,25 +593,7 @@ unsafe extern "system" fn window_proc(
                 }
                 WM_MOUSEMOVE if is_appbar => {
                     let point = mouse_point(lparam);
-                    let track_hover = {
-                        let mut data = state.borrow_mut();
-                        let hovered = data
-                            .hit_regions
-                            .iter()
-                            .find(|(rect, _)| rect.contains(point))
-                            .map(|(rect, _)| *rect);
-                        let changed = hovered != data.hovered;
-                        if changed {
-                            data.hovered = hovered;
-                            data.preview = if data.hovered_workspace().is_some() {
-                                PreviewHover::Waiting
-                            } else {
-                                PreviewHover::Idle
-                            };
-                            data.interaction_dirty = true;
-                        }
-                        changed && data.preview == PreviewHover::Waiting
-                    };
+                    let track_hover = state.borrow_mut().pointer_moved(point);
                     let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: if track_hover { TME_HOVER | TME_LEAVE } else { TME_LEAVE },
@@ -616,15 +602,7 @@ unsafe extern "system" fn window_proc(
                     });
                 }
                 WM_MOUSEHOVER if is_appbar => {
-                    let mut data = state.borrow_mut();
-                    // A queued hover can outlive a click, a settings change or a bar hide.
-                    if data.preview == PreviewHover::Waiting
-                        && data
-                            .hovered_workspace()
-                            .is_some_and(|(rect, _)| rect.contains(mouse_point(lparam)))
-                    {
-                        data.preview = PreviewHover::Ready;
-                    }
+                    state.borrow_mut().complete_hover(mouse_point(lparam));
                 }
                 WM_MOUSELEAVE if is_appbar => {
                     let mut data = state.borrow_mut();
@@ -1940,7 +1918,7 @@ impl Surfaces {
             .map(|(capacity, _)| pixels(*capacity))
             .sum();
         let feedback = self.bars.values().filter(|canvas| canvas.feedback.is_some()).count() as u64;
-        (bars + borders + feedback + self.shortcuts.pixels()) * 4
+        (bars + borders + feedback + self.shortcuts.pixels() + self.workspace_preview.pixels()) * 4
     }
     pub fn backend(&self) -> &'static str {
         self.graphics.backend
@@ -1987,6 +1965,7 @@ impl Surfaces {
             let preferences = Preferences::read();
             if preferences != self.preferences {
                 self.shortcuts.suspend();
+                self.workspace_preview = WorkspacePreview::default();
                 self.preferences = preferences;
             }
             self._tray.data.borrow_mut().preferences_dirty = false;
@@ -2222,18 +2201,24 @@ impl Surfaces {
                 }
             }
             if bar.visible && preview.is_none() {
-                preview = canvas.data.borrow().preview_request(world, bar.monitor, canvas.rect);
+                preview = canvas.data.borrow().preview_request(
+                    world,
+                    bar.monitor,
+                    canvas.rect,
+                    values.get("system.theme").map(String::as_str),
+                );
             }
             canvas.data.borrow_mut().interaction_dirty = false;
         }
-        self.workspace_preview.update(world, preview);
+        let preview_changed =
+            self.workspace_preview.update(world, preview, &self.graphics, &self.preferences);
         for border in redraw_borders {
             self.borders
                 .get_mut(&border.window)
                 .expect("positioned border")
                 .draw_border(&self.graphics, border)?;
         }
-        if changed {
+        if changed || preview_changed {
             unsafe {
                 self.graphics.composition.Commit()?;
                 {

@@ -172,8 +172,11 @@ have no live thumbnail. Showing a window on a different workspace leaves
 the app's remembered destination intact. Restore minimized windows before
 using these actions. Games, fullscreen windows and app dialogs are excluded.
 
-The bar's miniature workspace map uses layout geometry without capturing
-window contents. Set `workspace-previews = false` in `[bar]` to disable it.
+Hover over a workspace button to see its layout. Once the preview opens,
+move along the row to compare workspaces. The outline marks the focused
+window. Tiles show app icons or initials and, when space allows, app names.
+The preview uses the planned layout and omits window contents, titles and
+file paths. Set `workspace-previews = false` in `[bar]` to disable it.
 
 ### Apps on switch
 

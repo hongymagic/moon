@@ -1,19 +1,18 @@
-//! A schematic from the committed plan. No captures, titles, paths, or cross-process messages.
+//! Show the committed layout without captures, window titles, paths or messages to other apps.
+mod paint;
+#[cfg(test)]
+mod tests;
+
 use super::*;
-use moon_core::{command::Command, geometry::Size, ids::WorkspaceId};
-use windows::{
-    Win32::{
-        Foundation::{COLORREF, POINT, RECT, SIZE},
-        Graphics::Gdi::{
-            BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-            CreateFontIndirectW, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-            DeleteDC, DrawTextW, FillRect, FrameRect, GetSysColorBrush, HDC, SelectObject,
-            SetBkMode, SetTextColor, TRANSPARENT,
-        },
-        UI::HiDpi::SystemParametersInfoForDpi,
-    },
-    core::{Error, Owned},
+use moon_core::{
+    command::Command,
+    geometry::Size,
+    ids::WorkspaceId,
+    world::{Monitor, Placement},
 };
+use panel::Panel;
+#[cfg(test)]
+pub(crate) use tests::check_workspace_hover;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Request {
@@ -21,18 +20,70 @@ pub(super) struct Request {
     workspace: WorkspaceId,
     anchor: Rect,
     revision: u64,
+    system_light: bool,
 }
 
 impl WindowData {
-    pub(super) fn hovered_workspace(&self) -> Option<(Rect, &str)> {
+    fn workspace_command(&self, button: Rect) -> Option<&str> {
         if !self.workspace_previews || self.pressed.is_some() {
             return None;
         }
-        let hovered = self.hovered?;
         self.hit_regions
             .iter()
-            .find(|(rect, command)| *rect == hovered && command.starts_with("workspace "))
-            .map(|(_, command)| (hovered, command.as_str()))
+            .find(|(rect, command)| *rect == button && command.starts_with("workspace "))
+            .map(|(_, command)| command.as_str())
+    }
+
+    // Keep the previous map across the narrow gutter between workspace buttons.
+    // The gap itself must never act as a button, including for clicks or cursor feedback.
+    fn workspace_gap(&self, previous: Rect, point: Point) -> bool {
+        if point.y < previous.y || point.y >= previous.bottom() {
+            return false;
+        }
+        self.hit_regions.iter().any(|(other, command)| {
+            let left = previous.right().min(other.right());
+            let right = previous.x.max(other.x);
+            other.y == previous.y
+                && other.height == previous.height
+                && left <= point.x
+                && point.x < right
+                && right - left <= previous.height / 2
+                && command.starts_with("workspace ")
+        })
+    }
+
+    /// Request the system hover delay only for the first button in a visit.
+    pub(super) fn pointer_moved(&mut self, point: Point) -> bool {
+        let hit = self.hit_regions.iter().find(|(r, _)| r.contains(point)).map(|(r, _)| *r);
+        let moved = self.hovered != hit;
+        self.hovered = hit;
+        self.interaction_dirty |= moved;
+        if !moved && hit.is_some() {
+            return false;
+        }
+        self.preview = match (&self.preview, hit) {
+            (PreviewHover::Ready(old), None) if self.workspace_gap(*old, point) => return false,
+            (state, Some(button)) if self.workspace_command(button).is_some() => {
+                if matches!(state, PreviewHover::Ready(_)) {
+                    PreviewHover::Ready(button)
+                } else {
+                    PreviewHover::Waiting
+                }
+            }
+            _ => PreviewHover::Idle,
+        };
+        self.preview == PreviewHover::Waiting
+    }
+
+    pub(super) fn complete_hover(&mut self, point: Point) {
+        // A queued hover can outlive a click, a settings change or a bar hide.
+        if self.preview == PreviewHover::Waiting
+            && let Some(button) = self.hovered
+            && button.contains(point)
+            && self.workspace_command(button).is_some()
+        {
+            self.preview = PreviewHover::Ready(button);
+        }
     }
 
     pub(super) fn preview_request(
@@ -40,298 +91,228 @@ impl WindowData {
         world: &World,
         monitor: MonitorId,
         bar: Rect,
+        system_theme: Option<&str>,
     ) -> Option<Request> {
-        if self.preview != PreviewHover::Ready || world.paused || world.presenting_on(monitor) {
+        let PreviewHover::Ready(rect) = self.preview else { return None };
+        if world.paused || world.presenting_on(monitor) {
             return None;
         }
-        let (rect, command) = self.hovered_workspace()?;
-        let Command::Workspace(name) = command.parse().ok()? else { return None };
+        let Command::Workspace(name) = self.workspace_command(rect)?.parse().ok()? else {
+            return None;
+        };
         let workspace = world.workspace_named(&name).ok()?;
         if world.presenting_on(world.workspaces[workspace.index()].monitor) {
             return None;
         }
         let anchor = Rect::new(bar.x + rect.x, bar.y, rect.width, bar.height);
-        Some(Request { monitor, workspace, anchor, revision: world.revision })
+        let system_light = world.config.theme == "system" && system_theme == Some("light");
+        Some(Request { monitor, workspace, anchor, revision: world.revision, system_light })
     }
+}
+
+struct Flyout {
+    window: PreviewWindow,
+    panel: Panel,
+    frame: Rect,
 }
 
 #[derive(Default)]
 pub(super) struct WorkspacePreview {
-    window: Option<PreviewWindow>,
+    flyout: Option<Flyout>,
     request: Option<Request>,
 }
 
 impl WorkspacePreview {
-    pub(super) fn update(&mut self, world: &World, request: Option<Request>) {
+    pub(super) fn pixels(&self) -> u64 {
+        self.flyout.as_ref().map_or(0, |f| f.frame.width as u64 * f.frame.height as u64)
+    }
+
+    /// Returns whether the caller needs to commit new composition content.
+    pub(super) fn update(
+        &mut self,
+        world: &World,
+        request: Option<Request>,
+        g: &Graphics,
+        prefs: &Preferences,
+    ) -> bool {
         if self.request == request {
-            return;
+            return false;
         }
         self.request = request;
         // Keep preview failures local. Retry on the next hover or world change,
         // never tear down the bar or repeatedly allocate on the message loop.
-        if request.is_none_or(|r| self.draw(world, r).is_err()) {
-            self.window = None;
+        if let Some(request) = request
+            && let Some(layout) = Layout::new(world, request, prefs)
+            && self.draw(g, prefs, world, &layout).is_ok()
+        {
+            return true;
         }
+        self.flyout = None;
+        false
     }
 
-    fn draw(&mut self, world: &World, request: Request) -> Result<()> {
-        let monitor = world.monitor(request.monitor).expect("bar monitor");
+    fn draw(
+        &mut self,
+        g: &Graphics,
+        prefs: &Preferences,
+        world: &World,
+        layout: &Layout,
+    ) -> Result<()> {
+        let frame = layout.frame;
+        let flyout = match &mut self.flyout {
+            Some(existing) => existing,
+            None => {
+                let window = PreviewWindow::composed(w!("moon.workspace-preview"), frame)?;
+                let panel = Panel::new(g, window.0)?;
+                if world.config.workspace_animation && prefs.animations && !prefs.contrast {
+                    unsafe { panel.opacity.SetOpacity(&transition(g, 0.80, 1., 0.100)?)? };
+                }
+                self.flyout.insert(Flyout { window, panel, frame: Rect::default() })
+            }
+        };
+        flyout
+            .panel
+            .draw(g, frame, DrawKind::WorkspacePreview, || layout.paint(g, prefs, world))?;
+        if flyout.frame != frame {
+            unsafe {
+                SetWindowPos(
+                    flyout.window.0,
+                    Some(HWND_TOPMOST),
+                    frame.x,
+                    frame.y,
+                    frame.width,
+                    frame.height,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                )?;
+            }
+            flyout.frame = frame;
+        }
+        Ok(())
+    }
+}
+
+// All local rectangles and the window frame are in physical pixels. Only the
+// workspace's own monitor determines the aspect ratio and the positions of tiles.
+struct Layout {
+    request: Request,
+    frame: Rect,
+    card: Rect,
+    header: Rect,
+    map: Rect,
+    tiles: Vec<Placement>,
+    scale: f32,
+}
+
+impl Layout {
+    fn new(world: &World, request: Request, prefs: &Preferences) -> Option<Self> {
+        let monitor = world.monitor(request.monitor)?;
         let workspace = &world.workspaces[request.workspace.index()];
-        let source = world.monitor(workspace.monitor).expect("workspace monitor").bounds;
-        let px = |dip: i32| (f64::from(dip) * monitor.scale).round() as i32;
+        let source_monitor = world.monitor(workspace.monitor)?;
+        if source_monitor.bounds.is_empty() {
+            return None;
+        }
         let mut tiles = world.plan().placements;
         tiles.retain(|p| {
             let window = &world.windows[&p.id];
             window.workspace == workspace.id && !window.pinned && window.scratchpad.is_none()
         });
         tiles.sort_by_key(|p| (p.fullscreen, p.floating, Some(p.id) == workspace.focused));
-        let padding = px(10);
-        let header = px(32);
-        let width = px(284);
-        let height = if tiles.is_empty() { header } else { header + px(148) + padding };
-        let popup = Rect::new(
-            request.anchor.center().x - width / 2,
-            request.anchor.bottom() + px(5),
-            width,
-            height,
-        )
-        .clamped_within(&monitor.bounds);
-        if popup.intersects(&request.anchor) || source.is_empty() {
-            self.window = None;
-            return Ok(());
-        }
-        let canvas = Rect::new(0, 0, popup.width, popup.height);
-        let body =
-            Rect::from_edges(padding, header, canvas.width - padding, canvas.height - padding);
-        let scale = (f64::from(body.width) / f64::from(source.width))
-            .min(f64::from(body.height) / f64::from(source.height));
-        let map = body.centered(Size {
-            width: (f64::from(source.width) * scale).round() as i32,
-            height: (f64::from(source.height) * scale).round() as i32,
-        });
-        let count = match tiles.len() {
-            0 => "Empty".to_owned(),
-            1 => "1 window".to_owned(),
-            n => format!("{n} windows"),
-        };
-        let label = format!("Workspace {}  ·  {count}", workspace.id.index() + 1);
-        if self.window.is_none() {
-            self.window = Some(PreviewWindow::new(w!("moon.workspace-preview"), popup)?);
-        }
-        let window = self.window.as_ref().expect("created preview").0;
-        unsafe {
-            let bitmap = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: popup.width,
-                    biHeight: -popup.height,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            let image =
-                Owned::new(CreateDIBSection(None, &bitmap, DIB_RGB_COLORS, &mut bits, None, 0)?);
-            let size = size_of::<NONCLIENTMETRICSW>() as u32;
-            let mut metrics = NONCLIENTMETRICSW { cbSize: size, ..Default::default() };
-            SystemParametersInfoForDpi(
-                SPI_GETNONCLIENTMETRICS.0,
-                size,
-                Some((&raw mut metrics).cast()),
-                0,
-                px(96) as u32,
-            )?;
-            let font = Owned::new(CreateFontIndirectW(&metrics.lfMessageFont));
-            // The DC must be released before either selected object is freed.
-            let memory = MemoryDc(CreateCompatibleDC(None));
-            let dc = memory.0;
-            if dc.is_invalid() || SelectObject(dc, (*image).into()).is_invalid() {
-                return Err(Error::new(E_FAIL, "Cannot create workspace preview surface"));
-            }
-            SelectObject(dc, (*font).into());
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-            FillRect(dc, &bounds(canvas), GetSysColorBrush(COLOR_WINDOW));
-            FrameRect(dc, &bounds(canvas), GetSysColorBrush(COLOR_HIGHLIGHT));
-            DrawTextW(
-                dc,
-                &mut label.encode_utf16().collect::<Vec<_>>(),
-                &mut bounds(Rect::new(0, 0, popup.width, header)),
-                DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
-            );
-            for tile in tiles {
-                let mut rect = tile.rect.remapped(&source, &map);
-                if rect.width > 4 && rect.height > 4 {
-                    rect = rect.outset(-1);
-                }
-                let color = if Some(tile.id) == workspace.focused {
-                    COLOR_HIGHLIGHT
-                } else {
-                    COLOR_WINDOWTEXT
-                };
-                FillRect(dc, &bounds(rect), GetSysColorBrush(COLOR_BTNFACE));
-                FrameRect(dc, &bounds(rect), GetSysColorBrush(color));
-                let side = px(24).min(rect.width.min(rect.height) - px(6));
-                if side >= px(12) {
-                    let icon = class_icon(tile.id, world.windows[&tile.id].info.process_id);
-                    let icon =
-                        icon.as_deref().copied().or_else(|| LoadIconW(None, IDI_APPLICATION).ok());
-                    if let Some(icon) = icon {
-                        let center = rect.center();
-                        let _ = DrawIconEx(
-                            dc,
-                            center.x - side / 2,
-                            center.y - side / 2,
-                            icon,
-                            side,
-                            side,
-                            0,
-                            None,
-                            DI_NORMAL,
-                        );
-                    }
-                }
-            }
-            UpdateLayeredWindow(
-                window,
-                None,
-                Some(&POINT { x: popup.x, y: popup.y }),
-                Some(&SIZE { cx: popup.width, cy: popup.height }),
-                Some(dc),
-                Some(&POINT::default()),
-                COLORREF::default(),
-                None,
-                ULW_OPAQUE,
-            )?;
-            SetWindowPos(
-                window,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW,
+        // Crop the reserved bar and taskbar margins, preserving empty tiling
+        // slots and the outer extents of any floating or fullscreen window.
+        let source = tiles.iter().fold(world.tiling_area(workspace.id), |area, tile| {
+            Rect::from_edges(
+                area.x.min(tile.rect.x),
+                area.y.min(tile.rect.y),
+                area.right().max(tile.rect.right()),
+                area.bottom().max(tile.rect.bottom()),
             )
+        });
+        let mut layout = Self::place(monitor, source, request, prefs, tiles.is_empty())?;
+        for tile in &mut tiles {
+            tile.rect = tile.rect.remapped(&source, &layout.map);
         }
+        // Keep shared edges aligned. Dense splits already include the user's
+        // mapped window gaps, so preserve the remaining pixels for labels.
+        let compact = (20. * layout.scale).round() as i32;
+        if tiles.iter().all(|tile| tile.rect.width.min(tile.rect.height) > compact) {
+            let gutter = (layout.scale.round() as i32).max(1);
+            for tile in &mut tiles {
+                tile.rect = tile.rect.outset(-gutter);
+            }
+        }
+        layout.tiles = tiles;
+        Some(layout)
     }
-}
 
-fn bounds(rect: Rect) -> RECT {
-    RECT { left: rect.x, top: rect.y, right: rect.right(), bottom: rect.bottom() }
-}
-
-fn class_icon(id: WindowId, process_id: u32) -> Option<Owned<HICON>> {
-    if process_id == 0 || crate::platform::process_id(id) != process_id {
-        return None;
-    }
-    // Never send WM_GETICON to an unresponsive application from the daemon.
-    [GCLP_HICON, GCLP_HICONSM].into_iter().find_map(|index| unsafe {
-        let handle = GetClassLongPtrW(crate::platform::hwnd(id), index);
-        if handle == 0 {
+    fn place(
+        monitor: &Monitor,
+        source: Rect,
+        request: Request,
+        prefs: &Preferences,
+        empty: bool,
+    ) -> Option<Self> {
+        if source.is_empty() {
             return None;
         }
-        Some(Owned::new(CopyIcon(HICON(handle as _)).ok()?))
-    })
+        let scale = monitor.scale as f32;
+        let px = |n: i32| (n as f32 * scale).round() as i32;
+        let shadow = if prefs.transparency && !prefs.contrast { px(8) } else { 0 };
+        let anchor = request.anchor;
+        let work = monitor.work_area;
+        let top = (anchor.bottom() + px(8) - shadow).max(work.y);
+        let pad = px(12);
+        let head = px(46);
+        let available = work.bottom() - top - 2 * shadow - head;
+        let max_width = (work.width - 2 * shadow).min(px(320));
+        if max_width < px(150) || available < 0 || (!empty && available < pad + px(28)) {
+            return None;
+        }
+        let factor = (f64::from(max_width - 2 * pad) / f64::from(source.width))
+            .min(f64::from((available - pad).clamp(1, px(212))) / f64::from(source.height));
+        let size = Size {
+            width: (f64::from(source.width) * factor).round().max(1.) as i32,
+            height: (f64::from(source.height) * factor).round().max(1.) as i32,
+        };
+        let width = (size.width + 2 * pad).max(px(244)).min(max_width);
+        let height = if empty { head } else { head + size.height + pad };
+        let frame = Rect::new(
+            anchor.center().x - width / 2 - shadow,
+            top,
+            width + 2 * shadow,
+            height + 2 * shadow,
+        )
+        .clamped_within(&work);
+        if frame.intersects(&anchor) {
+            return None;
+        }
+        let card = Rect::new(shadow, shadow, width, height);
+        let header = Rect::new(card.x, card.y, width, head);
+        let map = if empty {
+            Rect::default()
+        } else {
+            Rect::new(card.x + pad, header.bottom(), width - 2 * pad, size.height).centered(size)
+        };
+        Some(Self { request, frame, card, header, map, tiles: Vec::new(), scale })
+    }
 }
 
-struct MemoryDc(HDC);
-impl Drop for MemoryDc {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteDC(self.0);
+// Keep each app's identity together in the largest unobscured part of its tile.
+// Only a floating or fullscreen placement can cover the underlying layout.
+fn label_area(mut area: Rect, above: &[Placement]) -> Rect {
+    for layer in above.iter().rev().take_while(|p| p.floating || p.fullscreen) {
+        let Some(overlap) = clipped_rect(layer.rect, area) else { continue };
+        area = [
+            Rect::from_edges(area.x, area.y, overlap.x, area.bottom()),
+            Rect::from_edges(overlap.right(), area.y, area.right(), area.bottom()),
+            Rect::from_edges(area.x, area.y, area.right(), overlap.y),
+            Rect::from_edges(area.x, overlap.bottom(), area.right(), area.bottom()),
+        ]
+        .into_iter()
+        .max_by_key(|r| r.width * r.height)
+        .unwrap();
+        if area.is_empty() {
+            break;
         }
     }
-}
-
-/// Exercise the bar's real window procedure on the fixture's private desktop,
-/// without registering an AppBar, injecting input, or reserving screen space.
-#[cfg(test)]
-pub(crate) fn check_workspace_hover(world: &World) -> Result<()> {
-    let monitor = &world.monitors[0];
-    let bar = Rect::new(monitor.bounds.x, monitor.bounds.y, monitor.bounds.width, 32);
-    let state = RefCell::new(WindowData {
-        appbar: true,
-        workspace_previews: true,
-        hit_regions: vec![
-            (Rect::new(0, 0, 32, 32), "workspace 1".to_owned()),
-            (Rect::new(35, 0, 32, 32), "settings".to_owned()),
-        ],
-        ..Default::default()
-    });
-    unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance.into(),
-            lpszClassName: w!("moon.test.hover"),
-            ..Default::default()
-        };
-        RegisterClassW(&class);
-        let owner = PreviewWindow(CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            class.lpszClassName,
-            None,
-            WS_POPUP,
-            bar.x,
-            bar.y,
-            bar.width,
-            bar.height,
-            None,
-            None,
-            Some(instance.into()),
-            Some((&raw const state).cast()),
-        )?);
-        let send = |message, x: isize| {
-            SendMessageW(owner.0, message, None, Some(LPARAM((15 << 16) | x)));
-        };
-        let mut preview = WorkspacePreview::default();
-        let request = || state.borrow().preview_request(world, monitor.id, bar);
-        send(WM_MOUSEMOVE, 12);
-        assert!(request().is_none());
-        send(WM_MOUSEHOVER, 12);
-        let target = request().expect("hovered workspace");
-        preview.update(world, Some(target));
-        let popup = preview.window.as_ref().expect("visible preview").0;
-        let style = GetWindowLongPtrW(popup, GWL_EXSTYLE) as u32;
-        let required = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST;
-        assert_eq!(style & required.0, required.0);
-        assert_eq!(GetWindowTextLengthW(popup), 0);
-        assert!(IsWindowVisible(popup).as_bool());
-        let frame = crate::platform::window_rect(crate::platform::window_id(popup))?;
-        assert!(!bar.intersects(&frame));
-        assert_eq!(frame, frame.clamped_within(&monitor.bounds));
-        preview.update(world, request());
-        assert_eq!(preview.window.as_ref().unwrap().0, popup);
-        send(WM_MOUSEMOVE, 40);
-        send(WM_MOUSEHOVER, 40);
-        assert!(request().is_none());
-        preview.update(world, request());
-        assert!(!IsWindow(Some(popup)).as_bool());
-        send(WM_MOUSEMOVE, 12);
-        send(WM_MOUSEHOVER, 12);
-        assert!(request().is_some());
-        state.borrow_mut().press(Point::new(12, 15));
-        assert!(request().is_none());
-        assert!(state.borrow_mut().release(Point::new(12, 15)).is_some());
-        send(WM_MOUSELEAVE, 0);
-        assert!(request().is_none());
-        // A click can finish while a hover notification is already queued.
-        send(WM_MOUSEMOVE, 12);
-        state.borrow_mut().press(Point::new(12, 15));
-        assert_eq!(state.borrow_mut().release(Point::new(12, 15)).as_deref(), Some("workspace 1"));
-        send(WM_MOUSEHOVER, 12);
-        assert!(request().is_none(), "queued hover reopened the clicked workspace");
-        send(WM_MOUSELEAVE, 0);
-        send(WM_MOUSEMOVE, 12);
-        send(WM_MOUSEHOVER, 12);
-        assert!(request().is_some());
-        send(WM_MOUSELEAVE, 0);
-        state.borrow_mut().workspace_previews = false;
-        send(WM_MOUSEMOVE, 12);
-        send(WM_MOUSEHOVER, 12);
-        assert!(request().is_none());
-    }
-    Ok(())
+    area
 }

@@ -197,7 +197,7 @@ fn opaque_reference_and_centered_keycaps_at_common_display_scales() -> Result<()
             assert!(row[inset..width - inset].iter().all(|pixel| pixel[3] == 255));
         }
         let action = "Moved window right";
-        let flash = FlashLayout::new(&g, &prefs, &monitor, &caps, action)?;
+        let flash = FlashLayout::new(&g, &monitor, &caps, action)?;
         let image = pixels(&g, flash.size, || flash.draw(&g, &prefs, action))?;
         let width = flash.size.width as usize;
         assert_eq!(image[0][3], 0);

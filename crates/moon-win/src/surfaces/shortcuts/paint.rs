@@ -1,5 +1,6 @@
 use super::*;
 use moon_core::help::{GuideGroup, GuideRow};
+use panel::{Face, Paint};
 use window::{Buttons, Hit, Input};
 
 struct Colors<'a> {
@@ -44,122 +45,7 @@ impl<'a> From<&'a Preferences> for Colors<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Face {
-    Regular,
-    Strong,
-    Key,
-    Symbol,
-}
-
-struct Paint<'a> {
-    g: &'a Graphics,
-    brush: ID2D1SolidColorBrush,
-    colors: Colors<'a>,
-    scale: f32,
-}
-
-impl<'a> Paint<'a> {
-    fn new(g: &'a Graphics, preferences: &'a Preferences, scale: f32) -> Result<Self> {
-        Ok(Self {
-            g,
-            brush: unsafe { g.context.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)? },
-            colors: preferences.into(),
-            scale,
-        })
-    }
-
-    fn px(&self, dip: i32) -> i32 {
-        (dip as f32 * self.scale).round() as i32
-    }
-
-    fn font(&self, size: f32, face: Face) -> Result<IDWriteTextFormat> {
-        unsafe {
-            let font = self.g.write.CreateTextFormat(
-                if matches!(face, Face::Symbol) {
-                    w!("Segoe Fluent Icons")
-                } else {
-                    w!("Segoe UI")
-                },
-                None,
-                match face {
-                    Face::Key => DWRITE_FONT_WEIGHT_BOLD,
-                    Face::Strong => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    _ => DWRITE_FONT_WEIGHT_NORMAL,
-                },
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size * self.scale,
-                w!("en-us"),
-            )?;
-            font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            font.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            let sign = self.g.write.CreateEllipsisTrimmingSign(&font)?;
-            font.SetTrimming(
-                &DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    ..Default::default()
-                },
-                &sign,
-            )?;
-            Ok(font)
-        }
-    }
-
-    fn layout(
-        &self,
-        font: &IDWriteTextFormat,
-        text: &str,
-        width: i32,
-        height: i32,
-    ) -> Result<IDWriteTextLayout> {
-        let utf16: Vec<_> = text.encode_utf16().collect();
-        unsafe {
-            self.g.write.CreateTextLayout(&utf16, font, width.max(1) as f32, height.max(1) as f32)
-        }
-    }
-
-    fn width(&self, font: &IDWriteTextFormat, text: &str) -> Result<i32> {
-        let layout = self.layout(font, text, 16384, 1024)?;
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            layout.GetMetrics(&mut metrics)?;
-        }
-        Ok(metrics.width.ceil() as i32)
-    }
-
-    fn text(
-        &self,
-        font: &IDWriteTextFormat,
-        text: &str,
-        rect: Rect,
-        color: &str,
-        center: bool,
-    ) -> Result<()> {
-        if rect.is_empty() || text.is_empty() {
-            return Ok(());
-        }
-        let layout = self.layout(font, text, rect.width, rect.height)?;
-        unsafe {
-            self.brush.SetColor(&parse_color(color, 1.));
-        }
-        draw_bar_text(&self.g.context, &layout, rect, &self.brush, center)
-    }
-
-    fn fill(&self, rect: Rect, radius: i32, color: &str, alpha: f32) {
-        if rect.is_empty() {
-            return;
-        }
-        let r = self.px(radius) as f32;
-        unsafe {
-            self.brush.SetColor(&parse_color(color, alpha));
-            self.g.context.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: d2_rect(rect), radiusX: r, radiusY: r },
-                &self.brush,
-            );
-        }
-    }
-
+impl Paint<'_> {
     // Use the same stroke weight as the large type on the other keycaps.
     fn arrow(&self, rect: Rect, ink: &str, dx: f32, dy: f32) {
         let center = rect.center();
@@ -177,26 +63,6 @@ impl<'a> Paint<'a> {
             }
         }
     }
-
-    fn outline(&self, rect: Rect, radius: i32, color: &str, alpha: f32) {
-        let stroke = self.scale.max(1.);
-        let half = stroke * 0.5;
-        let r = self.px(radius) as f32 - half;
-        let mut area = d2_rect(rect);
-        area.left += half;
-        area.top += half;
-        area.right -= half;
-        area.bottom -= half;
-        unsafe {
-            self.brush.SetColor(&parse_color(color, alpha));
-            self.g.context.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: area, radiusX: r, radiusY: r },
-                &self.brush,
-                stroke,
-                None,
-            );
-        }
-    }
 }
 
 pub(super) struct FlashLayout {
@@ -208,19 +74,13 @@ pub(super) struct FlashLayout {
 }
 
 impl FlashLayout {
-    pub fn new(
-        g: &Graphics,
-        prefs: &Preferences,
-        monitor: &Monitor,
-        keys: &[String],
-        action: &str,
-    ) -> Result<Self> {
+    pub fn new(g: &Graphics, monitor: &Monitor, keys: &[String], action: &str) -> Result<Self> {
         let mut scale = monitor.scale as f32;
         let limit = monitor.bounds;
         // Preserve the complete chord on small displays, including wide key
         // names such as Backspace. Only a long user-supplied name may elide.
         loop {
-            let p = Paint::new(g, prefs, scale)?;
+            let p = Paint::new(g, scale)?;
             let key = p.font(28., Face::Key)?;
             let caption = p.font(27., Face::Strong)?;
             let separator = p.px(50);
@@ -258,8 +118,8 @@ impl FlashLayout {
     }
 
     pub fn draw(&self, g: &Graphics, prefs: &Preferences, action: &str) -> Result<()> {
-        let p = Paint::new(g, prefs, self.scale)?;
-        let c = &p.colors;
+        let p = Paint::new(g, self.scale)?;
+        let c = &Colors::from(prefs);
         let px = |n| p.px(n);
         let panel = Rect::new(0, 0, self.size.width, self.size.height);
         p.fill(panel, 26, c.surface, if prefs.transparency && !prefs.contrast { 0.94 } else { 1. });
@@ -340,8 +200,8 @@ impl<'a> GuideLayout<'a> {
     }
 
     pub fn draw(&self, g: &Graphics, prefs: &Preferences, input: &Input) -> Result<()> {
-        let p = Paint::new(g, prefs, self.scale)?;
-        let c = &p.colors;
+        let p = Paint::new(g, self.scale)?;
+        let c = &Colors::from(prefs);
         let px = |n| p.px(n);
         let Size { width, height } = self.size;
         let panel = Rect::new(0, 0, width, height);

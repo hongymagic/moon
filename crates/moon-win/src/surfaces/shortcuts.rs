@@ -116,7 +116,7 @@ impl Guide {
         let frame = Rect::new(position.x, position.y, layout.size.width, layout.size.height)
             .clamped_within(&area);
         if redraw {
-            popup.paint(g, frame, |panel| layout.draw(g, prefs, panel.input()))?;
+            popup.paint(g, frame, |input| layout.draw(g, prefs, input.expect("guide input")))?;
         } else if frame != popup.rect {
             popup.position(frame)?;
         }
@@ -170,7 +170,7 @@ impl ShortcutPanels {
             let Some(monitor) = world.monitor(id).filter(|_| !world.games.covers(id)) else {
                 return Ok(());
             };
-            let layout = FlashLayout::new(g, prefs, monitor, &chord.keycaps(), &caption)?;
+            let layout = FlashLayout::new(g, monitor, &chord.keycaps(), &caption)?;
             let mut popup = match previous {
                 Some(flash) => flash.popup,
                 None => Popup::new(g, false)?,

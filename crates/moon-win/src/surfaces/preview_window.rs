@@ -24,20 +24,24 @@ unsafe extern "system" fn preview_proc(
 pub(super) struct PreviewWindow(pub HWND);
 
 impl PreviewWindow {
-    pub fn new(name: PCWSTR, rect: Rect) -> Result<Self> {
+    fn new(name: PCWSTR, rect: Rect, outline_alpha: Option<u8>) -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?;
+            let (background, extra, alpha) = match outline_alpha {
+                Some(alpha) => (GetSysColorBrush(COLOR_HIGHLIGHT), WINDOW_EX_STYLE(0), alpha),
+                None => (HBRUSH::default(), WS_EX_NOREDIRECTIONBITMAP, 255),
+            };
             let class = WNDCLASSW {
                 lpfnWndProc: Some(preview_proc),
                 hInstance: instance.into(),
                 lpszClassName: name,
-                hbrBackground: GetSysColorBrush(COLOR_HIGHLIGHT),
+                hbrBackground: background,
                 ..Default::default()
             };
             // Later previews reuse this process-local class.
             RegisterClassW(&class);
             let window = Self(CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | extra,
                 class.lpszClassName,
                 None,
                 WS_POPUP,
@@ -57,16 +61,17 @@ impl PreviewWindow {
                 (&disabled as *const BOOL).cast(),
                 size_of::<BOOL>() as u32,
             )?;
+            SetLayeredWindowAttributes(window.0, Default::default(), alpha, LWA_ALPHA)?;
             Ok(window)
         }
     }
 
     pub fn outline(name: PCWSTR, rect: Rect, alpha: u8) -> Result<Self> {
-        let window = Self::new(name, rect)?;
-        unsafe {
-            SetLayeredWindowAttributes(window.0, Default::default(), alpha, LWA_ALPHA)?;
-        }
-        Ok(window)
+        Self::new(name, rect, Some(alpha))
+    }
+
+    pub fn composed(name: PCWSTR, rect: Rect) -> Result<Self> {
+        Self::new(name, rect, None)
     }
 
     pub fn place_outline(&self, rect: Rect, dips: u32) -> Result<()> {

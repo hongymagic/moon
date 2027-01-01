@@ -67,7 +67,8 @@ dragging in **General** to use the gesture directly on your desktop.
 
 ### Keep a window handy
 
-Hover over a workspace in the bar to see its layout. Turn this off under
+Hover over a workspace in the bar to see its layout and apps. Move across
+the row to compare workspaces without switching. To turn previews off, go to
 **Appearance → Desktop bar → Workspace previews**.
 
 In **Overview → Options**, pin a window to keep it floating across workspaces

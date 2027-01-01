@@ -30,6 +30,19 @@ doesn't open an interactive file picker. The scoped daemon disables app
 launching, so use the private launch and reservation tests below for that
 path.
 
+### Workspace hover previews
+
+```powershell
+cargo test --locked -p moon-win --lib -- workspace_hover surfaces::workspace_preview::tests:: --test-threads=1
+```
+
+The private desktop fixture sends mouse messages to the bar and verifies
+that it waits for the first Windows hover notification. It checks the gap
+between buttons, popup reuse, dismissal, click handling and focus. Pixel
+tests render synthetic layouts offscreen at 100%, 125%, 150%, 175% and 200%
+scaling. They check theme changes, contrast, app icons, dense layouts and
+label privacy. These tests do not move the pointer or capture the desktop.
+
 ### Shortcut guide and overlay
 
 Run the private desktop and rendering checks together to exercise teardown
