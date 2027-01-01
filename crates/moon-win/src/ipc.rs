@@ -51,7 +51,7 @@ fn event() -> Result<Handle> {
     unsafe { CreateEventW(None, true, false, None).map(Handle) }
 }
 
-fn identity() -> Result<(String, String)> {
+pub(crate) fn identity() -> Result<(String, String)> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
