@@ -202,7 +202,7 @@ fn exercise_page(directory: &Path) -> Result<(), String> {
             webview.evaluate_script(r#"
                     (async () => {
                         if (!document.querySelector('.update-summary').innerText.includes('Automatic updates are unavailable') ||
-                            !document.querySelector('.update-summary button').hidden ||
+                            document.querySelector('.update-summary button:not([hidden])') ||
                             document.querySelector('.savebar').hidden)
                             throw new Error('Incorrect update status or missing draft');
                         const field = key => [...document.querySelectorAll('input[data-field-path]')]

@@ -6,21 +6,27 @@ hands, and how to publish and verify a release.
 
 ## What runs on the PC
 
-Setup registers one [Windows scheduled task](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskfolder-registertaskdefinition).
-Its only action is the installed `MoonUpdate.exe check`. It runs every 15
+Setup registers a recurring [Windows scheduled task](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskfolder-registertaskdefinition).
+It runs the installed `MoonUpdate.exe check` every 15
 minutes, including on battery. The first network check runs about 15 minutes
 after setup. Moon then checks GitHub every 30 minutes. Between checks, the
 task handles local recovery and cleanup. Failures back off from 15 minutes
 to four hours, plus jitter. Windows can catch up after sleep. An offline PC
 keeps working.
 
-| Edition | Task | Security context | Registration |
+| Edition | Recurring task | Security context | Registration |
 | --- | --- | --- | --- |
 | Per user | `MoonWM.Update.<SID>` | Signed-in account, limited privileges | `HKCU\Software\MoonWM\UserInstall` |
 | Program Files | `MoonWM.Update.Machine` | Local System, outside the desktop session | `HKLM\Software\MoonWM\MachineInstall` |
 
-The machine task accepts no installation path, URL or command from a user
-session. It requires the protected Program Files directory, checks ownership
+Program Files installations also register `MoonWM.UpdateNow.Machine`. This
+task has no triggers. Its only action is `MoonUpdate.exe install`. Interactive
+users can read and run it. Only administrators and Local System can modify
+it. A live upgrade from a version with only the recurring task adds the new
+action without changing the recurring task or its permissions.
+
+Neither machine task accepts an installation path, URL or command from a user
+session. The helper requires the protected Program Files directory, checks ownership
 and write permissions, and rejects reparse points. Only the desktop daemon
 starts its successor. The task never asks the user to approve elevation or
 launches a window manager as Local System.
@@ -112,17 +118,30 @@ release floor. It never stages an installer or writes to the registration.
 The query shares the task and installation locks so that Setup can replace
 the helper safely. If another operation holds a lock, try again after it finishes.
 
+**Update now** appears after a check finds a newer eligible release. For a
+per-user installation, Settings starts `MoonUpdate.exe install` directly.
+For Program Files, Settings checks the [registered action](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/nf-taskschd-iregisteredtask-run)
+and asks Task Scheduler to run it without parameters. Both paths verify
+the latest release again. They can run before the next automatic check.
+They share the automatic updater's locks, release floor and recovery checks.
+The helper limits manual download attempts to one per minute per installation.
+Settings reports success after Setup commits the new version. The desktop
+handoff may still be in progress.
+
 `moon query stats` reports the live process and version. These read-only
 PowerShell commands show the installed version and last check result.
 
 ```powershell
-Get-ScheduledTask -TaskName 'MoonWM.Update.*' | Get-ScheduledTaskInfo
+Get-ScheduledTask -TaskName 'MoonWM.Update.*','MoonWM.UpdateNow.Machine' -ErrorAction SilentlyContinue | Get-ScheduledTaskInfo
 Get-ItemProperty 'HKCU:\Software\MoonWM\UserInstall','HKLM:\Software\MoonWM\MachineInstall' -ErrorAction SilentlyContinue |
     Select-Object UpdateVersion,UpdateSequence,UpdateFloor,UpdateStatus,PendingUpdate
 ```
 
 `installing` means the verified installer was launched. `pending` means
-activation completed and cleanup is waiting. `retry-*` records the error
+Setup activated the files. Moon must finish switching versions before it
+can install another release. Settings distinguishes a pending launch from
+cleanup after this account confirms the new version. An immediate request
+can finish cleanup if the previous manager has exited. `retry-*` records the error
 class without a network URL or credentials. `interrupted` and `rejected`
 indicate recovery. `current` indicates no further installation is due.
 If a task was removed or disabled by policy, resolve the policy and run
@@ -172,9 +191,12 @@ change. [GitHub environment secrets](https://docs.github.com/en/actions/how-tos/
   account ownership, replay rejection and multiple open Settings generations.
 - On disposable GitHub-hosted Windows desktops, `scripts/validate-live-update.ps1`
   builds two versions using an ephemeral key and a file transport in a private
-  source copy. It triggers the installed task, checks the replacement process,
-  compares the two-workspace layout and native window frames, verifies exit
-  restoration, then checks finalization and removal. CI runs each edition on
-  x64 and Arm64. Production builds have no alternate feed or key switch.
+  source copy. It exercises the recurring task and the Settings worker
+  separately, with administrator rights removed from the requesting process.
+  It also verifies task permissions and migration. Both runs check the
+  replacement process, compare the two-workspace layout and native window
+  frames, verify exit restoration, then check finalization and removal.
+  CI runs each edition on x64 and Arm64. Production builds have no alternate
+  feed or key switch.
   `-PackageOnly -FixtureBuildRoot` accepts prebuilt version directories for an
   offline package check that never installs or launches Moon.

@@ -874,6 +874,22 @@ h2:has(+ .automatic-updates[hidden]),
 .update-summary.checking > svg {
   animation: rotate 1.25s linear infinite;
 }
+.update-actions {
+  flex-shrink: 0;
+  max-width: 100%;
+}
+@container settings (width < 40rem) {
+  .update-summary:has(.install-update:not([hidden])) {
+    flex-wrap: wrap;
+  }
+  .update-summary:has(.install-update:not([hidden])) .copy {
+    flex-basis: calc(100% - 64px);
+  }
+  .update-actions {
+    flex-grow: 1;
+    justify-content: end;
+  }
+}
 @keyframes rotate {
   to {
     transform: rotate(360deg);

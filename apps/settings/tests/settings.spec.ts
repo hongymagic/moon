@@ -24,6 +24,8 @@ type Host = {
   } | null;
   updateGate?: Promise<void>;
   updateResult: string;
+  installGate?: Promise<void>;
+  installResult?: "installed" | "current" | "held";
   locationGate?: Promise<void>;
   location: { latitude: number; longitude: number; label: string };
   locations: {
@@ -351,6 +353,15 @@ async function open(
     if (message.method === "update-check") {
       await host.updateGate;
       return { id: message.id, ok: true, result: host.updateResult };
+    }
+    if (message.method === "update-install") {
+      await host.installGate;
+      const result = host.installResult ?? "installed";
+      if (result === "installed" && host.update) {
+        host.update.version = host.updateResult;
+        host.update.state = "pending";
+      }
+      return { id: message.id, ok: true, result };
     }
     if (message.method === "startup-status")
       return { id: message.id, ok: true, result: host.startup };
@@ -1488,6 +1499,232 @@ test("Update checks only on request, survives navigation and preserves draft cha
   await expect(page.locator(".savebar")).toBeHidden();
 });
 
+test("Update now installs only after a signed offer and preserves unsaved work", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await change(page, "Inner gap", "41");
+  await navigate(page, "Update");
+  const check = page.locator(".check-update");
+  const install = page.locator(".install-update");
+  const calls = () =>
+    host.calls.filter((call) => call.method === "update-install");
+  await expect(install).toBeHidden();
+  await install.dispatchEvent("click");
+  await check.click();
+  await expect(page.getByRole("status")).toContainText("up to date");
+  await expect(install).toBeHidden();
+  host.updateResult = "2027.01.02-0";
+  await check.click();
+  await expect(install).toHaveAccessibleName("Update now");
+  await expect(install).toBeVisible();
+  expect(calls()).toHaveLength(0);
+  let complete!: () => void;
+  host.installGate = new Promise<void>((resolve) => {
+    complete = resolve;
+  });
+  await install.press("Enter");
+  await expect(install).toBeDisabled();
+  await expect(check).toBeDisabled();
+  await expect(page.getByRole("status")).toContainText(
+    "Updating to Moon 2027.01.02-0",
+  );
+  await install.dispatchEvent("click");
+  await check.dispatchEvent("click");
+  await navigate(page, "General");
+  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("41");
+  await navigate(page, "Update");
+  await expect(install).toBeDisabled();
+  complete();
+  await expect(page.getByRole("status")).toContainText(
+    "Moon 2027.01.02-0 is installed",
+  );
+  await expect(page.getByText("2027.01.02-0", { exact: true })).toBeVisible();
+  await expect(install).toBeHidden();
+  await expect(
+    page.getByText(/This Settings window is still on/),
+  ).toBeVisible();
+  expect(calls().map((call) => call.params)).toEqual([{}]);
+  expect(
+    host.calls.filter((call) => call.method === "update-check"),
+  ).toHaveLength(2);
+  expect(saveCalls(host)).toHaveLength(0);
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]!.params.edits).toEqual([
+    { op: "set", path: ["gaps", "inner"], value: 41 },
+  ]);
+});
+
+test("Update now handles a blocked trial, failed install, and a superseded offer", async ({
+  page,
+}) => {
+  const host = await open(page);
+  host.update!.machine = false;
+  host.update!.architecture = "arm64";
+  host.update!.state = "finishing";
+  host.updateResult = "2027.01.02-0";
+  await navigate(page, "Update");
+  const status = page.getByRole("status");
+  const check = page.locator(".check-update");
+  const install = page.locator(".install-update");
+  await expect(
+    page.getByText(/cleaning up the previous version/),
+  ).toBeVisible();
+  await check.click();
+  host.methodErrors["update-install"] = {
+    code: "busy",
+    message: "Moon is finishing the previous update.",
+    help: "Try again.",
+  };
+  await install.press("Space");
+  await expect(status).toContainText("Moon is finishing the previous update.");
+  await expect(check).toBeFocused();
+  await expect(install).toBeHidden();
+  delete host.methodErrors["update-install"];
+  host.installResult = "held";
+  await check.press("Enter");
+  await install.click();
+  await expect(status).toContainText("No eligible update");
+  await expect(install).toBeHidden();
+  await check.click();
+  await expect(install).toBeVisible();
+  host.update!.version = host.updateResult;
+  host.update!.state = "pending";
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(install).toBeHidden();
+  await expect(status).not.toContainText("is available");
+  await install.dispatchEvent("click");
+  await check.click();
+  await expect(status).toContainText("up to date");
+  await expect(install).toBeHidden();
+  expect(
+    host.calls.filter((call) => call.method === "update-install"),
+  ).toHaveLength(2);
+});
+
+test("An update that lands during a check supersedes its result", async ({
+  page,
+}) => {
+  const host = await open(page);
+  host.updateResult = "2027.01.02-0";
+  let finish!: () => void;
+  host.updateGate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  await navigate(page, "Update");
+  await page.locator(".check-update").click();
+  await expect(page.getByRole("status")).toContainText("Checking for updates");
+  host.update!.version = "2027.01.02-1";
+  host.update!.state = "pending";
+  finish();
+  await expect(page.getByRole("status")).toContainText("Moon 2027.01.02-1");
+  await expect(page.locator(".install-update")).toBeHidden();
+  await expect(page.getByText(/before another update can start/)).toBeVisible();
+});
+
+test("A second click at the previous check location cannot install Moon", async ({
+  page,
+}) => {
+  const host = await open(page);
+  host.updateResult = "2027.01.02-0";
+  await navigate(page, "Update");
+  const check = page.locator(".check-update");
+  for (const width of [1100, 740, 681, 370, 320]) {
+    await page.setViewportSize({ width, height: 780 });
+    await expect(check).toBeVisible();
+    const box = (await check.boundingBox())!;
+    await check.click();
+    await expect(page.locator(".install-update")).toBeVisible();
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await expect(check).toBeEnabled();
+    expect(
+      host.calls.filter((call) => call.method === "update-install"),
+      `Width ${width}`,
+    ).toHaveLength(0);
+    host.updateResult = "current";
+    await check.click();
+    await expect(page.getByRole("status")).toContainText("up to date");
+    host.updateResult = "2027.01.02-0";
+  }
+});
+
+test("An automatic upgrade retires the offer without another network check", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const host = await open(page);
+  host.updateResult = "2027.01.02-0";
+  await navigate(page, "Update");
+  await page.getByRole("button", { name: "Check for updates" }).click();
+  const install = page.getByRole("button", { name: "Update now" });
+  await expect(install).toBeVisible();
+  host.update!.state = "installing";
+  await page.clock.fastForward(5100);
+  await expect(install).toBeHidden();
+  await expect(page.getByRole("status")).toContainText("Updating Moon");
+  await expect(page.locator(".check-update")).toBeDisabled();
+  host.update!.version = host.updateResult;
+  host.update!.state = "finishing";
+  await page.clock.fastForward(5100);
+  await expect(page.getByText("2027.01.02-0", { exact: true })).toBeVisible();
+  await expect(install).toBeHidden();
+  await navigate(page, "General");
+  const calls = () =>
+    host.calls.filter((call) => call.method.startsWith("update-"));
+  const before = calls().length;
+  await page.clock.fastForward(60000);
+  expect(calls()).toHaveLength(before);
+  expect(
+    calls()
+      .filter((call) => call.method !== "update-status")
+      .map((call) => call.method),
+  ).toEqual(["update-check"]);
+});
+
+test("Update offers fit both color schemes, narrow windows and large text", async ({
+  page,
+}) => {
+  const host = await open(page);
+  host.updateResult = "2027.01.02-0";
+  await navigate(page, "Update");
+  await page.locator(".check-update").click();
+  const install = page.getByRole("button", { name: "Update now" });
+  await expect(install).toBeVisible();
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [1100, 740, 681, 370, 320]) {
+    await page.setViewportSize({ width, height: width === 740 ? 540 : 780 });
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      await expect(install).toBeVisible();
+      const panel = page.locator(".update-summary");
+      expect(
+        await panel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      ).toBe(true);
+      if (width === 1100 || width === 740 || width === 370)
+        await page.screenshot({
+          path: `../../target/update-now/offer-${colorScheme}-${width}.png`,
+          animations: "disabled",
+        });
+    }
+    const size = await page.addStyleTag({
+      content: ":root { font-size: 28px; }",
+    });
+    expect(
+      await page
+        .locator(".update-summary, .update-actions, .install-update")
+        .evaluateAll((elements) =>
+          elements
+            .filter((el) => el.scrollWidth > el.clientWidth + 1)
+            .map((el) => el.className),
+        ),
+      `Update controls at ${width}px`,
+    ).toEqual([]);
+    await size.evaluate((el) => el.remove());
+  }
+});
+
 test("Update search, retry, and release links work from the keyboard", async ({
   page,
 }) => {
@@ -1572,7 +1809,7 @@ test("Update distinguishes an unregistered copy, a failed read, and a newer inst
   await expect(
     page.getByText(/This Settings window is still on/),
   ).toBeVisible();
-  await expect(page.getByText(/waiting to finish/)).toBeVisible();
+  await expect(page.getByText(/desktop unlocked and idle/)).toBeVisible();
   await expect(page.getByText("Next check")).toHaveCount(0);
   host.update.state = "retry";
   host.update.next_ms = Date.now() + 15 * 60_000;

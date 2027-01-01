@@ -47,6 +47,40 @@ struct Call {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+
+#[derive(Default)]
+struct UpdateActions {
+    pending: bool,
+    offered: bool,
+}
+
+impl UpdateActions {
+    fn validate(&self, call: &Call, active: bool) -> Result<(), String> {
+        serde_json::from_value::<Empty>(call.params.clone()).map_err(|e| e.to_string())?;
+        if self.pending {
+            return Err("An update is already in progress.".into());
+        }
+        if call.method == "update-install" {
+            if !self.offered {
+                return Err("Check for updates before installing a new version.".into());
+            }
+            if !active {
+                return Err("Bring Moon Settings to the front to install the update.".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, method: &str, body: &Value) {
+        self.pending = false;
+        self.offered = method == "update-check"
+            && body["ok"] == true
+            && body["result"]
+                .as_str()
+                .is_some_and(moon_win::installation::updates::release_version);
+    }
+}
+
 #[derive(Debug)]
 enum UserEvent {
     Call(Call),
@@ -622,7 +656,7 @@ pub fn run() -> Result<(), String> {
     let mut previews = crate::previews::Previews::default();
     let mut shown = false;
     let mut location_pending = false;
-    let mut update_pending = false;
+    let mut updates = UpdateActions::default();
     let loop_proxy = loop_.create_proxy();
     let startup_deadline = Instant::now() + Duration::from_secs(30);
     loop_.run(move |event, _, flow| {
@@ -698,22 +732,27 @@ pub fn run() -> Result<(), String> {
                     };
                     let _ = webview.evaluate_script(&format!("window.moonReceive({reply});window.moonPreviewChanged?.()"));
                 }
-                else if call.method == "update-check" {
-                    // A slow network must not block saving the draft on the file worker.
+                else if matches!(call.method.as_str(), "update-check" | "update-install") {
+                    // Downloads and Setup must not block saving drafts on the file worker.
                     let id = call.id;
-                    let result = serde_json::from_value::<Empty>(call.params).map_err(|e| e.to_string()).and_then(|_| {
-                        if update_pending { return Err("An update check is already in progress.".into()); }
+                    let active = unsafe { GetForegroundWindow() } == HWND(window.hwnd() as *mut _);
+                    let result = updates.validate(&call, active).and_then(|_| {
                         let reply_proxy = loop_proxy.clone();
                         thread::Builder::new().name("moon-settings-update".into()).spawn(move || {
-                            let body = match moon_win::installation::updates::check() {
+                            let result = if call.method == "update-install" {
+                                moon_win::installation::updates::install()
+                            } else {
+                                moon_win::installation::updates::check()
+                            };
+                            let body = match result {
                                 Ok(value) => json!({"id":id,"ok":true,"result":value}),
                                 Err(error) => json!({"id":id,"ok":false,"error":failure(error)}),
                             };
-                            let _ = reply_proxy.send_event(UserEvent::Reply { method: "update-check".into(), body });
+                            let _ = reply_proxy.send_event(UserEvent::Reply { method: call.method, body });
                         }).map_err(|e| e.to_string())
                     });
                     match result {
-                        Ok(_) => update_pending = true,
+                        Ok(_) => updates.pending = true,
                         Err(error) => {
                             let reply = json!({"id":id,"ok":false,"error":failure(error)});
                             let _ = webview.evaluate_script(&format!("window.moonReceive({reply})"));
@@ -780,7 +819,7 @@ pub fn run() -> Result<(), String> {
             }
             Event::UserEvent(UserEvent::Reply { method, body }) => {
                 if method == "location-current" { location_pending = false; }
-                if method == "update-check" { update_pending = false; }
+                if matches!(method.as_str(), "update-check" | "update-install") { updates.complete(&method, &body); }
                 if method == "desktop" {
                     if body["ok"] == true { previews.accept_catalog(&body["result"]); }
                     else { previews.clear(); }
@@ -810,6 +849,33 @@ mod tests {
             let call = Call { id: 1, method: method.into(), params: json!({"url":"file:///test"}) };
             assert!(handle(&call, std::path::Path::new("fixture.toml"), false).is_err());
         }
+    }
+
+    #[test]
+    fn install_requires_a_verified_offer_an_active_window_and_no_arguments() {
+        let mut updates = UpdateActions::default();
+        let mut install = Call { id: 1, method: "update-install".into(), params: json!({}) };
+        assert!(updates.validate(&install, true).is_err());
+        for result in ["held", "current", "busy", "installed", "", "unexpected"] {
+            updates.complete("update-check", &json!({"ok":true,"result":result}));
+            assert!(updates.validate(&install, true).is_err());
+        }
+        updates.complete("update-check", &json!({"ok":true,"result":"2027.01.02-0"}));
+        assert!(updates.validate(&install, false).is_err());
+        assert!(updates.validate(&install, true).is_ok());
+        updates.pending = true;
+        assert!(updates.validate(&install, true).is_err());
+        updates.pending = false;
+        for method in ["update-check", "update-install"] {
+            install.method = method.into();
+            for name in ["path", "url", "version", "args", "task"] {
+                install.params = json!({ (name): "untrusted" });
+                assert!(updates.validate(&install, true).is_err());
+            }
+        }
+        updates.complete("update-install", &json!({"ok":true,"result":"installed"}));
+        install.params = json!({});
+        assert!(updates.validate(&install, true).is_err());
     }
 
     #[test]

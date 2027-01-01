@@ -123,6 +123,8 @@ async function request<T>(method: string, params: unknown = {}): Promise<T> {
       "library-export-file",
       "pick-workspace-app",
       "location-current",
+      // The native worker bounds the download and waits for Setup to commit.
+      "update-install",
     ].includes(method)
       ? undefined
       : setTimeout(
@@ -5578,70 +5580,130 @@ const updateStates = {
   current: "No update was due at the last automatic check.",
   installing: "Moon started the installer.",
   pending:
-    "The new version is installed. Moon is waiting to finish the update.",
+    "Moon needs to finish switching versions before another update can start. Leave Moon running with your desktop unlocked and idle.",
+  finishing:
+    "Moon has started successfully. The updater will finish cleaning up the previous version before the next automatic check.",
   retry: "The last automatic check failed. Moon will try again.",
   rejected: "Moon restored the previous version after a failed update.",
   interrupted: "The last installation was interrupted. Moon will try again.",
   unknown: "No update result is available.",
 };
 let installation: UpdateStatus | null | undefined;
-let readingUpdate = false;
-let checkingUpdate = false;
+let readingUpdate: Promise<void> | undefined;
+type UpdateAction = "check" | "install";
+let updateAction: UpdateAction | undefined;
+let updateRefresh: ReturnType<typeof setTimeout> | undefined;
 let updateReadError = "";
-let updateCheckError = "";
+let updateError: { action: UpdateAction; message: string } | undefined;
 let lastCheck: { result: string; at: Date } | undefined;
 const localTime = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
   timeStyle: "short",
 });
 
-async function readUpdateStatus(): Promise<void> {
-  if (readingUpdate || checkingUpdate) return;
-  readingUpdate = true;
-  paintUpdate();
+async function refreshInstallation(): Promise<void> {
   try {
     const next = await request<UpdateStatus | null>("update-status");
-    if (next?.version !== installation?.version) {
+    if (
+      next?.version !== installation?.version ||
+      next?.state === "installing" ||
+      installation?.state === "installing"
+    ) {
       lastCheck = undefined;
-      updateCheckError = "";
+      updateError = undefined;
     }
     installation = next;
     updateReadError = "";
   } catch (error) {
     installation = undefined;
     updateReadError = error instanceof Error ? error.message : String(error);
-  } finally {
-    readingUpdate = false;
-    paintUpdate();
   }
 }
-async function checkForUpdates(): Promise<void> {
-  if (checkingUpdate || readingUpdate || !installation) return;
-  checkingUpdate = true;
-  updateCheckError = "";
-  lastCheck = undefined;
+async function readUpdateStatus(): Promise<void> {
+  if (readingUpdate || updateAction) return;
+  readingUpdate = refreshInstallation();
+  await readingUpdate;
+  readingUpdate = undefined;
   paintUpdate();
+}
+function offeredUpdate(): string | undefined {
+  const result = lastCheck?.result;
+  if (
+    result &&
+    /^\d{4}\.\d{2}\.\d{2}-\d{1,5}$/.test(result) &&
+    installation &&
+    result !== installation.version &&
+    installation.state !== "installing"
+  )
+    return result;
+  return undefined;
+}
+async function runUpdate(action: UpdateAction): Promise<void> {
+  // A foreground click can arrive during a focus or timer refresh.
+  // Recheck eligibility with fresh local state instead of losing the click.
+  if (readingUpdate) await readingUpdate;
+  if (
+    updateAction ||
+    !installation ||
+    installation.state === "installing" ||
+    (action === "install" && !offeredUpdate())
+  )
+    return;
+  const previous = installation.version;
+  updateAction = action;
+  updateError = undefined;
+  if (action === "check") lastCheck = undefined;
+  paintUpdate();
+  let result: string | undefined;
   try {
-    const result = await request<string>("update-check");
-    lastCheck = { result, at: new Date() };
+    result = await request<string>(`update-${action}`);
   } catch (error) {
-    updateCheckError = error instanceof Error ? error.message : String(error);
+    updateError = {
+      action,
+      message: error instanceof Error ? error.message : String(error),
+    };
   } finally {
-    checkingUpdate = false;
-    await readUpdateStatus();
+    await refreshInstallation();
+    lastCheck = undefined;
+    updateAction = undefined;
   }
+  // A scheduled update can finish while the signed check is in flight.
+  if (
+    result &&
+    installation &&
+    !updateReadError &&
+    (result === "installed"
+      ? previous !== installation.version
+      : previous === installation.version)
+  ) {
+    lastCheck = {
+      result: result === installation.version ? "current" : result,
+      at: new Date(),
+    };
+  }
+  paintUpdate();
 }
 function paintUpdate(): void {
+  clearTimeout(updateRefresh);
   const panel = content.querySelector<HTMLElement>(".update-summary");
   if (!panel) return;
-  const check = panel.querySelector("button")!;
+  const check = panel.querySelector<HTMLButtonElement>(".check-update")!;
+  const install = panel.querySelector<HTMLButtonElement>(".install-update")!;
   const title = panel.querySelector("h2")!;
   const detail = panel.querySelector<HTMLElement>(".description")!;
   const automatic = content.querySelector<HTMLElement>(".automatic-updates")!;
   const { result, at } = lastCheck ?? {};
+  const available = offeredUpdate();
+  const installing =
+    updateAction === "install" || installation?.state === "installing";
+  const busy = installing || updateAction === "check";
   let headline = "Moon " + (installation?.version ?? loaded.version);
   let message = "Check for a newer signed release without installing it.";
-  if (checkingUpdate) {
+  if (installing) {
+    headline = available ? `Updating to Moon ${available}…` : "Updating Moon…";
+    message =
+      "You can keep working. Your open windows and Settings draft will stay in place.";
+  } else if (updateAction === "check") {
     headline = "Checking for updates…";
     message = "Moon is verifying the latest release from GitHub.";
   } else if (!installation) {
@@ -5650,9 +5712,15 @@ function paintUpdate(): void {
     else
       message =
         "Automatic updates are unavailable for this copy. Use the latest release to install Moon.";
-  } else if (updateCheckError) {
-    headline = "Update check failed";
-    message = updateCheckError;
+  } else if (updateError) {
+    headline =
+      updateError.action === "install"
+        ? "Update didn’t finish"
+        : "Update check failed";
+    message = updateError.message;
+  } else if (result === "installed") {
+    headline = `Moon ${installation.version} is installed`;
+    message = "Your workspaces and open windows are preserved.";
   } else if (result && at) {
     headline =
       result === "current"
@@ -5666,10 +5734,16 @@ function paintUpdate(): void {
   }
   if (title.textContent !== headline) title.textContent = headline;
   if (detail.textContent !== message) detail.textContent = message;
-  panel.classList.toggle("checking", checkingUpdate);
+  panel.classList.toggle("checking", busy);
+  const restoreFocus = !available && document.activeElement === install;
   check.hidden = installation === null || (!installation && !updateReadError);
   check.textContent = updateReadError ? "Retry status" : "Check for updates";
-  check.setAttribute("aria-disabled", String(checkingUpdate || readingUpdate));
+  check.classList.toggle("primary", !available);
+  check.setAttribute("aria-disabled", String(busy));
+  install.hidden = !available;
+  install.textContent = installing ? "Updating…" : "Update now";
+  install.setAttribute("aria-disabled", String(busy));
+  if (restoreFocus && !check.hidden) check.focus({ preventScroll: true });
   automatic.hidden = !installation;
   if (!installation) return;
   const { version, machine, architecture, state, next_ms } = installation;
@@ -5693,7 +5767,8 @@ function paintUpdate(): void {
     versionRow,
     infoRow("Update status", updateStates[state]),
   );
-  if (next_ms && !["installing", "pending"].includes(state)) {
+  const transitioning = ["installing", "pending", "finishing"].includes(state);
+  if (next_ms && !transitioning) {
     automatic.append(
       infoRow(
         "Next check",
@@ -5703,13 +5778,28 @@ function paintUpdate(): void {
       ),
     );
   }
+  // Read only local state while an automatic install can supersede the
+  // offer. Never start a network check on a timer or after navigating away.
+  if ((transitioning || available) && !readingUpdate && !updateAction) {
+    updateRefresh = setTimeout(() => {
+      if (panel.isConnected && !document.hidden) void readUpdateStatus();
+    }, 5000);
+  }
 }
 function renderUpdate(): void {
   const check = button(
     "Check for updates",
-    () => (updateReadError ? readUpdateStatus() : checkForUpdates()),
-    "primary",
+    () => (updateReadError ? readUpdateStatus() : runUpdate("check")),
+    "check-update primary",
   );
+  const install = button(
+    "Update now",
+    () => runUpdate("install"),
+    "install-update primary",
+  );
+  const actions = el("div", "actions update-actions");
+  // Keep Check in place so a second click doesn't start an installation.
+  actions.append(install, check);
   const panel = el("div", "row info-row card update-summary");
   const summary = el("div", "copy");
   summary.setAttribute("role", "status");
@@ -5717,7 +5807,7 @@ function renderUpdate(): void {
     el("h2", "", "Moon"),
     el("div", "description", "Reading update status…"),
   );
-  panel.append(icon("Update"), summary, check);
+  panel.append(icon("Update"), summary, actions);
   content.append(panel);
   const automatic = section("Automatic updates");
   automatic.classList.add("automatic-updates");
@@ -6058,6 +6148,9 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     finishWindowDrag();
     clearPreviews();
-  } else schedulePreviews();
+  } else {
+    schedulePreviews();
+    if (active === "Update" && !search) void readUpdateStatus();
+  }
 });
 void boot();

@@ -6,8 +6,8 @@ using System.IO;
 using System.Security.Principal;
 using System.Threading;
 
-// A short-lived scheduled action. No command, URL or path crosses from the
-// interactive desktop into this process. Setup owns all executable replacement.
+// A short-lived update action. No URL, command or path is accepted from
+// Settings. Setup owns all executable replacement.
 internal static class MoonUpdate
 {
     static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
@@ -191,27 +191,50 @@ internal static class MoonUpdate
         catch (UnauthorizedAccessException) { return null; }
     }
 
-    internal static void Check()
+    // Exit codes for the fixed "install" action, shared with moon-win. A
+    // successful launch is not proof of installation. Settings waits for
+    // Setup to publish the new version before reporting success.
+    // Bit 29 distinguishes our replies from Windows errors, e.g. access denied (5).
+    internal enum Result { Launched = 0, Busy = 0x20000001, Pending, Current, Held, Throttled }
+
+    internal static Result Check(bool onDemand = false)
     {
         var started = DateTime.UtcNow;
         if (Machine && !WindowsIdentity.GetCurrent().IsSystem) throw new UnauthorizedAccessException();
         bool created;
         using (var single = new Mutex(false, @"Global\" + Schedule.Name(), out created))
         {
-            if (!created) return;
+            if (!created) return Result.Busy;
             using (var key = Hive.OpenSubKey(Registration, true))
             {
-                if (key == null) return;
+                if (key == null) return Result.Busy;
                 string path;
                 using (var gate = Gate())
                 {
-                    if (gate == null) return;
+                    if (gate == null) return Result.Busy;
                     path = DirectoryOf(key);
-                    if (!IsCurrent(key, path)) return;
+                    if (!IsCurrent(key, path)) return Result.Busy;
                     LiveUpgrade.Run("live-recover", path);
+                    // Setup is taking over the installation gate. Never
+                    // remove its cache or launch a second installer in the gap.
+                    if (Value(key, "UpdateStatus") == "installing" &&
+                        !Schedule.IsDue(started, Value(key, "UpdateNext"), "installing"))
+                        return Result.Busy;
                     Clean(key, path);
-                    if (!ResolveTrial(key, path)) return;
-                    if (!Schedule.IsDue(started, Value(key, "UpdateNext"), Value(key, "UpdateStatus"))) return;
+                    if (!ResolveTrial(key, path)) return Result.Pending;
+                    if (onDemand)
+                    {
+                        // Multiple Settings windows and desktop sessions can
+                        // request the same machine task. Bound forced downloads
+                        // without changing the automatic check deadline.
+                        long last;
+                        if (long.TryParse(Value(key, "UpdateRequested"), NumberStyles.None, Invariant, out last) &&
+                            last <= started.Ticks && started.Ticks - last < TimeSpan.TicksPerMinute)
+                            return Result.Throttled;
+                        key.SetValue("UpdateRequested", started.Ticks.ToString(Invariant));
+                    }
+                    else if (!Schedule.IsDue(started, Value(key, "UpdateNext"), Value(key, "UpdateStatus")))
+                        return Result.Current;
                 }
                 try
                 {
@@ -221,7 +244,8 @@ internal static class MoonUpdate
                         key.SetValue("UpdateNext", Schedule.NextCheck(started));
                         key.SetValue("UpdateFailures", 0);
                         key.SetValue("UpdateStatus", "current");
-                        return;
+                        return feed.sequence > int.Parse(Value(key, "UpdateSequence"), Invariant) ?
+                            Result.Held : Result.Current;
                     }
                     using (var bytes = new MemoryStream((int)feed.Selected().bytes))
                     {
@@ -233,8 +257,9 @@ internal static class MoonUpdate
                         using (var gate = Gate())
                         {
                             if (gate == null || DirectoryOf(key) != path || !IsCurrent(key, path) ||
-                                !Newer(key, feed) || Value(key, "PendingUpdate") != null) return;
+                                !Newer(key, feed) || Value(key, "PendingUpdate") != null) return Result.Busy;
                             Install(key, path, feed, bytes, gate);
+                            return Result.Launched;
                         }
                     }
                 }
@@ -256,6 +281,7 @@ internal static class MoonUpdate
             string action = args[0];
             if (action == "query") { Console.WriteLine(Query()); return 0; }
             if (action == "check") { Check(); return 0; }
+            if (action == "install") return (int)Check(true);
             using (RegistryKey key = Hive.OpenSubKey(Registration, action == "unregister"))
             {
                 if (key == null)
@@ -270,7 +296,11 @@ internal static class MoonUpdate
                     Schedule.Configure(directory, false);
                     Clean(key, directory);
                 }
-                else if (action.StartsWith("live-", StringComparison.Ordinal)) LiveUpgrade.Run(action, directory);
+                else if (action.StartsWith("live-", StringComparison.Ordinal))
+                {
+                    if (action == "live-commit") Schedule.EnsureInstallTask(directory);
+                    LiveUpgrade.Run(action, directory);
+                }
                 else return 2;
             }
             return 0;

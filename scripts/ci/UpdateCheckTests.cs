@@ -57,9 +57,11 @@ internal static class UpdateCheckTests
         install.SetValue("Directory", directory);
         LiveUpgrade.Run("live-reset", directory);
         using (var task = new Mutex(false, @"Global\" + Schedule.Name()))
-            Require(MoonUpdate.Query() == "busy", "Settings raced a scheduled check.");
+            Require(MoonUpdate.Query() == "busy" && MoonUpdate.Check(true) == MoonUpdate.Result.Busy,
+                "Settings raced a scheduled check.");
         using (var gate = new Mutex(false, @"Global\MoonWM.InstallOrRemove"))
-            Require(MoonUpdate.Query() == "busy", "Settings raced Setup.");
+            Require(MoonUpdate.Query() == "busy" && MoonUpdate.Check(true) == MoonUpdate.Result.Busy,
+                "Settings raced Setup.");
         install.SetValue("UpdateStatus", "installing");
         Require(MoonUpdate.Query() == "busy", "Settings raced the Setup handoff.");
         install.DeleteValue("UpdateStatus");
@@ -69,6 +71,10 @@ internal static class UpdateCheckTests
         MoonUpdate.Check();
         Require((string)install.GetValue("UpdateStatus") == "current", "Replayed release was not ignored.");
         Require(install.GetValue("UpdateCache") == null, "Replayed release was staged.");
+        Require(MoonUpdate.Check(true) == MoonUpdate.Result.Held &&
+            MoonUpdate.Check(true) == MoonUpdate.Result.Throttled &&
+            install.GetValue("UpdateCache") == null, "A forced update bypassed the release floor or cooldown.");
+        install.DeleteValue("UpdateRequested");
 
         install.SetValue("UpdateFloor", UpdateBuild.Sequence);
         var next = (string)install.GetValue("UpdateNext");
@@ -82,7 +88,9 @@ internal static class UpdateCheckTests
             install.GetValue("UpdateCache") == null && !File.Exists(receipt),
             "A Settings query changed the schedule or staged an installer.");
         install.SetValue("UpdateSequence", "43");
-        Require(MoonUpdate.Query() == "current", "Settings offered the installed release.");
+        Require(MoonUpdate.Query() == "current" && MoonUpdate.Check(true) == MoonUpdate.Result.Current,
+            "Settings offered the installed release.");
+        install.DeleteValue("UpdateRequested");
         install.SetValue("UpdateSequence", UpdateBuild.Sequence);
         install.DeleteValue("UpdateNext");
         byte[] valid = File.ReadAllBytes(asset);
@@ -92,19 +100,42 @@ internal static class UpdateCheckTests
         try { MoonUpdate.Check(); throw new Exception("Staged damaged bytes."); }
         catch (InvalidDataException) { }
         Require(!File.Exists(receipt) && (int)install.GetValue("UpdateFailures") == 1, "Invalid retry state.");
+        try { MoonUpdate.Check(true); throw new Exception("Settings staged damaged bytes."); }
+        catch (InvalidDataException) { }
+        Require(!File.Exists(receipt) && (int)install.GetValue("UpdateFailures") == 2 &&
+            MoonUpdate.Check(true) == MoonUpdate.Result.Throttled,
+            "A manual request bypassed integrity verification or did not throttle retries.");
+        install.DeleteValue("UpdateRequested");
         File.WriteAllBytes(asset, valid);
         MoonUpdate.Check();
         Require(install.GetValue("UpdateCache") == null && !File.Exists(receipt), "Retry ignored backoff.");
 
-        install.DeleteValue("UpdateNext");
-        MoonUpdate.Check();
+        // A previous upgrade is awaiting the running daemon's acknowledgement.
+        // A manual request may finish it, but must never bypass the trial.
+        install.SetValue("UpdateStatus", "pending");
+        install.SetValue("PendingUpdate", UpdateBuild.Version);
+        install.SetValue("PendingSince", DateTime.UtcNow.Ticks.ToString());
+        using (var state = install.CreateSubKey("LiveUpgrade")) state.SetValue("Phase", "pending");
+        Require(MoonUpdate.Check(true) == MoonUpdate.Result.Pending && !File.Exists(receipt),
+            "A manual update overwrote an unconfirmed trial.");
+        using (var health = Registry.CurrentUser.CreateSubKey(@"Software\MoonWM\UpdateHealth"))
+            health.SetValue("User", UpdateBuild.Version + ":confirmed");
+        install.SetValue("UpdateNext", Schedule.NextCheck(DateTime.UtcNow));
+        Require(MoonUpdate.Check(true) == MoonUpdate.Result.Launched && install.GetValue("PendingUpdate") == null,
+            "A confirmed upgrade or a future automatic deadline blocked a manual update.");
+        Require(MoonUpdate.Check(true) == MoonUpdate.Result.Busy &&
+            MoonUpdate.Check() == MoonUpdate.Result.Busy && install.GetValue("UpdateCache") != null,
+            "Another check disturbed Setup while it was taking the lock.");
         var timer = Stopwatch.StartNew();
         while (!File.Exists(receipt) && timer.Elapsed < TimeSpan.FromSeconds(10)) Thread.Sleep(50);
         Require(File.Exists(receipt), "Verified installer did not launch.");
         Require(File.ReadAllText(receipt) ==
             "/MOONUPDATE /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS",
             "Wrong setup arguments.");
-        // A mapped probe may still be releasing its image on the first tick.
+        // The probe recorded the launch instead of committing Setup's usual
+        // status. Complete the handoff before the next local cleanup tick.
+        install.SetValue("UpdateStatus", "current");
+        install.SetValue("UpdateNext", Schedule.NextCheck(DateTime.UtcNow));
         while (true)
         {
             try { MoonUpdate.Check(); break; }
@@ -144,7 +175,7 @@ internal static class UpdateCheckTests
                     Registry.CurrentUser.DeleteSubKeyTree(scratch);
                 }
             }
-            Console.WriteLine("Verified 30-minute update checks, replay rejection, backoff, silent launch and cleanup.");
+            Console.WriteLine("Verified scheduled and manual updates, trial protection, replay and corruption rejection, backoff, silent launch and cleanup.");
             return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }

@@ -6,6 +6,7 @@ param(
     [string]$TestwinPath = (Join-Path $env:LOCALAPPDATA 'moon-dev\testwin.exe'),
     [string]$ReportPath = (Join-Path $env:LOCALAPPDATA 'moon-dev\integration-results.json'),
     [string]$LiveUpdateVersion,
+    [switch]$UpdateFromSettings,
     [string]$ProtectedCompanion,
     [switch]$GuardOnly,
     [switch]$StartupAssignmentOnly,
@@ -23,6 +24,10 @@ if ($ProtectedCompanion) {
     if (!$LiveUpdateVersion -or $ProtectedCompanion -ine (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Moon\moon.exe')) {
         throw 'A protected handoff requires the installed UIAccess companion.'
     }
+}
+if ($UpdateFromSettings) {
+    . (Join-Path $PSScriptRoot 'ci/require-hosted-desktop.ps1')
+    if (!$LiveUpdateVersion -or !$env:WINDOWS_TARGET) { throw 'Missing hosted update fixture.' }
 }
 if ($MixedDpiOnly) {
     . (Join-Path $PSScriptRoot 'ci/require-hosted-desktop.ps1')
@@ -563,8 +568,18 @@ try {
         if ($oldOwner -ne $ownedDaemon -or (Invoke-Moon query stats).version -eq $LiveUpdateVersion) {
             throw 'Unexpected original daemon identity.'
         }
-        $task = if ($ProtectedCompanion) { 'MoonWM.Update.Machine' } else { 'MoonWM.Update.' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
-        Start-ScheduledTask -TaskName $task
+        if ($UpdateFromSettings) {
+            $source = 'Settings'
+            $env:MOON_TEST_UPDATE_SCOPE = if ($ProtectedCompanion) { 'Machine' } else { 'User' }
+            try {
+                cargo test --locked --target $env:WINDOWS_TARGET -p moon-win --lib -- --ignored --exact --nocapture installation::updates::fixture::settings_installs_signed_fixture
+                if ($LASTEXITCODE) { throw 'The non-administrator Settings update request failed.' }
+            } finally { $env:MOON_TEST_UPDATE_SCOPE = $null }
+        } else {
+            $source = 'scheduled'
+            $task = if ($ProtectedCompanion) { 'MoonWM.Update.Machine' } else { 'MoonWM.Update.' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+            Start-ScheduledTask -TaskName $task
+        }
         Wait-Until -Seconds 120 -Description 'newly installed release adopts all four windows' -Condition {
             $record = Read-Recovery
             if ($record.owner -eq $oldOwner) { return $false }
@@ -576,7 +591,7 @@ try {
         [IO.File]::WriteAllText((Join-Path $testDirectory 'after-update.json'), $after, $utf8)
         if ($before -cne $after) { throw 'Update changed workspace trees, focus or placements.' }
         Assert-Placements
-        Record-Pass "scheduled update to $LiveUpdateVersion preserves workspace trees, focus, hidden windows and native frames"
+        Record-Pass "$source update to $LiveUpdateVersion preserves workspace trees, focus, hidden windows and native frames"
         $null = Invoke-Moon exit
         Wait-Until -Description 'all four original windows regain their frames after updating' -Condition {
             @([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -eq 4 -and

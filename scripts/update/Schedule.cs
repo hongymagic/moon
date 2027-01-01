@@ -35,13 +35,31 @@ internal static class Schedule
         return "MoonWM.Update." + (UpdateBuild.Protected ? "Machine" : WindowsIdentity.GetCurrent().User.Value);
     }
 
-    // Register from setup's pinned copy. The task has no parameters supplied by
-    // its caller. InteractiveToken preserves per-user scope without a password.
+    // Settings never receives write access to the recurring SYSTEM task.
+    // Give interactive users read/execute on a separate, argument-free
+    // request. Neither task substitutes caller data into its action.
+    internal const string InstallTask = "MoonWM.UpdateNow.Machine";
+
     internal static void Configure(string directory, bool enabled)
+    {
+        ConfigureTask(directory, enabled, false);
+        if (UpdateBuild.Protected) ConfigureTask(directory, enabled, true);
+    }
+
+    // Live installs preserve the existing schedule. Add the on-demand action
+    // when an installation from before Settings could request updates migrates.
+    internal static void EnsureInstallTask(string directory)
+    {
+        if (UpdateBuild.Protected && UpdateBuild.Sequence != "0")
+            ConfigureTask(directory, true, true);
+    }
+
+    static void ConfigureTask(string directory, bool enabled, bool onDemand)
     {
         bool machine = UpdateBuild.Protected;
         string account = machine ? "S-1-5-18" : WindowsIdentity.GetCurrent().User.Value;
-        string name = Name();
+        string name = onDemand ? InstallTask : Name();
+        string operation = onDemand ? "install" : "check";
         string file = Path.Combine(directory, "MoonUpdate.exe");
         dynamic scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true));
         scheduler.Connect();
@@ -55,13 +73,19 @@ internal static class Schedule
             dynamic actions = previous.Definition.Actions;
             if (actions.Count != 1 || actions[1].Type != 0 ||
                 !String.Equals((string)actions[1].Path, file, StringComparison.OrdinalIgnoreCase) ||
-                (string)actions[1].Arguments != "check")
+                (onDemand && !String.Equals((string)actions[1].WorkingDirectory, directory, StringComparison.OrdinalIgnoreCase)) ||
+                (string)actions[1].Arguments != operation)
                 throw new InvalidOperationException("Another task uses Moon's update task name.");
             if (!enabled) folder.DeleteTask(name, 0);
+            // Do not reset an administrator's choice to disable the task,
+            // or replace the task that launched this very installer.
+            if (onDemand) return;
         }
         if (!enabled) return;
         dynamic definition = scheduler.NewTask(0);
-        definition.RegistrationInfo.Description = "Check for signed Moon updates and recover interrupted installations.";
+        definition.RegistrationInfo.Description = onDemand ?
+            "Install the latest signed Moon update when requested from Settings." :
+            "Check for signed Moon updates and recover interrupted installations.";
         definition.Principal.UserId = account;
         int logon = machine ? 5 : 3; // ServiceAccount or InteractiveToken
         definition.Principal.LogonType = logon;
@@ -71,15 +95,20 @@ internal static class Schedule
         definition.Settings.StopIfGoingOnBatteries = false;
         definition.Settings.MultipleInstances = 2; // IgnoreNew
         definition.Settings.ExecutionTimeLimit = "PT12M";
-        dynamic trigger = definition.Triggers.Create(1); // time trigger with indefinite repetition
-        trigger.StartBoundary = DateTime.UtcNow.AddMinutes(TaskMinutes).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
-        trigger.Repetition.Interval = "PT" + TaskMinutes.ToString(CultureInfo.InvariantCulture) + "M";
+        definition.Settings.AllowDemandStart = true;
+        if (!onDemand)
+        {
+            dynamic trigger = definition.Triggers.Create(1); // time trigger with indefinite repetition
+            trigger.StartBoundary = DateTime.UtcNow.AddMinutes(TaskMinutes).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+            trigger.Repetition.Interval = "PT" + TaskMinutes.ToString(CultureInfo.InvariantCulture) + "M";
+        }
         dynamic action = definition.Actions.Create(0);
         action.Path = file;
         action.WorkingDirectory = directory;
-        action.Arguments = "check";
+        action.Arguments = operation;
         // Create-only if absent. A machine task is writable only by SYSTEM and administrators.
-        object permissions = machine ? (object)"D:P(A;;FA;;;SY)(A;;FA;;;BA)" : null;
+        object permissions = machine ?
+            (object)("D:P(A;;FA;;;SY)(A;;FA;;;BA)" + (onDemand ? "(A;;FRFX;;;IU)" : "")) : null;
         folder.RegisterTaskDefinition(name, definition, previous == null ? 2 : 4, account, null, logon, permissions);
     }
 }

@@ -29,6 +29,8 @@ only controls whether Moon starts when you sign in.
 Open **Settings → Update** to see the installed version, edition and last
 automatic update result. **Check for updates** checks the signed release on
 GitHub. It leaves your draft and the automatic installation schedule alone.
+When a newer release is available, choose **Update now** to install it
+without waiting for the next check. You can keep working while it downloads.
 **View release** opens the release notes and downloads in your browser.
 Copies without a registered updater can use that link to get the installer.
 
@@ -37,6 +39,11 @@ run about every 30 minutes. If a download fails, Moon retries automatically.
 Updates wait for a quiet moment on your unlocked desktop. Moon avoids
 switching during a drag, an active game, a fullscreen presentation or a
 credential prompt.
+
+If **Update status** says Moon is still switching versions, leave Moon
+running on an unlocked, idle desktop. Moon waits for the previous update
+to finish before installing another. Once the new version starts successfully,
+**Update now** can finish cleanup and start the next update in one step.
 
 Moon hands your workspace trees, focus and window placements to the new
 process. You can leave Settings open, including an unsaved draft. The next

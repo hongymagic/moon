@@ -373,7 +373,7 @@ internal static class LiveUpgrade
                         goto case "live-remove";
                     case "live-remove":
                         if (state != null) Recover(key, state, directory, action);
-                        foreach (string value in new[] { "PendingUpdate", "PendingSince", "UpdateNext", "UpdateFailures", "UpdateStatus",
+                        foreach (string value in new[] { "PendingUpdate", "PendingSince", "UpdateNext", "UpdateFailures", "UpdateStatus", "UpdateRequested",
                             "UpdateVersion", "UpdateCommit", "UpdateSequence", "UpdateFloor", "UpdateArchitecture" })
                             key.DeleteValue(value, false);
                         if (action == "live-reset") Publish(key);

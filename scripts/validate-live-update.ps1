@@ -16,18 +16,20 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'install-common.ps1')
 . (Join-Path $PSScriptRoot 'package-target.ps1')
+. (Join-Path $PSScriptRoot 'validate-setup-updates.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 $arch = (Get-MoonPackageTarget $Target).arch
 $scope = if ($Protected) { 'Machine' } else { 'User' }
 $editionName = if ($Protected) { 'uiaccess' } else { 'user-setup' }
 $registration = if ($Protected) { 'HKLM:\Software\MoonWM\MachineInstall' } else { 'HKCU:\Software\MoonWM\UserInstall' }
 $task = if ($Protected) { 'MoonWM.Update.Machine' } else { 'MoonWM.Update.' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+$demand = 'MoonWM.UpdateNow.Machine'
 $programFiles = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Moon'
 if (!$PackageOnly) {
     . (Join-Path $PSScriptRoot 'ci/require-hosted-desktop.ps1')
     if ((Test-Path -LiteralPath 'HKCU:\Software\MoonWM\UserInstall') -or (Test-Path -LiteralPath 'HKLM:\Software\MoonWM\MachineInstall') -or
         ($Protected -and (!(Test-MoonAdministrator) -or (Test-Path -LiteralPath $programFiles))) -or
-        (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) {
+        (Get-ScheduledTask -TaskName $task,$demand -ErrorAction SilentlyContinue)) {
         throw 'Live update checks require an unoccupied disposable desktop.'
     }
 }
@@ -59,6 +61,63 @@ function New-Fixture([string]$Version, [string]$Sequence, [string]$Commit, [stri
         throw 'Unexpected setup version.'
     }
     return $package.installer
+}
+
+function Test-UpdateRoute([bool]$FromSettings) {
+    Invoke-FixtureSetup $initial @("/DIR=$install")
+    $definition = Get-ScheduledTask -TaskName $task
+    $runLevel = if ($Protected) { 'Highest' } else { 'Limited' }
+    if ($definition.Actions.Execute -ine (Join-Path $install 'MoonUpdate.exe') -or $definition.Actions.Arguments -cne 'check' -or
+        $definition.Principal.RunLevel -ne $runLevel -or $definition.Triggers.Repetition.Interval -ne 'PT15M') {
+        throw 'Incorrect update task.'
+    }
+    $offline = [IO.Directory]::CreateDirectory((Join-Path $install '.feed'))
+    Copy-Item -LiteralPath $next,$metadata -Destination $offline.FullName
+    $daemon = Join-Path $install 'moon.exe'
+    $parameters = @{ MoonPath=$daemon; ReportPath=(Join-Path $root 'target\live-update-results.json') }
+    if ($Protected) {
+        $parameters = @{ MoonPath=$client; ProtectedCompanion=$daemon; ReportPath=(Join-Path $root 'target\live-update-machine-results.json') }
+        $firstSigner = (Get-AuthenticodeSignature -LiteralPath $daemon).SignerCertificate.Thumbprint
+        Assert-MoonInstallTask $install
+        if (!$FromSettings) {
+            # Model an older install with only its original automatic task.
+            Unregister-ScheduledTask -TaskName $demand -Confirm:$false
+        }
+    }
+    if ($FromSettings) {
+        $parameters.ReportPath = Join-Path $root "target\integration-logs\settings-update-$scope.json"
+        Set-ItemProperty -LiteralPath $registration -Name UpdateNext -Value ([DateTime]::UtcNow.AddMinutes(30).Ticks.ToString())
+        Set-ItemProperty -LiteralPath $registration -Name UpdateStatus -Value 'current'
+    }
+    & (Join-Path $PSScriptRoot 'integration.ps1') @parameters -TestwinPath $TestWindow -LiveUpdateVersion $targetVersion -UpdateFromSettings:$FromSettings
+
+    $health = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\MoonWM\UpdateHealth' -Name $scope
+    if ($health -cne ($targetVersion + ':confirmed')) { throw 'The replacement daemon did not report a healthy startup.' }
+    Assert-MoonInstallTask $install -Absent:(!$Protected)
+    Start-ScheduledTask -TaskName $task
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        Start-Sleep -Milliseconds 250
+        if ([DateTime]::UtcNow -gt $deadline) { throw 'The updater did not finalize its trial.' }
+    } while ((Test-Path -LiteralPath "$registration\LiveUpgrade") -or (Test-Path -LiteralPath "$install\.moon-previous") -or
+             (Test-Path -Path "$install\.moon-update-*") -or (Get-ScheduledTask -TaskName $task).State -eq 'Running')
+    foreach ($name in 'moon.exe','moon-settings.exe') {
+        if ((Get-Item -LiteralPath (Join-Path $install $name)).VersionInfo.ProductVersion -cne $targetVersion) {
+            throw "Incorrect version after updating $name."
+        }
+    }
+    if ($Protected) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $daemon
+        if ($signature.Status -ne 'Valid' -or (Test-Path -LiteralPath "Cert:\LocalMachine\Root\$firstSigner")) {
+            throw 'The previous signer was retained or the replacement UIAccess signature is invalid.'
+        }
+    }
+    $offline.Delete($true)
+    Invoke-FixtureSetup $uninstaller @()
+    if ((Test-Path -LiteralPath $registration) -or (Test-Path -LiteralPath $install) -or
+        (Get-ScheduledTask -TaskName $task,$demand -ErrorAction SilentlyContinue)) {
+        throw 'The updated uninstall left a task, registration or files behind.'
+    }
 }
 
 $original = @($env:MOON_RELEASE_VERSION,$env:MOON_UPDATE_SEQUENCE,$env:MOON_UPDATE_COMMIT)
@@ -106,49 +165,8 @@ try {
     Write-Host "Built and signed two-version $arch $scope update fixture."
     if ($PackageOnly) { return }
 
-    Invoke-FixtureSetup $initial @("/DIR=$install")
-    $definition = Get-ScheduledTask -TaskName $task
-    $runLevel = if ($Protected) { 'Highest' } else { 'Limited' }
-    if ($definition.Actions.Execute -ine (Join-Path $install 'MoonUpdate.exe') -or $definition.Actions.Arguments -cne 'check' -or
-        $definition.Principal.RunLevel -ne $runLevel -or $definition.Triggers.Repetition.Interval -ne 'PT15M') {
-        throw 'Incorrect update task.'
-    }
-    $offline = [IO.Directory]::CreateDirectory((Join-Path $install '.feed'))
-    Copy-Item -LiteralPath $next,$metadata -Destination $offline.FullName
-    $daemon = Join-Path $install 'moon.exe'
-    $parameters = @{ MoonPath=$daemon; ReportPath=(Join-Path $root 'target\live-update-results.json') }
-    if ($Protected) {
-        $parameters = @{ MoonPath=$client; ProtectedCompanion=$daemon; ReportPath=(Join-Path $root 'target\live-update-machine-results.json') }
-        $firstSigner = (Get-AuthenticodeSignature -LiteralPath $daemon).SignerCertificate.Thumbprint
-    }
-    & (Join-Path $PSScriptRoot 'integration.ps1') @parameters -TestwinPath $TestWindow -LiveUpdateVersion $targetVersion
-
-    $health = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\MoonWM\UpdateHealth' -Name $scope
-    if ($health -cne ($targetVersion + ':confirmed')) { throw 'The replacement daemon did not report a healthy startup.' }
-    Start-ScheduledTask -TaskName $task
-    $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    do {
-        Start-Sleep -Milliseconds 250
-        if ([DateTime]::UtcNow -gt $deadline) { throw 'The updater did not finalize its trial.' }
-    } while ((Test-Path -LiteralPath "$registration\LiveUpgrade") -or (Test-Path -LiteralPath "$install\.moon-previous") -or
-             (Test-Path -Path "$install\.moon-update-*") -or (Get-ScheduledTask -TaskName $task).State -eq 'Running')
-    foreach ($name in 'moon.exe','moon-settings.exe') {
-        if ((Get-Item -LiteralPath (Join-Path $install $name)).VersionInfo.ProductVersion -cne $targetVersion) {
-            throw "Incorrect version after updating $name."
-        }
-    }
-    if ($Protected) {
-        $signature = Get-AuthenticodeSignature -LiteralPath $daemon
-        if ($signature.Status -ne 'Valid' -or (Test-Path -LiteralPath "Cert:\LocalMachine\Root\$firstSigner")) {
-            throw 'The previous signer was retained or the replacement UIAccess signature is invalid.'
-        }
-    }
-    $offline.Delete($true)
-    Invoke-FixtureSetup $uninstaller @()
-    if ((Test-Path -LiteralPath $registration) -or (Test-Path -LiteralPath $install) -or
-        (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) {
-        throw 'The updated uninstall left a task, registration or files behind.'
-    }
+    Test-UpdateRoute -FromSettings $false
+    Test-UpdateRoute -FromSettings $true
 } finally {
     $key.Dispose()
     $env:MOON_RELEASE_VERSION,$env:MOON_UPDATE_SEQUENCE,$env:MOON_UPDATE_COMMIT = $original
