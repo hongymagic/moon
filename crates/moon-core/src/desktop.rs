@@ -83,6 +83,10 @@ pub struct WindowStatus {
     pub can_group: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tab: Option<TabStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement_candidate: Option<crate::world::SavedPlacement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remembered_placement: Option<crate::world::SavedPlacement>,
     pub can_drop: bool,
     pub can_pin: bool,
     pub can_stash: bool,
@@ -295,6 +299,8 @@ pub fn catalog(
                         .expect("group member"),
                     selected: group.active == id,
                 }),
+                placement_candidate: world.placement_candidate(id),
+                remembered_placement: world.saved_placement(id).cloned(),
                 can_drop: !session_suspended && world.can_drop(id),
                 can_pin: !session_suspended && world.can_pin(id),
                 can_stash: !session_suspended && world.can_stash(id),

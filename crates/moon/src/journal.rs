@@ -1,5 +1,6 @@
 //! Write-ahead recovery record. Persisted before the first effect on any window.
 mod layouts;
+pub(crate) mod placements;
 use anyhow::{Context, Result, bail};
 use layouts::Layouts;
 use moon_core::{geometry::Rect, ids::WindowId};
@@ -341,6 +342,31 @@ impl PendingFiles {
     }
 }
 
+// A concurrently spawned process can briefly inherit the file description on
+// Unix. Release the lock at the end of this transaction even during a spawn.
+struct StateLock(File);
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn try_lock_state(path: &Path) -> Result<Option<StateLock>> {
+    let parent = path.parent().context("state file has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(StateLock(lock))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 pub struct WorkspaceHistory {
     path: PathBuf,
     pub saved: Arc<AppWorkspaces>,
@@ -409,20 +435,8 @@ impl WorkspaceHistory {
         Ok(Some(values))
     }
 
-    fn try_lock(&self) -> Result<Option<File>> {
-        let parent = self.path.parent().context("app workspace history has no parent directory")?;
-        fs::create_dir_all(parent)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.path.with_extension("lock"))?;
-        match lock.try_lock() {
-            Ok(()) => Ok(Some(lock)),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(error.into()),
-        }
+    fn try_lock(&self) -> Result<Option<StateLock>> {
+        try_lock_state(&self.path)
     }
 
     fn defer(&mut self, changes: &AppWorkspaces) -> Result<()> {
