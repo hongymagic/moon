@@ -73,9 +73,19 @@ pub struct CatalogWindow {
     pub rules: Vec<RuleExplanation>,
 }
 #[derive(Debug, Serialize)]
+pub struct TabStatus {
+    pub group: String,
+    pub index: usize,
+    pub selected: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct WindowStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tile_minimum: Option<crate::geometry::Size>,
+    pub can_group: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<TabStatus>,
     pub can_drop: bool,
     pub can_pin: bool,
     pub can_stash: bool,
@@ -284,6 +294,16 @@ pub fn catalog(
             rect,
             state: WindowStatus {
                 tile_minimum: world.tile_minimum(id),
+                can_group: !session_suspended && world.can_group(id),
+                tab: world.tab_group(id).map(|group| TabStatus {
+                    group: group.members[0].0.to_string(),
+                    index: group
+                        .members
+                        .iter()
+                        .position(|&member| member == id)
+                        .expect("group member"),
+                    selected: group.active == id,
+                }),
                 can_drop: !session_suspended && world.can_drop(id),
                 can_pin: !session_suspended && world.can_pin(id),
                 can_stash: !session_suspended && world.can_stash(id),
@@ -364,7 +384,11 @@ impl Layout {
     /// Navigation is restored as part of a layout edit, but changing just
     /// focus or the active workspace must not replace an existing checkpoint.
     fn changed(before: &World, after: &World) -> bool {
-        before.workspaces.iter().map(|ws| &ws.tree).ne(after.workspaces.iter().map(|ws| &ws.tree))
+        before
+            .workspaces
+            .iter()
+            .map(|ws| (&ws.tree, &ws.tabs))
+            .ne(after.workspaces.iter().map(|ws| (&ws.tree, &ws.tabs)))
             || before.windows.len() != after.windows.len()
             || before.windows.iter().any(|(id, window)| {
                 after
@@ -435,7 +459,13 @@ impl Checkpoint {
                 .layout
                 .workspaces
                 .iter()
-                .map(|ws| size_of::<Workspace>() + ws.name.capacity() + ws.tree.heap_bytes())
+                .map(|ws| {
+                    size_of::<Workspace>()
+                        + ws.name.capacity()
+                        + ws.tree.heap_bytes()
+                        + ws.tabs.capacity() * size_of::<crate::world::TabGroup>()
+                        + ws.tabs.iter().map(|g| g.heap_bytes()).sum::<usize>()
+                })
                 .sum::<usize>()
             + map(&self.layout.windows)
             + map(&self.layout.active)
@@ -508,6 +538,7 @@ impl LayoutUndo {
                 | Event::MonitorsChanged(_)
                 | Event::PlacementRejected(_)
                 | Event::NativeFullscreen { .. }
+                | Event::GamesChanged(_)
                 | Event::Command(
                     Command::Close
                         | Command::Exec(_)

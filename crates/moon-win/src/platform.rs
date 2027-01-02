@@ -1677,6 +1677,31 @@ pub fn set_hidden_if(id: WindowId, hidden: bool, current: impl Fn() -> bool) -> 
     fallback_visibility_if(id, hidden, current)
 }
 
+/// Inactive tabs on the visible workspace stay ordinary top-level windows
+/// in the Windows task switcher. Park before lifting any previous shell cloak.
+pub fn park_tab_if(id: WindowId, current: impl Fn() -> bool) -> Result<()> {
+    fallback_visibility_if(id, true, &current)?;
+    if current() && cloaked(id)? != 0 {
+        // SWP_ASYNCWINDOWPOS may still be queued on the app's thread. Never
+        // reveal the old on-screen position, even on a slow or hung target.
+        for _ in 0..10 {
+            if !current() {
+                return Ok(());
+            }
+            if parked_offscreen(id) && current() {
+                return set_hidden_if(id, false, &current).map(|_| ());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        return Err(windows::core::Error::new(E_FAIL, "Tab did not move off screen before reveal"));
+    }
+    Ok(())
+}
+
+pub fn parked_offscreen(id: WindowId) -> bool {
+    window_rect(id).is_ok_and(|rect| rect.x.abs_diff(-32000) <= 1 && rect.y.abs_diff(-32000) <= 1)
+}
+
 pub fn fallback_visibility(id: WindowId, hidden: bool) -> Result<HideMethod> {
     fallback_visibility_if(id, hidden, || true)
 }

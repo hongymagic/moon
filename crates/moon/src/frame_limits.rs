@@ -1,5 +1,9 @@
 //! A size is evidence only after the same target and settled size recur.
-use moon_core::geometry::{Rect, Size};
+use moon_core::{
+    geometry::{Rect, Size},
+    world::Placement,
+};
+use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct Refusal {
@@ -52,6 +56,15 @@ impl Refusal {
 pub(super) fn confirms(limit: Size, reply: Size) -> bool {
     (limit.width == 0 || reply.width.abs_diff(limit.width) <= 1)
         && (limit.height == 0 || reply.height.abs_diff(limit.height) <= 1)
+}
+
+/// A parked tab still supplies the minimum for its visible tile. An
+/// ordinary hidden workspace has no live split to adjust.
+pub(super) fn probe_due(placement: &Placement, elapsed: Duration) -> bool {
+    (placement.visible || placement.parked_tab)
+        && !placement.fullscreen
+        && !placement.floating
+        && elapsed >= Duration::from_secs(2)
 }
 
 pub(super) fn relaxed(limit: Size, observed: Size) -> bool {
@@ -116,6 +129,30 @@ mod tests {
                 if i < 2 { Response::Reposition } else { Response::Float }
             );
         }
+    }
+
+    #[test]
+    fn the_two_second_probe_includes_parked_members_of_visible_groups() {
+        let mut p = Placement {
+            id: moon_core::ids::WindowId(1),
+            rect: Rect::new(0, 0, 720, 600),
+            visible: true,
+            parked_tab: false,
+            floating: false,
+            fullscreen: false,
+        };
+        let interval = Duration::from_secs(2);
+        assert!(probe_due(&p, interval));
+        p.visible = false;
+        assert!(!probe_due(&p, interval));
+        p.parked_tab = true;
+        assert!(!probe_due(&p, Duration::from_millis(1999)));
+        assert!(probe_due(&p, interval));
+        p.fullscreen = true;
+        assert!(!probe_due(&p, interval));
+        p.fullscreen = false;
+        p.floating = true;
+        assert!(!probe_due(&p, interval));
     }
 
     #[test]

@@ -49,6 +49,51 @@ function Test-WorkspaceDrop([long]$Source,[long]$Destination,[string]$Zone) {
     }
 }
 
+function Test-WorkspaceTabs([long]$Editor,[long]$Browser,[long]$Terminal) {
+    $hosted = $WorkspaceToolsOnly -and $env:GITHUB_ACTIONS -eq 'true' -and
+        $env:MOON_TEST_RUNNER_ENVIRONMENT -eq 'github-hosted' -and $env:RUNNER_OS -eq 'Windows'
+    if ($hosted) {
+        Initialize-WorkspaceDrag
+        Focus-EffectWindow $Browser
+        Focus-EffectWindow $Terminal
+    }
+    $before = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+    $null = Invoke-Moon window $Terminal group-with $Browser
+    Wait-WorkspaceLayout
+    $editorFrame = [MoonIntegrationNative]::Frame($Editor)
+    $slot = [MoonIntegrationNative]::Frame($Terminal)
+    if ([MoonIntegrationNative]::Cloaked($Browser) -ne 0 -or
+        ([MoonIntegrationNative]::Frame($Browser)).Left -gt -30000) {
+        throw 'The inactive tab must stay selectable in Windows and outside the visible desktop.'
+    }
+    if ($hosted) {
+        Assert-HelperIdentity $Browser
+        Assert-HelperIdentity $Terminal
+        [MoonWorkspaceDrag]::SwitchTab($Terminal,$helper.Id)
+        Wait-Until -Description 'native Alt+Tab selects the other member of the group' -Condition {
+            [MoonIntegrationNative]::GetForegroundWindow().ToInt64() -eq $Browser -and
+                [long](Invoke-Moon query world).focused -eq $Browser
+        }
+        Record-Pass 'native Alt+Tab selects the parked group member'
+    } else {
+        $null = Invoke-Moon tab previous
+    }
+    Wait-WorkspaceLayout
+    if (!(Test-EffectFrame ([MoonIntegrationNative]::Frame($Browser)) $slot) -or
+        !(Test-EffectFrame ([MoonIntegrationNative]::Frame($Editor)) $editorFrame)) {
+        throw 'Switching tabs moved a neighboring window or failed to replace the selected member.'
+    }
+    $null = Invoke-Moon tab next
+    Wait-WorkspaceLayout
+    if (!(Test-EffectFrame ([MoonIntegrationNative]::Frame($Terminal)) $slot)) { throw 'Cycling did not preserve the slot.' }
+    $null = Invoke-Moon undo
+    Wait-WorkspaceLayout
+    if ((@(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress) -ne $before) {
+        throw 'Undo did not restore the four separate native tiles.'
+    }
+    Record-Pass 'one grouped tile cycles in place and Undo restores the neighboring windows'
+}
+
 function Test-WorkspaceTools {
     Wait-WorkspaceLayout
     $tiles = @(Invoke-Moon query windows | Sort-Object { $_.rect.x })
@@ -135,6 +180,7 @@ function Test-WorkspaceTools {
     Record-Pass 'swap and split previews match frame placement, reject stale edits and support Undo'
     Test-WorkspaceDrag
     Wait-WorkspaceLayout
+    Test-WorkspaceTabs $a $c $b
 
     foreach ($id in @($b,$c,$d)) {
         $null = Invoke-Moon window $id move-to-workspace 2
@@ -205,4 +251,7 @@ function Test-WorkspaceTools {
         throw 'The scratchpad window did not return to hidden state.'
     }
     Record-Pass 'pinned and scratchpad windows follow their expected visibility on both pages'
+    $null = Invoke-Moon window $d group-with $c
+    Wait-WorkspaceLayout
+    if (([MoonIntegrationNative]::Frame($c)).Left -gt -30000) { throw 'Expected a parked tab at shutdown.' }
 }
