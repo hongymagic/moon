@@ -12,6 +12,16 @@ pub struct Target {
     pub process_birth: String,
 }
 impl Target {
+    pub fn from_catalog(value: &serde_json::Value) -> Option<Self> {
+        let target = Self {
+            id: value.get("id")?.as_str()?.into(),
+            process_id: value.get("process_id")?.as_str()?.into(),
+            process_birth: value.get("process_birth")?.as_str()?.into(),
+        };
+        target.numbers()?;
+        Some(target)
+    }
+
     pub fn numbers(&self) -> Option<(u64, u32, u64)> {
         fn decimal(value: &str) -> Option<u64> {
             if value.is_empty() || value.len() > 20 || !value.bytes().all(|b| b.is_ascii_digit()) {
