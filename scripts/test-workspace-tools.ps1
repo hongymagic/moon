@@ -127,8 +127,8 @@ function Test-WorkspaceTools {
         } else {
             $null = Invoke-Moon workspace 2
             Wait-WorkspaceLayout
-            $home = @(Invoke-Moon query windows | Where-Object visible)
-            if ($home.Count -ne 3 -or $home.id -contains $a) { throw 'Leaving did not return the borrowed tile.' }
+            $homeTiles = @(Invoke-Moon query windows | Where-Object visible)
+            if ($homeTiles.Count -ne 3 -or $homeTiles.id -contains $a) { throw 'Leaving did not return the borrowed tile.' }
             $null = Invoke-Moon workspace 1
         }
         Wait-WorkspaceLayout
