@@ -184,6 +184,26 @@ mod tests {
     }
 
     #[test]
+    fn a_loan_supplies_the_only_tile_on_an_empty_workspace() {
+        let mut w = World::new(Config::default(), vec![monitor(1, 0)]).unwrap();
+        apply(&mut w, Event::Command(Command::Workspace("4".into())));
+        apply(&mut w, Event::WindowAdded(window(3)));
+        apply(&mut w, Event::Command(Command::Workspace("1".into())));
+        let host = w.current_workspace();
+        let original = w.plan();
+        apply(&mut w, action(WindowAction::BorrowHere));
+        let plan = w.plan();
+        assert_eq!(plan.focus, Some(ID));
+        assert_eq!(plan.placements.len(), 1);
+        assert_eq!(plan.placements[0].id, ID);
+        assert!(plan.placements[0].visible);
+        assert_eq!(plan.placements[0].rect, w.tiling_area(host));
+        assert!(w.workspaces[host.index()].tree.is_empty());
+        apply(&mut w, action(WindowAction::ReturnBorrowed));
+        assert_eq!(w.plan(), original);
+    }
+
+    #[test]
     fn borrowing_survives_closing_neighbors_and_ends_with_the_window() {
         let mut w = fixture();
         let mut control = w.clone();

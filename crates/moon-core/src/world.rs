@@ -319,6 +319,7 @@ pub enum Control {
     Settings,
     Overview,
     Undo,
+    Redo,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
@@ -816,9 +817,6 @@ impl World {
         workspace: &Workspace,
         monitor: &Monitor,
     ) -> (BTreeMap<WindowId, Rect>, Vec<Rect>) {
-        let gaps = self.config.gaps_for(workspace.id.index(), &monitor.name);
-        let gap = (f64::from(gaps.inner) * monitor.scale).round() as i32;
-        let area = self.tiling_area(workspace.id);
         // Compose the same complete tree that will receive arriving windows.
         // Removing a minimized sibling first can collapse a nested split and
         // change how much room is reserved for the rest of that group.
@@ -826,6 +824,12 @@ impl World {
         let pending = self.project_reservations(workspace.id, &mut tree);
         self.exclude_unavailable(workspace.id, &mut tree);
         self.project_loan(workspace.id, &mut tree);
+        if tree.is_empty() {
+            return Default::default();
+        }
+        let gaps = self.config.gaps_for(workspace.id.index(), &monitor.name);
+        let gap = (f64::from(gaps.inner) * monitor.scale).round() as i32;
+        let area = self.tiling_area(workspace.id);
         let cap = self.config.single_window_max_width;
         let area = if cap > 0 && tree.len() == 1 {
             area.centered(Size {
@@ -884,6 +888,9 @@ impl World {
             })
     }
     fn exclude_unavailable(&self, workspace: WorkspaceId, tree: &mut Cow<'_, Tree>) {
+        if tree.is_empty() {
+            return;
+        }
         // Keep the saved slot, but give desktop siblings its space and skip it
         // during directional navigation while the game owns its window.
         for (&id, window) in &self.windows {
@@ -1433,6 +1440,7 @@ impl World {
             Command::Settings => effects.control = Some(Control::Settings),
             Command::Overview => effects.control = Some(Control::Overview),
             Command::Undo => effects.control = Some(Control::Undo),
+            Command::Redo => effects.control = Some(Control::Redo),
         }
         Ok(())
     }

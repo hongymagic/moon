@@ -382,6 +382,7 @@ moon explain                 Explain window assignments and exclusions\n\
 moon settings                Open Moon Settings\n\
 moon overview                Search and arrange managed windows\n\
 moon undo                    Undo the last deliberate layout change\n\
+moon redo                    Reapply an undone layout change\n\
 moon window ID focus|float|tile|move-to-workspace NAME [--follow]\n\
 moon window ID borrow-here|return-borrowed\n\
 moon window ID pin|unpin|scratchpad-stash|scratchpad-show|scratchpad-hide|scratchpad-release\n\
