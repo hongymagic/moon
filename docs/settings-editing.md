@@ -138,14 +138,21 @@ a keyboard-accessible action.
 
 Drag a tile or its row handle over another tile. Drop in the center to exchange
 their slots, or use the nearest outer quarter to place the source above, below,
-left or right of the target. The outline shows the source's planned frame after
-the previous slot closes. Dropping on blank space in a different workspace
-still moves the window there. Escape cancels a drag.
+left or right of the target. For a swap, the filled tile shows where the
+dragged window will land. The hollow outline shows where the other window
+will go. Wait for both destinations before releasing. An early release
+cancels a swap. A split shows one destination after the previous slot closes.
+Dropping on blank space in a different workspace moves the window there.
+Escape cancels a drag.
 
 For keyboard placement, open **Options → Swap or split tiles**, choose a
-destination and placement, review the outline and select **Apply layout**.
-Both preview and commit use the same layout calculation. Moon rechecks the
-desktop revision and the identities of both windows before applying. A change
+destination and placement, review the preview and select **Apply layout**.
+For a swap across workspaces, each map uses that display's coordinates. The
+description names both windows, their destinations and the frame sizes in
+pixels. The `tile-drop` response includes `rect` for the source and, for
+center drops, `return_rect` for the other window. Preview and commit use the
+same layout calculation. Moon rechecks the desktop revision and the
+identities of both windows before applying. A change
 to either window can require refreshing Overview. A successful edit supports
 one-step Undo. Restore minimized windows and leave fullscreen before arranging
 them. Floating windows, games and application dialogs cannot be drop targets.

@@ -184,6 +184,10 @@ fn observations_distinguish_invisible_states_without_exposing_window_metadata() 
 }
 
 fn check_outline(outline: HWND, frame: Rect, translucent: bool) -> Result<()> {
+    check_preview_region(outline, frame, translucent, false)
+}
+
+fn check_preview_region(outline: HWND, frame: Rect, translucent: bool, filled: bool) -> Result<()> {
     use windows::core::Owned;
 
     assert_eq!(window_rect(window_id(outline))?, frame);
@@ -200,7 +204,7 @@ fn check_outline(outline: HWND, frame: Rect, translucent: bool) -> Result<()> {
         let rgn = Owned::new(CreateRectRgn(0, 0, 0, 0));
         assert_ne!(GetWindowRgn(outline, *rgn), RGN_ERROR);
         assert!(PtInRegion(*rgn, 1, frame.height / 2).as_bool());
-        assert!(!PtInRegion(*rgn, frame.width / 2, frame.height / 2).as_bool());
+        assert_eq!(PtInRegion(*rgn, frame.width / 2, frame.height / 2).as_bool(), filled);
     }
     Ok(())
 }
@@ -249,16 +253,29 @@ fn tile_drop_outline_is_hollow_and_leaves_real_windows_in_place_until_commit() -
         assert!(TileDrag::start(a).is_none());
         for zone in [DropZone::Center, DropZone::Bottom] {
             let transition = reduce(&f.world, Event::TileDrop { id: c, target: a, zone }).unwrap();
-            let landing = transition.plan.placements.iter().find(|p| p.id == c).unwrap().rect;
+            let frames = transition.plan.drop_frames(c, a, zone).unwrap();
+            let landing = frames.rect;
             let before = f.world.clone();
             let active = unsafe { GetActiveWindow() };
-            preview.show(landing)?;
+            preview.show(frames)?;
             let outline = preview.handle().unwrap();
-            preview.show(landing)?;
+            preview.show(frames)?;
             assert_eq!(preview.handle(), Some(outline));
             check_outline(outline, landing, false)?;
+            let swap = preview.swap_handles();
+            if zone == DropZone::Center {
+                let (fill, back) = swap.unwrap();
+                check_preview_region(fill, landing, true, true)?;
+                check_outline(back, original.2, false)?;
+                assert_eq!(frames.return_rect, Some(original.2));
+            } else {
+                assert!(swap.is_none());
+            }
             assert_eq!(unsafe { GetActiveWindow() }, active);
             preview.hide();
+            if let Some((fill, back)) = swap {
+                assert!(!is_window(window_id(fill)) && !is_window(window_id(back)));
+            }
             assert!(!is_window(window_id(outline)));
             assert_eq!((window_rect(a)?, window_rect(b)?, window_rect(c)?), original);
             f.apply(transition)?;
