@@ -5470,10 +5470,71 @@ function editWorkspaceApps(
         other.set(launchName(app).toLowerCase(), row.workspace);
   }
   const limit = Math.min(12, 64 - other.size);
-  const apps = current ? [...current.apps] : limit ? [""] : [];
+  // Only an unreadable captured path is null. A newly added field starts empty.
+  let apps: (string | null)[] = current ? [...current.apps] : limit ? [""] : [];
   editorDialog(`Apps on switch · ${workspace}`, (dialog, close) => {
     dialog.classList.add("launch-dialog");
+    let previous: string[] | undefined;
+    let pending = false;
+    const unavailable = new Set<string>();
     const list = el("div", "launch-list");
+    const review = el("div", "launch-review");
+    const comparison = el("details");
+    const capture = button("Capture tiled apps", async () => {
+      if (pending) return;
+      if (previous) {
+        apps = previous;
+        previous = undefined;
+        comparison.hidden = true;
+        capture.textContent = "Capture tiled apps";
+        unavailable.clear();
+        paint();
+        return;
+      }
+      waiting(true, "Reading tiled apps from the running desktop…");
+      try {
+        const paths = await request<Array<string | null>>(
+          "capture-workspace-apps",
+          { workspace },
+        );
+        if (!dialog.isConnected) return;
+        if (!paths.length) {
+          waiting(
+            false,
+            "No eligible tiles here. Open a tiled window on this workspace or add an app by hand.",
+          );
+          return;
+        }
+        previous = apps.map((path) => path ?? "");
+        apps = paths;
+        capture.textContent = "Restore previous list";
+        const old = previous.filter(Boolean);
+        comparison.replaceChildren(
+          el(
+            "summary",
+            "",
+            old.length
+              ? `Previous list · ${old.map(launchName).join(" → ")}`
+              : "Previous list · No apps",
+          ),
+        );
+        const entries = el("ol");
+        for (const path of old) entries.append(el("li", "", path));
+        comparison.append(entries);
+        comparison.open = false;
+        comparison.hidden = !old.length;
+        waiting(false);
+        paint(0);
+      } catch (error) {
+        if (dialog.isConnected)
+          waiting(
+            false,
+            error instanceof Error ? error.message : String(error),
+          );
+      }
+    });
+    comparison.hidden = true;
+    review.append(capture, comparison);
     const message = el("div", "note");
     message.id = "launch-message";
     message.setAttribute("aria-live", "polite");
@@ -5483,8 +5544,35 @@ function editWorkspaceApps(
     });
     const apply = button(
       "Update draft",
-      () => {
-        if (!validate()) return;
+      async () => {
+        if (pending || !validate() || !apps.every((path) => path !== null))
+          return;
+        if (previous && apps.length) {
+          waiting(true, "Checking local executable paths…");
+          try {
+            const checks = await request<boolean[]>("check-workspace-apps", {
+              apps,
+            });
+            if (!dialog.isConnected) return;
+            apps.forEach((path, i) => {
+              if (checks[i] !== true) unavailable.add(path);
+            });
+            waiting(false);
+            if (apply.disabled) {
+              list
+                .querySelector<HTMLInputElement>("[aria-invalid=true]")
+                ?.focus();
+              return;
+            }
+          } catch (error) {
+            if (dialog.isConnected)
+              waiting(
+                false,
+                error instanceof Error ? error.message : String(error),
+              );
+            return;
+          }
+        }
         const rows = existing.filter((row) => row !== current);
         if (apps.length)
           rows.splice(current ? existing.indexOf(current) : rows.length, 0, {
@@ -5498,16 +5586,37 @@ function editWorkspaceApps(
       },
       "primary",
     );
+    function waiting(active: boolean, notice?: string): void {
+      pending = active;
+      list.inert = active;
+      capture.disabled = active;
+      if (active) {
+        add.disabled = apply.disabled = true;
+      } else validate();
+      if (notice) {
+        message.classList.toggle("danger", !active);
+        message.textContent = notice;
+        if (!active) (previous ? apply : capture).focus();
+      }
+    }
     function validate(): boolean {
       const seen = new Set<string>();
-      let detail = "";
+      const tooMany = apps.length > limit;
+      let detail = tooMany
+        ? limit === 12
+          ? "Keep up to 12 apps per workspace. Remove extra rows before updating the draft."
+          : `Keep up to ${limit} here to stay within 64 apps across all workspaces.`
+        : "";
       for (const [index, input] of list.querySelectorAll("input").entries()) {
         const path = input.value;
         const name = launchName(path);
         const key = name.toLowerCase();
         const conflict = other.get(key);
         let reason = "";
-        if (!validLaunchPath(path))
+        if (apps[index] === null || unavailable.has(path))
+          reason =
+            "Moon couldn’t read a local executable. Browse for the app or remove this row.";
+        else if (!validLaunchPath(path))
           reason =
             "Enter a full drive-letter path to an .exe file, up to 259 characters, without quotes or arguments.";
         else if (conflict)
@@ -5515,10 +5624,21 @@ function editWorkspaceApps(
         else if (seen.has(key))
           reason = `${name} is already in this list. Each app name can appear only once.`;
         input.setCustomValidity(reason);
-        if (reason && path) {
+        const issue = list.querySelector<HTMLElement>(
+          `#launch-issue-${index}`,
+        )!;
+        if (reason && (path || apps[index] === null)) {
           input.setAttribute("aria-invalid", "true");
-          detail ||= `App ${index + 1}. ${reason}`;
-        } else input.removeAttribute("aria-invalid");
+          input.setAttribute("aria-describedby", issue.id);
+          issue.textContent = reason;
+          issue.hidden = false;
+          detail ||= `Check app ${index + 1} before updating the draft.`;
+        } else {
+          input.removeAttribute("aria-invalid");
+          input.setAttribute("aria-describedby", message.id);
+          issue.textContent = "";
+          issue.hidden = true;
+        }
         seen.add(key);
       }
       message.textContent =
@@ -5527,12 +5647,14 @@ function editWorkspaceApps(
           ? limit === 12
             ? "You can choose up to 12 apps per workspace."
             : "You can choose up to 64 apps across all workspaces."
-          : "Choose trusted .exe files without quotes or arguments. Each app name can appear only once.");
+          : previous
+            ? "Review the tile order and paths. Update draft replaces this workspace’s list. Nothing opens until you save and select the workspace."
+            : "Choose trusted .exe files without quotes or arguments. Each app name can appear only once.");
       message.classList.toggle("danger", Boolean(detail));
-      add.disabled = apps.length >= limit || apps.includes("");
+      add.disabled = apps.length >= limit || apps.some((path) => !path);
       apply.disabled =
         Boolean(detail) ||
-        apps.includes("") ||
+        apps.some((path) => !path) ||
         JSON.stringify(current?.apps ?? []) === JSON.stringify(apps);
       return !apply.disabled;
     }
@@ -5541,15 +5663,18 @@ function editWorkspaceApps(
       apps.forEach((app, index) => {
         const row = el("div", "launch-row");
         const input = el("input", "path");
-        input.value = app;
+        input.value = app ?? "";
         input.required = true;
         input.spellcheck = false;
         input.autocomplete = "off";
-        input.placeholder = "C:\\Program Files\\Code\\Code.exe";
+        input.placeholder = previous
+          ? "Choose a local .exe file"
+          : "C:\\Program Files\\Code\\Code.exe";
         input.setAttribute("aria-label", `App ${index + 1} path`);
         input.setAttribute("aria-describedby", message.id);
         input.addEventListener("input", () => {
           apps[index] = input.value;
+          unavailable.delete(input.value);
           validate();
         });
         const actions = el("div", "actions");
@@ -5558,7 +5683,10 @@ function editWorkspaceApps(
           try {
             const path = await request<string | null>("pick-workspace-app");
             if (!dialog.isConnected) return;
-            if (path !== null) apps[index] = input.value = path;
+            if (path !== null) {
+              apps[index] = input.value = path;
+              unavailable.delete(path);
+            }
             validate();
           } catch (error) {
             message.classList.add("danger");
@@ -5592,7 +5720,14 @@ function editWorkspaceApps(
         );
         remove.setAttribute("aria-label", `Remove app ${index + 1}`);
         actions.append(remove);
-        row.append(el("span", "note", String(index + 1)), input, actions);
+        const issue = el("div", "note danger launch-issue");
+        issue.id = `launch-issue-${index}`;
+        row.append(
+          el("span", "note", String(index + 1)),
+          input,
+          actions,
+          issue,
+        );
         list.append(row);
       });
       validate();
@@ -5605,8 +5740,9 @@ function editWorkspaceApps(
       el(
         "p",
         "",
-        "When you select this workspace, Moon reuses matching windows or opens apps through Explorer with regular permissions. The list sets the initial tile order.",
+        "When you select this workspace, Moon reuses windows or opens apps through Explorer with regular permissions. The list sets the initial tile order. A matching app rule can send a window to another workspace.",
       ),
+      review,
       list,
       message,
       actions,
@@ -6778,7 +6914,7 @@ const searchIndex: [
   [
     "Workspaces",
     "Apps on switch",
-    "workspace launch executable paths open apps automatically",
+    "workspace capture tiled apps launch executable paths open apps automatically",
     "Workspace 1",
   ],
   [

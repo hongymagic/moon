@@ -26,6 +26,8 @@ mod previews;
 mod startup;
 #[cfg(any(windows, test))]
 mod store;
+#[cfg(any(windows, test))]
+mod workspace_apps;
 
 fn main() {
     #[cfg(windows)]
