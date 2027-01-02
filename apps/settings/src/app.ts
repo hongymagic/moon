@@ -1,4 +1,4 @@
-export {};
+import { jumpButton, type JumpTarget } from "./jump";
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Obj = { [key: string]: Json };
 type Path = (string | number)[];
@@ -939,9 +939,13 @@ function readableChord(chord: string): string {
     .join(" + ");
 }
 const layoutActions = [
+  ["undo", "Undo a layout change"],
+  ["redo", "Redo a layout change"],
   ["balance", "Balance splits on this workspace"],
   ["focus next", "Focus the next window on this workspace"],
   ["focus previous", "Focus the previous window on this workspace"],
+  ["tab next", "Select the next tab in this tile"],
+  ["tab previous", "Select the previous tab in this tile"],
   ["pin", "Pin the focused window across workspaces"],
   ["unpin", "Unpin the focused window"],
   ["toggle-pin", "Pin or unpin the focused window"],
@@ -1379,6 +1383,10 @@ async function checkApplication(): Promise<void> {
     renderApplicationState();
   }
 }
+type FrameSize = { width: number; height: number };
+function frameSize({ width, height }: FrameSize): string {
+  return `${width} × ${height} px`;
+}
 type SavedPlacement =
   | {
       type: "tile";
@@ -1432,6 +1440,7 @@ type PlacementHistory = {
   mode_rule: number | null;
   workspace_change: "manual" | "workspace-removed" | "workspace-launch" | null;
   mode_change: "manual" | "placement-refused" | "dialog" | null;
+  size_conflict?: { requested: FrameSize; observed: FrameSize };
 };
 type DesktopWindow = {
   id: string;
@@ -1452,11 +1461,17 @@ type DesktopWindow = {
     fullscreen: boolean;
     suspended: boolean;
     can_drop?: boolean;
+    tile_minimum?: FrameSize;
+    can_group?: boolean;
+    tab?: { group: string; index: number; selected: boolean };
     pinned?: boolean;
     scratchpad?: boolean;
     scratchpad_shown?: boolean;
     can_pin?: boolean;
     can_stash?: boolean;
+    can_borrow?: boolean;
+    borrowed_on?: string | null;
+    home_rect?: DesktopWindow["rect"] | null;
     placement_candidate?: SavedPlacement;
     remembered_placement?: SavedPlacement;
   };
@@ -1480,7 +1495,12 @@ type Desktop = {
   revision: string;
   paused: boolean;
   session_suspended: boolean;
-  undo: { available: boolean; label: string | null; reason: string | null };
+  undo: {
+    available: boolean;
+    label: string | null;
+    reason: string | null;
+    redo_label?: string | null;
+  };
   active_workspace: string | null;
   total_windows: number;
   truncated: boolean;
@@ -1504,6 +1524,9 @@ const dropZones = [
 type DropZone = (typeof dropZones)[number][0];
 type TileDrop = { type: "tile-drop"; target: DesktopWindow; zone: DropZone };
 type WindowTool =
+  | "borrow-here"
+  | "return-borrowed"
+  | "ungroup"
   | "remember-placement"
   | "forget-placement"
   | "pin"
@@ -1513,6 +1536,7 @@ type WindowTool =
   | "scratchpad-hide"
   | "scratchpad-release";
 type WindowAction =
+  | { type: "group-tabs"; target: DesktopWindow }
   | TileDrop
   | { type: "focus" | "float" | "tile" | WindowTool }
   | { type: "move-to-workspace"; workspace: string; follow: boolean };
@@ -1549,6 +1573,8 @@ function hiddenScratchpad({ state }: DesktopWindow): boolean {
   return !!state.scratchpad && !state.scratchpad_shown;
 }
 function describeWindow({ state }: DesktopWindow): string {
+  if (state.borrowed_on) return `Borrowed on ${state.borrowed_on}`;
+  if (state.tab) return state.tab.selected ? "Selected tab" : "Tab";
   if (state.pinned) return "Pinned";
   if (state.scratchpad)
     return state.scratchpad_shown
@@ -1761,7 +1787,11 @@ function windowDragHandle(
   disabled: boolean,
 ): HTMLButtonElement {
   const handle = el("button", "window-drag", "⠿");
-  handle.disabled = disabled || source.state.suspended;
+  handle.disabled =
+    disabled ||
+    source.state.suspended ||
+    !!source.state.borrowed_on ||
+    source.state.tab?.selected === false;
   handle.setAttribute("aria-label", `Move ${source.title || source.process}`);
   bindWindowDrag(handle, snapshot, source);
   return handle;
@@ -1880,6 +1910,7 @@ async function updatePreviews(): Promise<void> {
     confirmationOpen ||
     document.hidden ||
     dragWindow ||
+    content.querySelector('.window-jump[aria-pressed="true"]') ||
     !desktop ||
     !desktopPanel?.isConnected
   ) {
@@ -1901,6 +1932,7 @@ async function updatePreviews(): Promise<void> {
       const canvas = slot.closest(".workspace-canvas")!.getBoundingClientRect();
       if (
         !window ||
+        slot.classList.contains("borrowed-home") ||
         rect.width < 16 ||
         rect.height < 16 ||
         rect.top < Math.max(0, viewport.top, canvas.top) ||
@@ -1945,6 +1977,9 @@ async function updatePreviews(): Promise<void> {
 }
 async function refreshDesktop(): Promise<void> {
   if (desktopLoading) return;
+  const restoreJump = document.activeElement?.matches(
+    ".desktop-search .window-jump",
+  );
   desktopLoading = true;
   paintDesktop();
   try {
@@ -1962,6 +1997,17 @@ async function refreshDesktop(): Promise<void> {
   } finally {
     desktopLoading = false;
     paintDesktop();
+    document
+      .querySelector("dialog .tile-editor")
+      ?.dispatchEvent(new Event("desktop-refreshed"));
+    // A refresh cancels a partial label. Keep keyboard focus on the new
+    // trigger unless the user has already moved to another control.
+    if (restoreJump && document.activeElement === document.body)
+      (
+        document.querySelector<HTMLButtonElement>(
+          ".desktop-search .window-jump:enabled, .desktop-panel .start-moon",
+        ) ?? document.querySelector<HTMLInputElement>("#window-search")
+      )?.focus();
   }
   if (!desktopError) await syncRuntime(!!desktop);
 }
@@ -2018,6 +2064,10 @@ function describeWindowAction(
   action: WindowAction,
 ): string {
   switch (action.type) {
+    case "group-tabs":
+      return `Grouped ${window.process} with ${action.target.process}.`;
+    case "ungroup":
+      return `Moved ${window.process} to a separate tile.`;
     case "tile-drop":
       return action.zone === "center"
         ? `Swapped ${window.process} and ${action.target.process}.`
@@ -2030,6 +2080,10 @@ function describeWindowAction(
       return `${window.process} is now floating.`;
     case "tile":
       return `${window.process} is now tiled.`;
+    case "borrow-here":
+      return `Borrowed ${window.process} from workspace ${window.workspace}.`;
+    case "return-borrowed":
+      return `Returned ${window.process} to workspace ${window.workspace}.`;
     case "remember-placement":
       return `Moon will remember this placement for ${window.process}.`;
     case "forget-placement":
@@ -2052,6 +2106,7 @@ async function actOnWindow(
   snapshot: Desktop,
   window: DesktopWindow,
   action: WindowAction,
+  returnToTab = false,
 ): Promise<void> {
   if (desktopBusy || busy || confirmationOpen) return;
   let dismissed = false;
@@ -2060,7 +2115,14 @@ async function actOnWindow(
   clearPreviews();
   paintDesktop();
   try {
-    if (action.type === "tile-drop")
+    if (action.type === "group-tabs")
+      await request("group-tabs", {
+        generation: snapshot.generation,
+        revision: snapshot.revision,
+        source: windowTarget(window),
+        target: windowTarget(action.target),
+      });
+    else if (action.type === "tile-drop")
       await dropTile(snapshot, window, action, false);
     else
       await request("window-action", {
@@ -2071,7 +2133,10 @@ async function actOnWindow(
       });
     succeeded = true;
     if (
-      (action.type === "focus" || action.type === "scratchpad-show") &&
+      !returnToTab &&
+      (action.type === "focus" ||
+        action.type === "scratchpad-show" ||
+        action.type === "borrow-here") &&
       standaloneOverview &&
       !edits.length &&
       !invalidFields.size
@@ -2086,22 +2151,68 @@ async function actOnWindow(
     desktopBusy = false;
     if (!dismissed) {
       await refreshDesktop();
-      if (succeeded && action.type !== "focus") focusDesktopWindow(window.id);
+      const tab = returnToTab || (succeeded && action.type === "group-tabs");
+      if (tab || (succeeded && action.type !== "focus"))
+        focusAfterRefresh(window, null, tab);
     }
   }
 }
-function focusDesktopWindow(id: string): void {
+function sameWindow(a: DesktopWindow, b: DesktopWindow): boolean {
+  return (
+    a.id === b.id &&
+    a.process_id === b.process_id &&
+    a.process_birth === b.process_birth
+  );
+}
+function focusAfterRefresh(
+  target: DesktopWindow,
+  previous?: HTMLElement | null,
+  preferTab = false,
+): void {
+  if (desktop === null) {
+    desktopPanel?.querySelector<HTMLButtonElement>(".start-moon")?.focus();
+    return;
+  }
+  if (!desktop?.windows.some((item) => sameWindow(item, target))) {
+    document.querySelector<HTMLInputElement>("#window-search")?.focus();
+    return;
+  }
   const row = Array.from(
     desktopPanel?.querySelectorAll<HTMLElement>(".desktop-window") ?? [],
-  ).find((node) => node.dataset.windowId === id);
+  ).find((node) => node.dataset.windowId === target.id);
+  const hidden = row?.closest("[hidden]");
+  if (preferTab || hidden) {
+    const tab = document.getElementById(`tile-tab-${target.id}`);
+    if (tab?.matches(":enabled")) return tab.focus();
+    const selected = row
+      ?.closest(".tabbed-tile")
+      ?.querySelector<HTMLButtonElement>(
+        '[role="tab"][aria-selected="true"]:enabled',
+      );
+    if (selected) return selected.focus();
+  }
+  if (previous?.matches(".window-preview")) {
+    const tile = Array.from(
+      desktopPanel?.querySelectorAll<HTMLButtonElement>(
+        "button.window-preview:enabled",
+      ) ?? [],
+    ).find((node) => node.dataset.windowId === target.id);
+    if (tile) return tile.focus();
+  }
   (
-    row?.querySelector<HTMLButtonElement>(".window-options") ??
+    (hidden
+      ? null
+      : row?.querySelector<HTMLButtonElement>(".window-options:enabled")) ??
     document.querySelector<HTMLInputElement>("#window-search")
   )?.focus();
 }
-async function undoLayout(): Promise<void> {
+async function changeLayoutHistory(direction: "undo" | "redo"): Promise<void> {
   if (
-    !desktop?.undo.available ||
+    !desktop ||
+    !(direction === "undo"
+      ? desktop.undo.available
+      : desktop.undo.redo_label) ||
+    desktopLoading ||
     desktopBusy ||
     busy ||
     desktop.paused ||
@@ -2115,12 +2226,16 @@ async function undoLayout(): Promise<void> {
   clearPreviews();
   paintDesktop();
   try {
-    await request("layout-undo", {
+    await request(`layout-${direction}`, {
       generation: snapshot.generation,
       revision: snapshot.revision,
     });
     succeeded = true;
-    toast("Undid the last desktop layout change.");
+    toast(
+      direction === "undo"
+        ? "Undid the last desktop layout change."
+        : "Redid the desktop layout change.",
+    );
   } catch (error) {
     showError(error);
   } finally {
@@ -2129,8 +2244,12 @@ async function undoLayout(): Promise<void> {
     if (succeeded)
       (
         desktopPanel?.querySelector<HTMLButtonElement>(
-          ".layout-undo:not(:disabled)",
-        ) ?? document.querySelector<HTMLInputElement>("#window-search")
+          `.layout-${direction}:not(:disabled)`,
+        ) ??
+        desktopPanel?.querySelector<HTMLButtonElement>(
+          ".layout-undo:not(:disabled), .layout-redo:not(:disabled)",
+        ) ??
+        document.querySelector<HTMLInputElement>("#window-search")
       )?.focus();
   }
 }
@@ -2161,12 +2280,83 @@ function appIcon(window: DesktopWindow): HTMLElement {
   fallback.setAttribute("aria-hidden", "true");
   return fallback;
 }
+function tabbedTile(
+  snapshot: Desktop,
+  tabs: DesktopWindow[],
+  disabled: boolean,
+  render: (
+    item: DesktopWindow,
+    row: HTMLElement,
+    tab: HTMLButtonElement,
+  ) => void,
+): HTMLLIElement {
+  const tile = el("li", "tabbed-tile");
+  const list = el("div", "tile-tabs");
+  list.setAttribute("role", "tablist");
+  list.setAttribute("aria-label", "Windows sharing this tile");
+  tile.append(list);
+  for (const [index, item] of tabs.entries()) {
+    const selected = !!item.state.tab?.selected;
+    const caption = item.title || item.process;
+    const label = `${caption} · ${item.process} · ${index + 1} of ${tabs.length}`;
+    const tab = button(
+      caption,
+      () => actOnWindow(snapshot, item, { type: "focus" }, true),
+      "quiet tile-tab",
+    );
+    tab.id = `tile-tab-${item.id}`;
+    tab.setAttribute("aria-label", label);
+    tab.title = label;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    tab.disabled = disabled || item.state.suspended;
+    tab.addEventListener("keydown", (event) => {
+      const enabled = Array.from(
+        list.querySelectorAll<HTMLButtonElement>("button:enabled"),
+      );
+      const current = enabled.indexOf(tab);
+      let next: number;
+      switch (event.key) {
+        case "Home":
+          next = 0;
+          break;
+        case "End":
+          next = enabled.length - 1;
+          break;
+        case "ArrowLeft":
+          next = (current + enabled.length - 1) % enabled.length;
+          break;
+        case "ArrowRight":
+          next = (current + 1) % enabled.length;
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      enabled[next]?.focus();
+    });
+    const panel = el("div");
+    panel.id = `tile-panel-${item.id}`;
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", tab.id);
+    panel.hidden = !selected;
+    tab.setAttribute("aria-controls", panel.id);
+    list.append(tab);
+    const row = el("div");
+    render(item, row, tab);
+    panel.append(row);
+    tile.append(panel);
+  }
+  return tile;
+}
 function paintDesktop(): void {
   if (!desktopPanel?.isConnected) return;
   finishWindowDrag();
   clearPreviews();
   desktopPanel.replaceChildren();
   const searchToolbar = content.querySelector<HTMLElement>(".desktop-search");
+  searchToolbar?.querySelector(".window-jump")?.remove();
   if (searchToolbar) searchToolbar.hidden = desktop === null;
   if (desktop === null) {
     desktopPanel.append(
@@ -2197,7 +2387,7 @@ function paintDesktop(): void {
       "p",
       "note",
       desktop
-        ? `${desktop.total_windows} managed ${desktop.total_windows === 1 ? "window" : "windows"} · Actions here change your desktop immediately.`
+        ? `${desktop.total_windows} managed ${desktop.total_windows === 1 ? "window" : "windows"}`
         : "Find your windows across workspaces.",
     ),
   );
@@ -2208,17 +2398,28 @@ function paintDesktop(): void {
     "quiet",
   );
   refresh.disabled = desktopLoading || desktopBusy;
-  const undo = button("Undo layout", undoLayout, "layout-undo");
-  undo.disabled =
-    !desktop?.undo.available ||
+  const undo = button(
+    "Undo layout",
+    () => changeLayoutHistory("undo"),
+    "layout-undo",
+  );
+  const redo = button(
+    "Redo layout",
+    () => changeLayoutHistory("redo"),
+    "layout-redo",
+  );
+  const blocked =
     desktopBusy ||
     desktopLoading ||
     !!desktopError ||
     !!desktop?.paused ||
     !!desktop?.session_suspended;
+  undo.disabled = blocked || !desktop?.undo.available;
   undo.title =
     desktop?.undo.label ?? desktop?.undo.reason ?? "No layout change to undo";
-  actions.append(undo, refresh);
+  redo.disabled = blocked || !desktop?.undo.redo_label;
+  redo.title = desktop?.undo.redo_label ?? "No layout change to redo";
+  actions.append(undo, redo, refresh);
   toolbar.append(actions);
   desktopPanel.append(toolbar);
   if (!desktop) {
@@ -2270,6 +2471,7 @@ function paintDesktop(): void {
         "No windows match. Try an app name, window title, or workspace.",
       ),
     );
+  const jumpTargets: JumpTarget[] = [];
   const grid = el("div", "workspace-grid");
   const disabled =
     desktopBusy ||
@@ -2292,9 +2494,12 @@ function paintDesktop(): void {
     const members = matches.filter(
       (window) => window.workspace === workspace.name,
     );
-    if (desktopFilter.trim() && !members.length) continue;
+    const guest = matches.find(
+      (window) => window.state.borrowed_on === workspace.name,
+    );
+    if (desktopFilter.trim() && !members.length && !guest) continue;
     const card = el("section", "workspace-card");
-    const empty = workspace.windows === 0;
+    const empty = workspace.windows === 0 && !guest;
     card.classList.toggle("workspace-empty", empty);
     card.dataset.workspace = workspace.name;
     if (workspace.active) card.classList.add("workspace-active");
@@ -2310,7 +2515,27 @@ function paintDesktop(): void {
       ),
     );
     card.append(heading);
-    const previews = members.filter((item) => !hiddenScratchpad(item));
+    const slots = new Map<string, HTMLElement>();
+    const groups = new Map<string, DesktopWindow[]>();
+    for (const item of members) {
+      const tab = item.state.tab;
+      if (!tab || groups.has(tab.group)) continue;
+      const tabs = snapshot.windows
+        .filter(
+          (candidate) =>
+            candidate.workspace === workspace.name &&
+            candidate.state.tab?.group === tab.group,
+        )
+        .sort((a, b) => a.state.tab!.index - b.state.tab!.index);
+      if (tabs.length >= 2 && tabs.some((item) => item.state.tab?.selected))
+        groups.set(tab.group, tabs);
+    }
+    const previews = members.filter(
+      (item) => !hiddenScratchpad(item) && !item.state.tab,
+    );
+    for (const tabs of groups.values())
+      previews.push(tabs.find((item) => item.state.tab?.selected)!);
+    if (guest) previews.push(guest);
     if (previews.length) {
       const canvas = el("div", "workspace-canvas");
       canvas.setAttribute(
@@ -2325,6 +2550,7 @@ function paintDesktop(): void {
             ? el("button", "window-preview")
             : el("div", "window-preview");
         slot.dataset.windowId = window.id;
+        slots.set(window.id, slot);
         if (slot instanceof HTMLButtonElement) {
           slot.setAttribute(
             "aria-label",
@@ -2332,16 +2558,46 @@ function paintDesktop(): void {
           );
           bindWindowDrag(slot, snapshot, window);
         } else slot.setAttribute("aria-hidden", "true");
-        positionTile(slot, window.rect, bounds);
-        slot.classList.toggle("preview-focused", window.state.focused);
-        slot.append(appIcon(window), el("span", "preview-app", window.process));
+        const away = !!window.state.borrowed_on && guest !== window;
+        const rect = away ? window.state.home_rect : window.rect;
+        if (!rect) continue;
+        positionTile(slot, rect, bounds);
+        slot.classList.toggle("borrowed-home", away);
+        slot.classList.toggle("preview-focused", !away && window.state.focused);
+        slot.append(
+          appIcon(window),
+          el("span", "preview-app", away ? "Borrowed" : window.process),
+        );
         canvas.append(slot);
       }
       card.append(canvas);
     }
+    if (guest) {
+      const loan = el("div", "window-tool borrowed-window");
+      const back = button(`Return to ${guest.workspace}`, () =>
+        actOnWindow(snapshot, guest, { type: "return-borrowed" }),
+      );
+      const name = el(
+        "span",
+        "note",
+        `Borrowed · ${guest.title || guest.process}`,
+      );
+      name.id = "borrowed-title";
+      back.setAttribute("aria-describedby", name.id);
+      back.disabled = disabled;
+      loan.append(name, back);
+      card.append(loan);
+    }
+    const showSizes = snapshot.windows.some(
+      (item) => item.workspace === workspace.name && item.state.tile_minimum,
+    );
     const list = el("ul", "workspace-windows");
-    for (const window of members) {
-      const row = el("li", "desktop-window");
+    const windowRow = (
+      window: DesktopWindow,
+      row: HTMLElement,
+      tab?: HTMLButtonElement,
+    ) => {
+      row.className = "desktop-window";
       row.dataset.windowId = window.id;
       const hidden = hiddenScratchpad(window);
       const activate = button(
@@ -2352,6 +2608,9 @@ function paintDesktop(): void {
           }),
         "window-activate",
       );
+      // A matching tab brings its whole group into view. Only the actual
+      // matches are candidates for Enter and ArrowDown in search.
+      if (members.includes(window)) activate.dataset.searchMatch = window.id;
       activate.disabled =
         disabled ||
         window.state.suspended ||
@@ -2369,10 +2628,16 @@ function paintDesktop(): void {
         el(
           "span",
           "note",
-          `${window.process}${window.state.floating || window.state.pinned || window.state.scratchpad ? " · " + describeWindow(window) : ""}${window.state.fullscreen ? " · Fullscreen" : ""}${window.state.suspended ? " · Unavailable" : ""}`,
+          `${window.process}${showSizes && !window.state.floating && !window.state.suspended ? ` · ${frameSize(window.rect).replaceAll(" ", "\u00a0")}` : ""}${window.state.borrowed_on || window.state.floating || window.state.pinned || window.state.scratchpad ? " · " + describeWindow(window) : ""}${window.state.fullscreen ? " · Fullscreen" : ""}${window.state.suspended ? " · Unavailable" : ""}`,
         ),
       );
       activate.append(copy);
+      if (!activate.disabled && !hidden && members.includes(window))
+        jumpTargets.push({
+          row: tab ?? activate,
+          tile: slots.get(window.id),
+          choose: () => activate.click(),
+        });
       const details = button(
         "Options",
         () => windowDetails(window),
@@ -2388,14 +2653,34 @@ function paintDesktop(): void {
         activate,
         details,
       );
-      list.append(row);
+    };
+    const shown = new Set<string>();
+    for (const window of members) {
+      const tag = window.state.tab?.group;
+      const tabs = tag ? groups.get(tag) : undefined;
+      if (tag && tabs) {
+        if (shown.has(tag)) continue;
+        shown.add(tag);
+        list.append(tabbedTile(snapshot, tabs, disabled, windowRow));
+      } else {
+        const row = el("li");
+        windowRow(window, row);
+        list.append(row);
+      }
     }
-    if (!members.length)
+    if (!members.length && !guest)
       list.append(el("li", "empty", "Drop a window here to move it."));
     card.append(list);
     grid.append(card);
   }
-  desktopPanel.append(grid);
+  const jumpHint = el("p", "note jump-hint");
+  searchToolbar?.querySelector("#window-search")?.after(
+    jumpButton(jumpTargets, jumpHint, (jumping) => {
+      if (jumping) clearPreviews();
+      else schedulePreviews();
+    }),
+  );
+  desktopPanel.append(jumpHint, grid);
   schedulePreviews();
 }
 function renderDesktop(): void {
@@ -2411,11 +2696,12 @@ function renderDesktop(): void {
     paintDesktop();
   });
   search.addEventListener("keydown", (event) => {
+    const match = desktopPanel?.querySelector<HTMLButtonElement>(
+      ".window-activate[data-search-match]:enabled",
+    );
     if (event.key === "Enter") {
       event.preventDefault();
-      desktopPanel
-        ?.querySelector<HTMLButtonElement>(".window-activate:not(:disabled)")
-        ?.click();
+      match?.click();
     }
     if (event.key === "Escape" && !search.value && standaloneOverview) {
       event.preventDefault();
@@ -2429,9 +2715,10 @@ function renderDesktop(): void {
     }
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      desktopPanel
-        ?.querySelector<HTMLButtonElement>(".window-activate:not(:disabled)")
-        ?.focus();
+      const tab =
+        match &&
+        document.getElementById(`tile-tab-${match.dataset.searchMatch}`);
+      (tab ?? match)?.focus();
     }
   });
   const clear = button(
@@ -2461,6 +2748,9 @@ function editorDialog(
   clearPreviews();
   confirmationOpen = true;
   const previous = document.activeElement as HTMLElement | null;
+  const rowId =
+    previous?.closest<HTMLElement>("[data-window-id]")?.dataset.windowId;
+  const origin = rowId && desktop?.windows.find((item) => item.id === rowId);
   const dialog = el("dialog", "editor-dialog");
   const heading = el("h2", "", title);
   heading.id = "editor-title";
@@ -2471,6 +2761,7 @@ function editorDialog(
     dialog.remove();
     confirmationOpen = false;
     if (previous?.isConnected) previous.focus();
+    else if (origin) focusAfterRefresh(origin, previous);
     schedulePreviews();
   };
   dialog.append(heading);
@@ -2547,7 +2838,26 @@ function placementDetails(window: DesktopWindow): HTMLDetailsElement {
     };
     add("Last workspace change", changes[history.workspace_change]);
   }
-  if (history?.mode_change) {
+  const minimum = window.state.tile_minimum;
+  if (minimum) {
+    const axes = [
+      minimum.width ? `${minimum.width} px wide` : "",
+      minimum.height ? `${minimum.height} px tall` : "",
+    ]
+      .filter(Boolean)
+      .join(" and ");
+    add(
+      "Minimum size",
+      `This window needs at least ${axes}. Moon kept your split proportions for when it can fit again.`,
+    );
+  }
+  if (history?.mode_change === "placement-refused" && history.size_conflict) {
+    const { requested, observed } = history.size_conflict;
+    add(
+      "Size conflict",
+      `The app used ${frameSize(observed)} for a ${frameSize(requested)} tile. Moon couldn’t fit the windows together, so it floated this one.`,
+    );
+  } else if (history?.mode_change) {
     const changes = {
       manual: `A command set the window to ${window.state.floating ? "float" : "tile"}.`,
       "placement-refused":
@@ -2623,31 +2933,85 @@ function tileEditor(
           : `Place ${source.title || source.process} ${dropZones.find(([id]) => id === zone)![1].toLowerCase()} ${target.title || target.process} on workspace ${target.workspace}.`);
     });
   };
+  const destination = selectControl(
+    "Destination tile",
+    drop.target.id,
+    targets.map((item) => [
+      item.id,
+      `${item.workspace} · ${item.title || item.process}`,
+    ]),
+    (id) => {
+      drop = { ...drop, target: targets.find((item) => item.id === id)! };
+      preview();
+    },
+  );
   fields.append(
     selectControl("Placement", drop.zone, dropZones, (zone) => {
       drop = { ...drop, zone: zone as DropZone };
       preview();
     }),
-    selectControl(
-      "Destination tile",
-      drop.target.id,
-      targets.map((item) => [
-        item.id,
-        `${item.workspace} · ${item.title || item.process}`,
-      ]),
-      (id) => {
-        drop = { ...drop, target: targets.find((item) => item.id === id)! };
-        preview();
-      },
-    ),
+    destination,
   );
+  const destinations = el("div", "jump-destinations");
+  destinations.hidden = true;
+  const picker = destination.querySelector("select")!;
+  const jumpHint = el("p", "note jump-hint");
+  const choices: JumpTarget[] = [];
+  for (const { name, bounds } of snapshot.workspaces) {
+    const members = targets.filter((item) => item.workspace === name);
+    if (!members.length) continue;
+    const map = el("div", "workspace-canvas");
+    map.setAttribute("aria-hidden", "true");
+    map.style.aspectRatio = `${Math.max(1, bounds.width)} / ${Math.max(1, bounds.height)}`;
+    const list = el("ul");
+    for (const item of members) {
+      const tile = el("div", "window-preview");
+      positionTile(tile, item.rect, bounds);
+      map.append(tile);
+      const row = el("li", "", item.title || item.process);
+      list.append(row);
+      choices.push({
+        tile,
+        row,
+        choose: () => {
+          picker.value = item.id;
+          picker.dispatchEvent(new Event("change"));
+          picker.focus();
+        },
+      });
+    }
+    destinations.append(el("h3", "", "Workspace " + name), map, list);
+  }
+  const jump = jumpButton(choices, jumpHint, (active) => {
+    destinations.hidden = !active;
+    canvas.hidden = active;
+  });
+  jump.setAttribute("aria-label", "Jump to destination");
   editor.append(
     el("summary", "", "Swap or split tiles"),
     fields,
+    jump,
+    jumpHint,
+    destinations,
     canvas,
     status,
     apply,
   );
+  editor.addEventListener("desktop-refreshed", () => {
+    if (
+      !editor.open ||
+      (!desktopError &&
+        desktop?.generation === snapshot.generation &&
+        desktop.revision === snapshot.revision &&
+        desktop.windows.some((item) => sameWindow(item, source)) &&
+        desktop.windows.some((item) => sameWindow(item, drop.target)) &&
+        !desktop.session_suspended &&
+        !desktop.paused)
+    )
+      return;
+    close();
+    toast("The desktop changed. Choose a destination again.");
+  });
   editor.addEventListener("toggle", preview);
   return editor;
 }
@@ -2659,7 +3023,7 @@ function windowDetails(window: DesktopWindow): void {
       el(
         "p",
         "note",
-        `${window.process} · Workspace ${window.workspace} · ${describeWindow(window)}`,
+        `${window.process} · Workspace ${window.workspace} · ${describeWindow(window)}${window.state.suspended ? "" : ` · ${frameSize(window.rect)}`}`,
       ),
     );
     const choices = el("select");
@@ -2696,7 +3060,20 @@ function windowDetails(window: DesktopWindow): void {
     const controls = el("div", "actions");
     controls.append(choices, move);
     if (!window.state.scratchpad) controls.append(toggle);
-    if (!hiddenScratchpad(window)) dialog.append(controls);
+    if (
+      !hiddenScratchpad(window) &&
+      !window.state.borrowed_on &&
+      window.state.tab?.selected !== false
+    )
+      dialog.append(controls);
+    if (window.state.tab?.selected)
+      dialog.append(
+        el(
+          "p",
+          "note",
+          "Moving this tile moves all its tabs. Floating this window removes it from the group.",
+        ),
+      );
     const { pinned, scratchpad, scratchpad_shown, can_pin, can_stash } =
       window.state;
     if (pinned || scratchpad_shown)
@@ -2728,7 +3105,57 @@ function windowDetails(window: DesktopWindow): void {
       group.append(hint, run);
       tools.append(group);
     };
-    if (pinned)
+    if (window.state.tab) {
+      addTool(
+        "Remove from group",
+        "Give this window its own tile next to the group.",
+        "ungroup",
+        true,
+      );
+    } else if (window.state.can_group) {
+      const targets = snapshot.windows.filter(
+        (item) =>
+          item.id !== window.id &&
+          item.workspace === window.workspace &&
+          item.state.can_group,
+      );
+      if (targets.length) {
+        const group = el("details", "tile-group");
+        let target = targets[0]!;
+        const select = selectControl(
+          "Window to group with",
+          target.id,
+          targets.map((item, index) => [
+            item.id,
+            `${item.title || item.process} · ${item.process} · ${index + 1}`,
+          ]),
+          (id) => {
+            target = targets.find((item) => item.id === id)!;
+          },
+        );
+        const run = button("Group windows", () => {
+          close();
+          return actOnWindow(snapshot, window, { type: "group-tabs", target });
+        });
+        run.disabled = move.disabled || desktopLoading;
+        const actions = el("div", "actions");
+        actions.append(select, run);
+        group.append(
+          el("summary", "", "Group with…"),
+          el("p", "note", "Share one tile. Choose a tab to switch windows."),
+          actions,
+        );
+        dialog.append(group);
+      }
+    }
+    if (window.state.borrowed_on)
+      addTool(
+        `Return to ${window.workspace}`,
+        `Restore the tile and give workspace ${window.state.borrowed_on} its space back.`,
+        "return-borrowed",
+        true,
+      );
+    else if (pinned)
       addTool(
         "Unpin window",
         "Leave this window floating on the monitor’s current workspace.",
@@ -2757,6 +3184,13 @@ function windowDetails(window: DesktopWindow): void {
         !!can_stash,
       );
     } else {
+      if (window.state.can_borrow && snapshot.active_workspace)
+        addTool(
+          "Borrow here",
+          `Use this tile on workspace ${snapshot.active_workspace} until you leave. Its place on ${window.workspace} stays reserved.`,
+          "borrow-here",
+          true,
+        );
       if (can_pin)
         addTool(
           "Pin window",
@@ -2782,7 +3216,11 @@ function windowDetails(window: DesktopWindow): void {
         true,
       );
     }
-    if (saved && !hiddenScratchpad(window)) {
+    if (
+      saved &&
+      !hiddenScratchpad(window) &&
+      window.state.tab?.selected !== false
+    ) {
       addTool(
         "Forget placement",
         `${placementDescription(saved, window.process, snapshot)} Workspace history stays the same.`,
@@ -5955,7 +6393,7 @@ const searchIndex: [
   [
     "Overview",
     "Find and arrange windows",
-    "apps titles search window move floating undo layout pin pinned unpin scratchpad stash hide release",
+    "apps titles search window move floating undo redo layout pin pinned unpin scratchpad stash hide release",
   ],
   [
     "Workspaces",

@@ -88,8 +88,12 @@ impl World {
             }
         }
         if !duplicates.is_empty() {
-            Arc::make_mut(&mut result).retain(|app,pref| {
-                !duplicates.contains(app) && !matches!(pref, SavedPlacement::Tile{neighbor,..} if duplicates.contains(neighbor))
+            Arc::make_mut(&mut result).retain(|app, placement| {
+                !duplicates.contains(app)
+                    && match placement {
+                        SavedPlacement::Tile { neighbor, .. } => !duplicates.contains(neighbor),
+                        SavedPlacement::Float { .. } => true,
+                    }
             });
         }
         result
@@ -128,7 +132,8 @@ impl World {
                 let target = candidates.next()?;
                 (candidates.next().is_none()
                     && self.windows[&target].workspace == workspace
-                    && self.can_drop(target))
+                    && self.can_drop(target)
+                    && self.tab_group(target).is_none())
                 .then_some(Reopen::Tile(target, *side, *share))
             }
         }
@@ -145,6 +150,8 @@ impl World {
     pub fn placement_candidate(&self, id: WindowId) -> Option<SavedPlacement> {
         let w = self.windows.get(&id)?;
         if !self.can_manage(id)
+            || self.borrowed_window() == Some(id)
+            || self.tab_group(id).is_some()
             || w.pinned
             || w.scratchpad.is_some()
             || !self.available_for_recall(w.workspace)
@@ -165,7 +172,10 @@ impl World {
             let (other, side, share) =
                 self.workspaces[w.workspace.index()].tree.relative_slot(id)?;
             let neighbor = key(&self.windows[&other].info);
-            if !self.can_drop(other) || self.matching_app(&neighbor).nth(1).is_some() {
+            if !self.can_drop(other)
+                || self.tab_group(other).is_some()
+                || self.matching_app(&neighbor).nth(1).is_some()
+            {
                 return None;
             }
             SavedPlacement::Tile { neighbor, side, share }
@@ -364,7 +374,14 @@ mod tests {
 
     #[test]
     fn a_workspace_only_rule_chooses_where_to_apply_the_split() {
-        let config=Config::load("[[rules]]\ncommands=['move-to-workspace 3']\nmatches=[{process={equals='terminal'}},{process={equals='editor'}}]").unwrap();
+        let config = Config::load(
+            r#"
+            [[rules]]
+            commands = ['move-to-workspace 3']
+            matches = [{ process = { equals = 'terminal' } }, { process = { equals = 'editor' } }]
+            "#,
+        )
+        .unwrap();
         let mut w = World::new(config, vec![monitor(1, 0)]).unwrap();
         apply(&mut w, app(1, "editor"));
         apply(&mut w, app(2, "terminal"));

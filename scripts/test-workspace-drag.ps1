@@ -7,7 +7,31 @@ using System.Runtime.InteropServices;
 public static class MoonWorkspaceDrag {
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] struct Mouse { public int x,y; public uint data,flags,time; public UIntPtr extra; }
-    [StructLayout(LayoutKind.Sequential)] struct Input { public uint type; public Mouse mouse; }
+    [StructLayout(LayoutKind.Sequential)] struct Keyboard { public ushort key,scan; public uint flags,time; public UIntPtr extra; }
+    [StructLayout(LayoutKind.Explicit)] struct Data {
+        [FieldOffset(0)] public Mouse mouse;
+        [FieldOffset(0)] public Keyboard keyboard;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Input { public uint type; public Data data; }
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);
+    static Input Key(ushort key,bool up) {
+        var input=new Input { type=1 };
+        input.data.keyboard.key=key;
+        input.data.keyboard.flags=up?2u:0u;
+        return input;
+    }
+    public static void SwitchTab(long expected,uint owner) {
+        uint pid;
+        var current=GetForegroundWindow();
+        if(current.ToInt64()!=expected || GetWindowThreadProcessId(current,out pid)==0 || pid!=owner)
+            throw new Exception("The tab fixture lost its owned foreground.");
+        foreach(var key in new[]{9,16,17,18,91,92}) {
+            if(GetAsyncKeyState(key)<0) throw new Exception("A modifier or Tab is already pressed.");
+        }
+        var keys=new[]{Key(18,false),Key(9,false),Key(9,true),Key(18,true)};
+        if(SendInput(4,keys,Marshal.SizeOf(typeof(Input)))!=4) throw new Exception("Windows refused the tab switch.");
+    }
     [StructLayout(LayoutKind.Sequential)] struct Gui {
         public int size,flags;
         public IntPtr active,focus,capture,menu,move,caret;
@@ -43,7 +67,7 @@ public static class MoonWorkspaceDrag {
     }
     public static void Button(bool down) {
         var input=new Input();
-        input.mouse.flags=down?2u:4u;
+        input.data.mouse.flags=down?2u:4u;
         if(SendInput(1,new[]{input},Marshal.SizeOf(typeof(Input)))!=1) throw new Exception("Mouse input refused.");
     }
     public static bool OnCaption(long source) {

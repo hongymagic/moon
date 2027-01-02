@@ -1456,6 +1456,16 @@ textarea[aria-invalid="true"] {
   gap: 3px;
   padding: 4px;
 }
+.window-preview.borrowed-home {
+  border-style: dashed;
+  background: transparent;
+}
+.borrowed-window {
+  margin: 0 12px 10px;
+}
+.borrowed-window .note {
+  overflow-wrap: anywhere;
+}
 .window-preview.preview-focused {
   border-color: var(--accent);
 }
@@ -1475,6 +1485,51 @@ button.window-preview:active:not(:disabled) {
   outline: 3px dashed var(--accent);
   outline-offset: -3px;
   background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.window-jump[aria-pressed="true"],
+.jump-key {
+  background: var(--accent);
+  color: var(--card);
+  border: 1px solid transparent;
+}
+.jump-key {
+  display: inline-grid;
+  place-content: center;
+  min-width: 26px;
+  min-height: 24px;
+  padding-inline: 4px;
+  font:
+    bold 14px/1.25 "Cascadia Mono",
+    monospace;
+  border-radius: 4px;
+  flex: none;
+}
+.window-preview:has(.jump-key) > .app-icon,
+.window-activate:has(.jump-key) > .app-icon {
+  display: none;
+}
+.jump-other .jump-key {
+  color: var(--muted);
+  background: var(--card);
+  border-color: currentColor;
+}
+.jump-hint {
+  margin: 8px 0;
+}
+.tile-editor .window-jump {
+  margin-top: 12px;
+}
+.jump-destinations ul {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.jump-destinations li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
 }
 .tile-editor .workspace-canvas {
   margin: 16px auto 0;
@@ -1513,6 +1568,42 @@ button.window-preview:active:not(:disabled) {
   list-style: none;
   padding: 0;
   margin: 0;
+}
+.tile-tabs {
+  display: flex;
+  overflow-x: auto;
+  gap: 4px;
+  padding: 8px 9px 4px;
+  border-top: 1px solid var(--line);
+}
+.tile-tab {
+  flex: 1 1 0;
+  min-width: 76px;
+  min-height: 34px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 6px 8px;
+  font-size: 12px;
+  border-bottom: 3px solid transparent;
+}
+.tile-tab .jump-key {
+  margin-inline-end: 4px;
+}
+.tile-tab[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+  font-weight: 700;
+}
+.tabbed-tile .desktop-window {
+  border-top: 0;
+}
+.tile-group select {
+  max-width: 100%;
+}
+@media (forced-colors: active) {
+  .tile-tab[aria-selected="true"] {
+    border-bottom-color: Highlight;
+  }
 }
 .desktop-window {
   display: flex;

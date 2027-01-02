@@ -5,10 +5,12 @@ use serde_json::{Value, json};
 pub fn request(method: &str, params: &Value) -> Result<Value, String> {
     let (ipc_method, allowed): (&str, &[&str]) = match method {
         "window-action" => ("window", &["generation", "revision", "target", "action"]),
+        "group-tabs" => ("group-tabs", &["generation", "revision", "source", "target"]),
         "tile-drop" => {
             ("tile-drop", &["generation", "revision", "source", "target", "zone", "preview"])
         }
         "layout-undo" => ("undo", &["generation", "revision"]),
+        "layout-redo" => ("redo", &["generation", "revision"]),
         "desktop-action" => ("control", &["generation", "revision", "action"]),
         _ => return Err("This desktop action is not supported.".into()),
     };
@@ -25,6 +27,15 @@ pub fn request(method: &str, params: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redo_is_guarded_and_cannot_carry_commands() {
+        let mut params = json!({"generation":"7:42","revision":"6"});
+        assert_eq!(request("layout-redo", &params).unwrap()["method"], "redo");
+        params["commands"] = json!(["close"]);
+        assert!(request("layout-redo", &params).is_err());
+        assert!(request("layout-redo", &json!({"generation":"7:42"})).is_err());
+    }
 
     #[test]
     fn shortcut_guide_uses_the_guarded_control_without_command_text() {
@@ -55,6 +66,18 @@ mod tests {
         }
     }
     #[test]
+    fn borrow_and_return_use_only_guarded_window_identities() {
+        for action in ["borrow-here", "return-borrowed"] {
+            let mut params = json!({"generation":"7:42","revision":"5",
+                "target":{"id":"17","process_id":"3","process_birth":"999"},
+                "action":{"type":action}});
+            assert_eq!(request("window-action", &params).unwrap()["action"], params["action"]);
+            params["action"]["workspace"] = json!("2");
+            assert!(request("window-action", &params).is_err());
+        }
+    }
+
+    #[test]
     fn placement_preferences_come_from_the_live_window_only() {
         for verb in ["remember-placement", "forget-placement"] {
             let mut params = json!({"generation":"1:2","revision":"3",
@@ -66,6 +89,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tabs_validate_both_identities_and_accept_no_command_text() {
+        let mut params = json!({"generation":"3:4","revision":"6",
+            "source":{"id":"7","process_id":"8","process_birth":"9"},
+            "target":{"id":"4","process_id":"5","process_birth":"6"}});
+        assert_eq!(request("group-tabs", &params).unwrap()["method"], "group-tabs");
+        params["commands"] = json!(["exit"]);
+        assert!(request("group-tabs", &params).is_err());
+        params.as_object_mut().unwrap().remove("commands");
+        params["target"] = params["source"].clone();
+        assert!(request("group-tabs", &params).is_err());
+        params.as_object_mut().unwrap().remove("source");
+        params["action"] = json!({"type":"ungroup"});
+        assert!(request("window-action", &params).is_ok());
+    }
     #[test]
     fn host_cannot_override_the_protocol_or_inject_commands() {
         for params in [

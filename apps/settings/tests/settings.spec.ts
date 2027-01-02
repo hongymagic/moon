@@ -128,6 +128,7 @@ function desktopFixture() {
     undo: {
       available: true,
       label: "Undo resize",
+      redo_label: null as string | null,
       reason: null as string | null,
     },
     workspaces: [
@@ -3036,6 +3037,48 @@ test("Layout Undo preserves the independent Settings draft", async ({
   expect(host.calls.filter((c) => c.method === "save")).toHaveLength(0);
 });
 
+test("Redo uses the refreshed layout revision and stays independent of draft Undo", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await page
+    .getByRole("spinbutton", { name: "Inner gap", exact: true })
+    .fill("29");
+  await navigate(page, "Overview");
+  const redo = page.getByRole("button", { name: "Redo layout", exact: true });
+  await expect(redo).toBeDisabled();
+  host.desktop.undo.redo_label = "Resize window";
+  host.desktop.revision = "12345678901234567891";
+  await page.getByRole("button", { name: "Refresh windows" }).click();
+  await expect(redo).toBeEnabled();
+  await expect(redo).toHaveAttribute("title", "Resize window");
+  const undo = page.getByRole("button", { name: "Undo layout", exact: true });
+  const undoRect = await undo.boundingBox();
+  const redoRect = await redo.boundingBox();
+  expect(redoRect!.y).toBe(undoRect!.y);
+  expect(redoRect!.x - undoRect!.x - undoRect!.width).toBeGreaterThanOrEqual(8);
+  await redo.press("Enter");
+  await expect
+    .poll(() =>
+      host.calls.filter((c) => c.method === "layout-redo").map((c) => c.params),
+    )
+    .toEqual([
+      { generation: host.desktop.generation, revision: host.desktop.revision },
+    ]);
+  await expect(redo).toBeFocused();
+  expect(host.calls.filter((c) => c.method === "save")).toHaveLength(0);
+  await navigate(page, "General");
+  await expect(
+    page.getByRole("spinbutton", { name: "Inner gap", exact: true }),
+  ).toHaveValue("29");
+  await navigate(page, "Shortcuts");
+  await page.getByRole("button", { name: "Add shortcut" }).click();
+  await page.getByLabel("Shortcut action").selectOption("redo");
+  await expect(
+    page.getByLabel("Commands", { exact: true }).first(),
+  ).toHaveValue("redo");
+});
+
 test("Rule creation after a workspace rename requires a destination from the draft", async ({
   page,
 }) => {
@@ -4781,6 +4824,339 @@ test("bundled icon bytes preload on General before opening the first picker", as
   );
 });
 
+test("Jump labels select identical titles in visual order and preserve guarded identities", async ({
+  page,
+}) => {
+  const host = await open(page);
+  for (const w of host.desktop.windows) {
+    w.process = "Arc";
+    w.title = "Browser";
+  }
+  await navigate(page, "Overview");
+  const search = page.getByRole("searchbox", { name: "Find an app or window" });
+  await search.fill("browser");
+  await search.press("Tab");
+  const jump = page.getByRole("button", { name: "Jump", exact: true });
+  await expect(jump).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".window-preview .jump-key")).toHaveText([
+    "A",
+    "B",
+    "C",
+  ]);
+  await expect(page.locator(".window-activate .jump-key")).toHaveText([
+    "A",
+    "B",
+    "C",
+  ]);
+  await expect(
+    page.getByRole("button", { name: "Activate Browser · B" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Arrange Browser · B" }),
+  ).toBeVisible();
+  const badge = page.locator(".window-preview .jump-key").nth(1);
+  const size = await badge.boundingBox();
+  expect(size!.width).toBeGreaterThanOrEqual(26);
+  expect(size!.height).toBeGreaterThanOrEqual(24);
+  await page.screenshot({ path: "../../target/settings-polish/jump.png" });
+  await page.keyboard.press("b");
+  await expect
+    .poll(() =>
+      host.calls
+        .filter((c) => c.method === "window-action")
+        .map((c) => c.params),
+    )
+    .toEqual([
+      {
+        generation: host.desktop.generation,
+        revision: host.desktop.revision,
+        target: {
+          id: host.desktop.windows[1]!.id,
+          process_id: "4000",
+          process_birth: "134391583249052813",
+        },
+        action: { type: "focus" },
+      },
+    ]);
+});
+
+test("Two-letter Jump stays stable, cancels without losing focus and ignores a changed desktop", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const base = host.desktop.windows[0]!;
+  host.desktop.windows = Array.from({ length: 27 }, (_, i) => ({
+    ...base,
+    id: String(900 + i),
+    title: `Editor ${i}`,
+  }));
+  await navigate(page, "Overview");
+  const search = page.getByRole("searchbox", { name: "Find an app or window" });
+  await search.fill("editor");
+  const jump = page.getByRole("button", { name: "Jump", exact: true });
+  await jump.press("Enter");
+  const keys = page.locator(".window-activate .jump-key");
+  await expect(keys).toHaveCount(27);
+  const original = await keys.allTextContents();
+  expect(new Set(original).size).toBe(27);
+  expect(original.every((label) => label.length === 2)).toBe(true);
+  await page.keyboard.press("b");
+  await expect(keys).toHaveText(original);
+  await page.keyboard.press("Escape");
+  await expect(keys).toHaveCount(0);
+  await expect(jump).toBeFocused();
+  await expect(search).toHaveValue("editor");
+  await search.press("End");
+  await page.keyboard.press("x");
+  await expect(search).toHaveValue("editorx");
+  await search.fill("editor");
+  await jump.press("Enter");
+  await page.keyboard.press("b");
+  await page.keyboard.press("a");
+  const calls = () => host.calls.filter((c) => c.method === "window-action");
+  await expect.poll(() => calls().length).toBe(1);
+  expect(calls()[0]!.params.target).toMatchObject({ id: "926" });
+  await jump.press("Enter");
+  await page.keyboard.press("b");
+  host.desktop.windows.pop();
+  host.desktop.revision = "400";
+  await page.evaluate(() =>
+    (window as unknown as { moonActivated: () => void }).moonActivated(),
+  );
+  await expect(keys).toHaveCount(0);
+  await expect(jump).toBeFocused();
+  await page.keyboard.press("a");
+  expect(calls()).toHaveLength(1);
+  await jump.press("Enter");
+  await expect(keys).toHaveCount(26);
+  await expect(keys.first()).toHaveText("A");
+});
+test("Jump chooses a destination only for preview and Escape keeps the dialog open", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Overview" });
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  await page.getByText("Swap or split tiles", { exact: true }).click();
+  const jump = page.getByRole("button", { name: "Jump to destination" });
+  await jump.press("Enter");
+  await expect(page.locator(".jump-destinations li .jump-key")).toHaveText([
+    "A",
+    "B",
+  ]);
+  await page.keyboard.press("Escape");
+  await expect(jump).toBeFocused();
+  await jump.press("Enter");
+  await page.keyboard.press("b");
+  await expect(page.getByLabel("Destination tile")).toHaveValue(
+    host.desktop.windows[2]!.id,
+  );
+  await expect(page.getByRole("status")).toContainText("Second project");
+  expect(drops(host, false)).toHaveLength(0);
+  await page.getByRole("button", { name: "Apply layout" }).click();
+  await expect.poll(() => drops(host, false).length).toBe(1);
+  expect(drops(host, false)[0]?.params.target).toMatchObject({
+    id: host.desktop.windows[2]!.id,
+  });
+});
+
+test("Jump distinguishes matching destinations by position and discards a stale placement", async ({
+  page,
+}) => {
+  const host = await open(page);
+  for (const item of host.desktop.windows.slice(0, 2)) item.title = "Browser";
+  await navigate(page, "Overview");
+  await page
+    .getByRole("button", { name: "Options for Second project" })
+    .click();
+  await page.getByText("Swap or split tiles", { exact: true }).click();
+  const jump = page.getByRole("button", { name: "Jump to destination" });
+  await jump.press("Enter");
+  const tiles = page.locator(".jump-destinations .window-preview");
+  await expect(tiles).toHaveText(["A", "B"]);
+  expect((await tiles.nth(0).boundingBox())!.x).toBeLessThan(
+    (await tiles.nth(1).boundingBox())!.x,
+  );
+  await page.keyboard.press("b");
+  await expect(page.getByLabel("Destination tile")).toHaveValue(
+    host.desktop.windows[1]!.id,
+  );
+  await jump.press("Enter");
+  host.desktop.windows.splice(1, 1);
+  host.desktop.revision = "500";
+  await page.evaluate(() =>
+    (window as unknown as { moonActivated: () => void }).moonActivated(),
+  );
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Options for Second project" }),
+  ).toBeFocused();
+  expect(drops(host, false)).toHaveLength(0);
+});
+
+for (const opener of ["Options for Project notes", "Arrange Project notes"]) {
+  test(`Jump returns to ${opener} after refresh and rejects a reused handle`, async ({
+    page,
+  }) => {
+    const host = await open(page, {}, { startPage: "Overview" });
+    const start = page.getByRole("button", { name: opener, exact: true });
+    const reads = () => host.calls.filter((c) => c.method === "desktop").length;
+    for (const replaced of [false, true]) {
+      await start.press("Enter");
+      const dialog = page.getByRole("dialog");
+      await dialog.getByText("Swap or split tiles", { exact: true }).click();
+      const jump = dialog.getByRole("button", { name: "Jump to destination" });
+      await jump.press("Enter");
+      const before = reads();
+      if (replaced) {
+        if (opener.startsWith("Options")) host.desktop.revision = "519";
+        host.desktop.windows[0]!.process_birth = "134391583249052815";
+      }
+      await page.evaluate(() =>
+        (window as unknown as { moonActivated(): void }).moonActivated(),
+      );
+      await expect.poll(reads).toBeGreaterThan(before);
+      if (replaced) {
+        await expect(dialog).toHaveCount(0);
+        await expect(page.getByLabel("Find an app or window")).toBeFocused();
+      } else {
+        await expect(page.locator(".window-options").first()).toBeEnabled();
+        await page.keyboard.press("Escape");
+        await expect(jump).toBeFocused();
+        await page.keyboard.press("Escape");
+        await expect(start).toBeFocused();
+      }
+    }
+    expect(drops(host, false)).toHaveLength(0);
+  });
+}
+
+test("Borrow here labels the home tile and returns with the same guarded identity", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const guest = host.desktop.windows[2]!;
+  Object.assign(guest.state, { can_borrow: true });
+  await navigate(page, "Overview");
+  const options = page.getByRole("button", {
+    name: "Options for Second project",
+  });
+  const dialog = page.getByRole("dialog");
+  await options.click();
+  const borrow = dialog.getByRole("button", { name: "Borrow here" });
+  await expect(borrow).toHaveAccessibleDescription(/workspace 1 .*place on 2/);
+  const home = { ...guest.rect };
+  Object.assign(guest.state, {
+    can_borrow: false,
+    borrowed_on: "1",
+    home_rect: home,
+    visible: true,
+    focused: true,
+    can_drop: false,
+    can_pin: false,
+    can_stash: false,
+  });
+  guest.rect = { ...home, x: 640, width: 640 };
+  host.desktop.windows[0]!.state.focused = false;
+  host.desktop.windows[0]!.rect.width = 640;
+  host.desktop.windows[1]!.rect = { ...home, x: 1280, width: 640 };
+  host.desktop.undo.available = false;
+  host.desktop.undo.reason =
+    "Return the borrowed window before changing layout history";
+  await borrow.press("Enter");
+  await expect(
+    page.getByRole("button", { name: "Undo layout" }),
+  ).toBeDisabled();
+  await expect(options).toBeFocused();
+  const card = page.locator('.workspace-card[data-workspace="1"]');
+  const back = card.getByRole("button", { name: "Return to 2" });
+  await expect(back).toHaveAccessibleDescription(/Second project/);
+  const frame = (await card.boundingBox())!;
+  const control = (await back.boundingBox())!;
+  expect(
+    frame.x + frame.width - (control.x + control.width),
+  ).toBeGreaterThanOrEqual(12);
+  await expect(card.locator(".window-preview")).toHaveCount(3);
+  await expect(page.locator(".borrowed-home")).toContainText("Borrowed");
+  await expect(
+    page.getByText("Code · Borrowed on 1", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Move Second project", exact: true }),
+  ).toBeDisabled();
+  await page.screenshot({
+    path: "../../target/settings-polish/borrow-here.png",
+    animations: "disabled",
+  });
+  await options.click();
+  await expect(
+    dialog.getByRole("button", { name: "Float window" }),
+  ).toHaveCount(0);
+  await expect(
+    dialog.getByRole("button", { name: "Return to 2" }),
+  ).toBeEnabled();
+  await page.keyboard.press("Escape");
+  Object.assign(guest.state, {
+    borrowed_on: null,
+    home_rect: null,
+    visible: false,
+    focused: false,
+    can_borrow: true,
+  });
+  guest.rect = home;
+  host.desktop.undo.available = true;
+  host.desktop.undo.reason = null;
+  await back.press("Enter");
+  await expect(options).toBeFocused();
+  await expect(back).toHaveCount(0);
+  expect(
+    host.calls.filter((c) => c.method === "window-action").map((c) => c.params),
+  ).toEqual(
+    ["borrow-here", "return-borrowed"].map((type) => ({
+      generation: host.desktop.generation,
+      revision: host.desktop.revision,
+      target: {
+        id: guest.id,
+        process_id: guest.process_id,
+        process_birth: guest.process_birth,
+      },
+      action: { type },
+    })),
+  );
+});
+
+test("Borrow here is absent on visible tiles and a stale loan is never retried", async ({
+  page,
+}) => {
+  const host = await open(page);
+  Object.assign(host.desktop.windows[2]!.state, { can_borrow: true });
+  await navigate(page, "Overview");
+  await page
+    .getByRole("button", { name: "Options for Research browser" })
+    .click();
+  await expect(page.getByRole("button", { name: "Borrow here" })).toHaveCount(
+    0,
+  );
+  await page.keyboard.press("Escape");
+  await page
+    .getByRole("button", { name: "Options for Second project" })
+    .click();
+  host.methodErrors["window-action"] = {
+    code: "stale",
+    message: "This window closed.",
+    help: "Choose another window.",
+  };
+  host.desktop.windows.pop();
+  await page.getByRole("button", { name: "Borrow here" }).click();
+  await expect(page.getByRole("alert")).toContainText("This window closed.");
+  await expect(
+    page.getByRole("button", { name: "Options for Second project" }),
+  ).toHaveCount(0);
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    1,
+  );
+});
+
 test("Remember this placement previews the app, side and share and can be forgotten without moving", async ({
   page,
 }) => {
@@ -4880,5 +5256,301 @@ test("Remember this placement handles unavailable neighbors and failed updates t
   await expect(forget).toBeEnabled();
   expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
     1,
+  );
+});
+
+test("Overview shows both adjusted sizes and explains a size conflict", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [first, second, third] = host.desktop.windows;
+  first!.rect = { x: 0, y: 0, width: 720, height: 900 };
+  second!.rect = { x: 720, y: 0, width: 480, height: 900 };
+  host.desktop.workspaces[0]!.bounds = { x: 0, y: 0, width: 1200, height: 900 };
+  Object.assign(first!.state, { tile_minimum: { width: 720, height: 0 } });
+  third!.state.floating = true;
+  Object.assign(third!, {
+    placement: {
+      initial_workspace: 2,
+      workspace_source: "active-workspace",
+      initial_floating: false,
+      mode_source: "tiled",
+      mode_change: "placement-refused",
+      size_conflict: {
+        requested: { width: 480, height: 900 },
+        observed: { width: 720, height: 900 },
+      },
+    },
+  });
+  await navigate(page, "Overview");
+  await expect(
+    page.getByText("Code · 720 × 900 px", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Arc · 480 × 900 px", { exact: true }),
+  ).toBeVisible();
+  const dialog = page.getByRole("dialog");
+  const show = async (title: string) => {
+    await page
+      .getByRole("button", { name: `Options for ${title}` })
+      .press("Enter");
+    await dialog
+      .getByText("Why this window is here", { exact: true })
+      .press("Enter");
+  };
+  await show("Project notes");
+  await expect(dialog.getByText(/needs at least 720 px wide/)).toBeVisible();
+  await expect(dialog.getByText("Size conflict")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await show("Second project");
+  await expect(dialog.getByText("Size conflict")).toBeVisible();
+  await expect(
+    dialog.getByText(/720 × 900 px for a 480 × 900 px tile/),
+  ).toBeVisible();
+  await page.screenshot({
+    path: "../../target/settings-polish/size-conflict.png",
+    animations: "disabled",
+  });
+});
+
+test("Jump labels only the tab that matched the filter, even while inactive", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [selected, hidden] = host.desktop.windows;
+  Object.assign(selected!.state, {
+    tab: { group: selected!.id, index: 0, selected: true },
+  });
+  Object.assign(hidden!.state, {
+    tab: { group: selected!.id, index: 1, selected: false },
+    can_drop: false,
+    visible: false,
+  });
+  await navigate(page, "Overview");
+  await page.getByLabel("Find an app or window").fill("Research");
+  await page.getByRole("button", { name: "Jump", exact: true }).click();
+  const keys = page.getByRole("tablist").locator(".jump-key");
+  await expect(keys).toHaveCount(1);
+  await expect(keys).toBeVisible();
+  await page.keyboard.press("a");
+  await expect
+    .poll(() =>
+      host.calls
+        .filter((c) => c.method === "window-action")
+        .map((c) => c.params.target),
+    )
+    .toEqual([
+      {
+        id: hidden!.id,
+        process_id: hidden!.process_id,
+        process_birth: hidden!.process_birth,
+      },
+    ]);
+});
+
+test("Group with keeps one tile, exposes selected tabs and supports manual keyboard activation", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const editor = host.desktop.windows[0]!;
+  const browser = host.desktop.windows[1]!;
+  const terminal = host.desktop.windows[2]!;
+  Object.assign(terminal, {
+    workspace: "1",
+    title: "Build log",
+    process: "Terminal",
+    rect: { ...browser.rect },
+  });
+  host.desktop.workspaces[0]!.windows = 3;
+  host.desktop.workspaces[1]!.windows = 0;
+  for (const item of [editor, browser, terminal])
+    Object.assign(item.state, { can_group: true, visible: true });
+  await navigate(page, "Overview");
+  const model = (active: typeof terminal) => {
+    editor.state.focused = false;
+    for (const [index, member] of [browser, terminal].entries()) {
+      const selected = member === active;
+      Object.assign(member.state, {
+        visible: selected,
+        focused: selected,
+        can_drop: selected,
+        can_group: selected,
+        can_stash: selected,
+        can_pin: selected,
+        tab: { group: browser.id, index, selected },
+      });
+    }
+  };
+  await page.getByRole("button", { name: "Options for Build log" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("Group with…", { exact: true }).press("Enter");
+  await dialog.getByLabel("Window to group with").selectOption(browser.id);
+  model(terminal);
+  await dialog.getByRole("button", { name: "Group windows" }).press("Enter");
+  const strip = page.getByRole("tablist", {
+    name: "Windows sharing this tile",
+  });
+  const first = strip.getByRole("tab", { name: /Research browser/ });
+  const last = strip.getByRole("tab", { name: /Build log/ });
+  await expect(last).toBeFocused();
+  await expect(last).toHaveAttribute("aria-selected", "true");
+  await expect(first).toHaveAttribute("aria-selected", "false");
+  await expect(page.getByRole("tabpanel", { name: /Build log/ })).toBeVisible();
+  await expect(
+    page.locator('.workspace-card[data-workspace="1"] .window-preview'),
+  ).toHaveCount(2);
+  const target = (item: typeof terminal) => ({
+    id: item.id,
+    process_id: item.process_id,
+    process_birth: item.process_birth,
+  });
+  expect(
+    host.calls.filter((c) => c.method === "group-tabs").at(-1)?.params,
+  ).toEqual({
+    generation: host.desktop.generation,
+    revision: host.desktop.revision,
+    source: target(terminal),
+    target: target(browser),
+  });
+  await last.press("ArrowRight");
+  await expect(first).toBeFocused();
+  await expect(last).toHaveAttribute("aria-selected", "true");
+  await first.press("End");
+  await expect(last).toBeFocused();
+  await last.press("Home");
+  await expect(first).toBeFocused();
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+  const rect = (await first.boundingBox())!;
+  expect(rect.height).toBeGreaterThanOrEqual(32);
+  await page.screenshot({
+    path: "../../target/settings-polish/tile-tabs.png",
+    animations: "disabled",
+  });
+  model(browser);
+  await first.press("Space");
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  await expect(first).toBeFocused();
+  await expect(
+    page.getByRole("tabpanel", { name: /Research browser/ }),
+  ).toBeVisible();
+  const search = page.getByRole("searchbox", { name: "Find an app or window" });
+  await search.fill("Build log");
+  await search.press("ArrowDown");
+  await expect(last).toBeFocused();
+  model(terminal);
+  await search.press("Enter");
+  await expect(last).toHaveAttribute("aria-selected", "true");
+  expect(
+    host.calls.filter((c) => c.method === "window-action").at(-1)?.params
+      .target,
+  ).toEqual(target(terminal));
+  await search.fill("");
+  model(browser);
+  await first.click();
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  model(terminal);
+  await last.click();
+  await expect(last).toHaveAttribute("aria-selected", "true");
+  await expect(last).toBeFocused();
+  await page.getByRole("button", { name: "Options for Build log" }).click();
+  await expect(
+    dialog.getByText("Swap or split tiles", { exact: true }),
+  ).toBeVisible();
+  for (const item of [terminal, browser])
+    Object.assign(item.state, {
+      tab: undefined,
+      visible: true,
+      can_drop: true,
+    });
+  await dialog.getByRole("button", { name: "Remove from group" }).click();
+  await expect(strip).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Options for Build log" }),
+  ).toBeFocused();
+  expect(
+    host.calls
+      .filter((c) => c.method === "window-action")
+      .map((c) => c.params.action),
+  ).toEqual([
+    { type: "focus" },
+    { type: "focus" },
+    { type: "focus" },
+    { type: "focus" },
+    { type: "ungroup" },
+  ]);
+});
+
+test("Group with never retries a stale destination and stays off unavailable tiles", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [editor, browser] = host.desktop.windows;
+  Object.assign(editor!.state, { can_group: true });
+  Object.assign(browser!.state, { can_group: true });
+  await navigate(page, "Overview");
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  await page.getByText("Group with…", { exact: true }).click();
+  host.methodErrors["group-tabs"] = {
+    code: "stale",
+    message: "That window closed.",
+    help: "Choose another tile.",
+  };
+  host.desktop.windows.splice(1, 1);
+  await page.getByRole("button", { name: "Group windows" }).click();
+  await expect(page.getByRole("alert")).toContainText("That window closed.");
+  await expect(
+    page.getByRole("button", { name: "Options for Research browser" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  await expect(page.getByText("Group with…", { exact: true })).toHaveCount(0);
+  expect(host.calls.filter((c) => c.method === "group-tabs")).toHaveLength(1);
+});
+
+test("A minimized tab hands keyboard focus to its selected sibling after a stale swap", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [editor, browser] = host.desktop.windows;
+  const group = editor!.id;
+  Object.assign(editor!.state, { tab: { group, index: 0, selected: true } });
+  Object.assign(browser!.state, {
+    tab: { group, index: 1, selected: false },
+    can_drop: false,
+    visible: false,
+  });
+  await navigate(page, "Overview");
+  await page
+    .getByRole("button", { name: "Options for Project notes" })
+    .press("Enter");
+  await page.getByText("Swap or split tiles", { exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Apply layout" }),
+  ).toBeEnabled();
+  Object.assign(editor!.state, {
+    tab: { group, index: 0, selected: false },
+    focused: false,
+    visible: false,
+    can_drop: false,
+    suspended: true,
+  });
+  Object.assign(browser!.state, {
+    tab: { group, index: 1, selected: true },
+    focused: true,
+    visible: true,
+    can_drop: true,
+  });
+  host.desktop.revision = "571";
+  await page.evaluate(() =>
+    (window as unknown as { moonActivated(): void }).moonActivated(),
+  );
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(
+    page.getByRole("tab", { selected: true, name: /Research browser/ }),
+  ).toBeFocused();
+  expect(drops(host, false)).toHaveLength(0);
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
   );
 });
