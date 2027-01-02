@@ -71,6 +71,8 @@ pub struct CatalogWindow {
 }
 #[derive(Debug, Serialize)]
 pub struct WindowStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tile_minimum: Option<crate::geometry::Size>,
     pub can_drop: bool,
     pub can_pin: bool,
     pub can_stash: bool,
@@ -268,6 +270,7 @@ pub fn catalog(
             monitor_id: workspace.monitor.0.to_string(),
             rect,
             state: WindowStatus {
+                tile_minimum: world.tile_minimum(id),
                 can_drop: !session_suspended && world.can_drop(id),
                 can_pin: !session_suspended && world.can_pin(id),
                 can_stash: !session_suspended && world.can_stash(id),
@@ -369,6 +372,24 @@ impl Layout {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq)]
+struct Availability {
+    pid: u32,
+    suspended: bool,
+    dialog: bool,
+    size_conflict: bool,
+}
+impl From<&WindowState> for Availability {
+    fn from(w: &WindowState) -> Self {
+        Self {
+            pid: w.info.process_id,
+            suspended: w.suspended,
+            dialog: w.app_dialog,
+            size_conflict: w.placement.size_conflict.is_some(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Checkpoint {
     layout: Layout,
@@ -418,7 +439,7 @@ impl Checkpoint {
 struct HistoryContext {
     config: crate::config::Config,
     monitors: Vec<crate::world::Monitor>,
-    identities: BTreeMap<WindowId, (u32, bool, bool)>,
+    identities: BTreeMap<WindowId, Availability>,
     native_fullscreen: Option<(WindowId, MonitorId)>,
     fullscreen_presenters: BTreeMap<MonitorId, WindowId>,
     game_sessions: BTreeMap<WindowId, crate::gaming::Game>,
@@ -501,11 +522,7 @@ impl LayoutUndo {
         self.context.get_or_insert_with(|| HistoryContext {
             config: before.config.clone(),
             monitors: before.monitors.clone(),
-            identities: before
-                .windows
-                .iter()
-                .map(|(&id, w)| (id, (w.info.process_id, w.suspended, w.app_dialog)))
-                .collect(),
+            identities: before.windows.iter().map(|(&id, w)| (id, Availability::from(w))).collect(),
             native_fullscreen: before.native_fullscreen,
             fullscreen_presenters: before.fullscreen_presenters.clone(),
             game_sessions: before.games.sessions.clone(),
@@ -556,10 +573,10 @@ impl LayoutUndo {
                 && saved.fullscreen_presenters == world.fullscreen_presenters
                 && saved.game_sessions == world.games.sessions
                 && saved.identities.len() == world.windows.len()
-                && world.windows.iter().all(|(id, w)| {
-                    saved.identities.get(id)
-                        == Some(&(w.info.process_id, w.suspended, w.app_dialog))
-                })
+                && world
+                    .windows
+                    .iter()
+                    .all(|(id, w)| saved.identities.get(id) == Some(&Availability::from(w)))
         })
     }
     pub fn reconcile(&mut self, world: &World) {
@@ -660,6 +677,7 @@ impl LayoutUndo {
                 window.last_focus = next.revision;
             }
         }
+        next.reconcile_minimums(world);
         next.check()?;
         let plan = next.plan();
         Ok(Transition { world: next, plan })

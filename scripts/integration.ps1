@@ -531,6 +531,7 @@ try {
     $helperStart.UseShellExecute = $false
     $helperStart.CreateNoWindow = $true
     if ($StartupAssignmentOnly) { $helperStart.EnvironmentVariables['MOON_TESTWIN_SHUTDOWN_VISIBILITY'] = '1' }
+    if ($WorkspaceToolsOnly) { $helperStart.EnvironmentVariables['MOON_TESTWIN_TILE_MINIMUM'] = '1' }
     $helper = [Diagnostics.Process]::Start($helperStart)
     Wait-Until -Description 'four helper windows open' -Condition { @([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -eq 4 }
     foreach ($handle in [MoonIntegrationNative]::Windows([uint32]$helper.Id)) {
