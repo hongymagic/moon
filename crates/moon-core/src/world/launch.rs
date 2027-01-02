@@ -22,6 +22,20 @@ pub struct SavedLayout {
 }
 
 impl SavedLayout {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        fn children(node: &TreeSnapshot) -> usize {
+            match node {
+                TreeSnapshot::Split { children: items, .. } => {
+                    items.capacity() * size_of::<TreeSnapshot>()
+                        + items.iter().map(children).sum::<usize>()
+                }
+                TreeSnapshot::Window { .. } => 0,
+            }
+        }
+        self.apps.capacity() * size_of::<String>()
+            + self.apps.iter().map(String::capacity).sum::<usize>()
+            + children(&self.tree)
+    }
     pub fn valid(&self) -> bool {
         if !(1..=12).contains(&self.apps.len())
             || self.apps.iter().collect::<BTreeSet<_>>().len() != self.apps.len()
@@ -54,6 +68,12 @@ pub(super) struct Reservations {
 pub(crate) struct LaunchOrder {
     started: u64,
     appended: Vec<WindowId>,
+}
+
+impl LaunchOrder {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.appended.capacity() * size_of::<WindowId>()
+    }
 }
 
 fn remap(tree: &mut TreeSnapshot, ids: &BTreeMap<WindowId, WindowId>) {
