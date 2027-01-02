@@ -561,7 +561,7 @@ fn both_swap_previews_survive_a_loan_and_a_history_round_trip() -> Result<()> {
         }
         f.command("move-to-workspace 2")?;
         f.event(Event::WindowFocused(a))?;
-        f.command("cycle-share width")?;
+        f.command("resize width +10%")?;
         let original = (window_rect(a)?, window_rect(b)?);
         assert!(original.0.width > original.1.width);
         let before = f.world.clone();
