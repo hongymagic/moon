@@ -35,11 +35,22 @@ function Test-WorkspaceDrop([long]$Source,[long]$Destination,[string]$Zone) {
     $committed = Invoke-PublicRequest $request
     if (!$committed.ok) { throw "Could not apply the previewed drop. $($committed.error)" }
     Wait-WorkspaceLayout
-    $landed = @(Invoke-Moon query windows | Where-Object { $_.id -eq $Source })
+    $allFrames = @(Invoke-Moon query windows)
+    $landed = @($allFrames | Where-Object { $_.id -eq $Source })
+    $returned = @($allFrames | Where-Object { $_.id -eq $Destination })
     foreach ($field in @('x','y','width','height')) {
-        if ($landed.Count -ne 1 -or $landed[0].rect.$field -ne $predicted.result.rect.$field) {
+        if ($landed.Count -ne 1 -or $landed[0].rect.$field -ne $predicted.result.rect.$field -or
+            $committed.result.rect.$field -ne $predicted.result.rect.$field) {
             throw "The live $Zone placement differs from the preview."
         }
+        if ($Zone -eq 'center' -and ($returned.Count -ne 1 -or
+            $returned[0].rect.$field -ne $predicted.result.return_rect.$field -or
+            $committed.result.return_rect.$field -ne $predicted.result.return_rect.$field)) {
+            throw 'The other tile did not return to its predicted slot.'
+        }
+    }
+    if ($Zone -ne 'center' -and $predicted.result.PSObject.Properties['return_rect']) {
+        throw 'A split advertised a return frame.'
     }
     if ((Invoke-PublicRequest $request).ok) { throw 'A drop using the stale revision was accepted twice.' }
     $null = Invoke-Moon undo
@@ -186,6 +197,8 @@ function Test-WorkspaceTools {
         $null = Invoke-Moon window $id move-to-workspace 2
         Wait-WorkspaceLayout
     }
+    Test-WorkspaceDrop $a $b 'center'
+    Record-Pass 'both swap destinations match unequal cross-workspace frames and Undo restores all four windows'
     $alone = @(Invoke-Moon query windows | Where-Object visible)
     $entry = Invoke-Moon query desktop | Select-Object -ExpandProperty windows | Where-Object { [long]$_.id -eq $a }
     $monitor = Invoke-Moon query monitors | Where-Object { [string]$_.id -eq $entry.monitor_id }
