@@ -236,11 +236,7 @@ pub fn catalog(
         });
         let mut rules = Vec::new();
         for (index, rule) in world.config.rules.iter().enumerate() {
-            if !rule
-                .matches
-                .iter()
-                .any(|m| m.matches(&window.info.process, &window.info.class, &window.info.title))
-            {
+            if !rule.matches_window(&window.info.process, &window.info.class, &window.info.title) {
                 continue;
             }
             if rules.len() == 16 {
@@ -862,6 +858,41 @@ mod tests {
         }
     }
     #[test]
+    fn toggling_rules_affects_new_placements_and_live_matches_but_not_admission_history() {
+        let source = "[[rules]]\ncommands=['set-floating','move-to-workspace 2']\ngame-mode='never'\nmatches=[{process={equals='AppOne'}}]\n";
+        let enabled = Config::load(source).unwrap();
+        let disabled = Config::load(&format!("{source}enabled=false\n")).unwrap();
+        let mut w = World::new(enabled.clone(), fixture().monitors).unwrap();
+        let mut info = fixture().windows[&WindowId(1)].info.clone();
+        info.process = "AppOne".into();
+        let add = |world: &World, id| {
+            let mut next = info.clone();
+            next.id = WindowId(id);
+            reduce(world, Event::WindowAdded(next)).unwrap().world
+        };
+        let inspect = |w: &World| {
+            catalog(w, &births(w), "1:1".into(), false, LayoutUndo::default().status(w, false))
+        };
+        w = add(&w, 1);
+        let original = inspect(&w);
+        assert_eq!(original.windows[0].rules.len(), 1);
+        assert!(original.windows[0].state.floating);
+        assert_eq!(original.windows[0].workspace, "2");
+        assert!(w.config.game_rule("AppOne", "", "").is_some());
+        w = reduce(&w, Event::ConfigChanged(Box::new(disabled))).unwrap().world;
+        assert_eq!(w.config.game_rule("AppOne", "", ""), None);
+        w = add(&w, 2);
+        let now = inspect(&w);
+        assert!(now.windows.iter().all(|item| item.rules.is_empty()));
+        assert_eq!(now.windows[0].placement, original.windows[0].placement);
+        assert!(!now.windows[1].state.floating);
+        assert_eq!(now.windows[1].workspace, "1");
+        w = reduce(&w, Event::ConfigChanged(Box::new(enabled))).unwrap().world;
+        w = add(&w, 3);
+        assert!(w.windows[&WindowId(3)].floating);
+        assert_eq!(inspect(&w).windows[2].workspace, "2");
+    }
+    #[test]
     fn catalog_and_undo_distinguish_manual_overrides_from_admission() {
         use crate::world::{ModeChange, WorkspaceChange};
         let original = fixture();
@@ -1001,6 +1032,7 @@ mod tests {
         )
         .world;
         world.config.rules.push(crate::config::Rule {
+            enabled: true,
             game_mode: None,
             commands: vec!["set-floating".into()],
             matches: vec![

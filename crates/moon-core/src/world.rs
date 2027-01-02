@@ -514,7 +514,7 @@ impl World {
     fn window_commands(&self, info: &WindowInfo) -> Result<Vec<RuleCommand>, String> {
         let mut commands = Vec::new();
         for (index, rule) in self.config.rules.iter().enumerate() {
-            if rule.matches.iter().any(|m| m.matches(&info.process, &info.class, &info.title)) {
+            if rule.matches_window(&info.process, &info.class, &info.title) {
                 for text in &rule.commands {
                     for command in self.config.commands(text)? {
                         commands.push(RuleCommand { number: index + 1, command });

@@ -606,6 +606,20 @@ h3 {
 .list-card {
   padding: 18px 20px;
 }
+.rule-enabled {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  min-height: 36px;
+  cursor: pointer;
+}
+.rule-enabled input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+}
 .list-head {
   display: flex;
   justify-content: space-between;

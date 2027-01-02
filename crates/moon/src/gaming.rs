@@ -200,7 +200,7 @@ impl Tracker {
             && !(matches!(self.power, PowerSignal::Active)
                 && world.config.gaming.automatic
                 && native.is_some())
-            && !world.config.rules.iter().any(|r| r.game_mode.is_some())
+            && !world.config.rules.iter().any(|r| r.enabled && r.game_mode.is_some())
             && self.last_app.is_some_and(|(id, who)| {
                 foreground == Some(id) && platform::process_id(id) == who.pid
             })

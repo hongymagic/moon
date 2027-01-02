@@ -313,6 +313,10 @@
           },
           "type": "array"
         },
+        "enabled": {
+          "description": "Set to false to keep a personal rule without applying its commands or game override.",
+          "type": "boolean"
+        },
         "game-mode": {
           "anyOf": [
             {
