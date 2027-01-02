@@ -514,6 +514,14 @@ mod tests {
             let request = window_request(&["42", action].map(str::to_owned), &catalog).unwrap();
             assert_eq!(request["action"], serde_json::json!({"type":action}));
         }
+        let rename =
+            window_request(&["42", "scratchpad-name", "terminal"].map(str::to_owned), &catalog)
+                .unwrap();
+        assert_eq!(
+            rename["action"],
+            serde_json::json!({"type":"scratchpad-name","name":"terminal"})
+        );
+        assert!(window_request(&["42", "scratchpad-name"].map(str::to_owned), &catalog).is_err());
         assert!(window_request(&["43", "focus"].map(str::to_owned), &catalog).is_err());
         assert!(window_request(&["42", "exec", "example"].map(str::to_owned), &catalog).is_err());
     }
