@@ -134,6 +134,13 @@ pub struct WindowState {
     pub last_focus: u64,
 }
 impl WindowState {
+    fn visible_in_layout(&self, workspace_visible: bool, tile: WindowId) -> bool {
+        self.pinned
+            || (workspace_visible
+                && tile == self.info.id
+                && self.scratchpad.is_none_or(|s| s.shown))
+    }
+
     pub fn requested_dialog_frame(&self, live: Rect, area: Rect) -> Option<Rect> {
         if !self.native_dialog_geometry
             || !self.app_dialog
@@ -448,10 +455,10 @@ impl World {
     }
     /// Logical visibility independent of native minimization and game suspension.
     pub fn window_visible(&self, window: &WindowState) -> bool {
-        window.pinned
-            || (!self.inactive_tab(window.info.id)
-                && window.scratchpad.is_none_or(|s| s.shown)
-                && self.workspace_visible(window.workspace))
+        window.visible_in_layout(
+            self.workspace_visible(window.workspace),
+            self.workspaces[window.workspace.index()].tile_for(window.info.id),
+        )
     }
     fn window_commands(&self, info: &WindowInfo) -> Result<Vec<RuleCommand>, String> {
         let mut commands = Vec::new();
@@ -799,25 +806,28 @@ impl World {
                 continue;
             }
             let (layout, _) = self.planned_tiles(workspace, monitor);
+            let visible = self.workspace_visible(workspace.id);
+            let presenter = self.fullscreen_on(monitor.id);
             for (&id, window) in
                 self.windows.iter().filter(|(_, w)| w.workspace == workspace.id && !w.suspended)
             {
                 if self.games.sessions.contains_key(&id) {
                     continue;
                 }
-                let fullscreen = window.fullscreen || self.fullscreen_on(monitor.id) == Some(id);
+                let fullscreen = window.fullscreen || presenter == Some(id);
+                let tile = workspace.tile_for(id);
                 let rect = if fullscreen {
                     monitor.bounds
                 } else if window.floating {
                     window.floating_rect.clamped_within(&monitor.work_area)
                 } else {
-                    layout[&self.tab_group(id).map_or(id, |group| group.active)]
+                    layout[&tile]
                 };
                 placements.push(Placement {
                     id,
                     rect,
-                    visible: self.window_visible(window),
-                    parked_tab: self.inactive_tab(id) && self.workspace_visible(window.workspace),
+                    visible: window.visible_in_layout(visible, tile),
+                    parked_tab: visible && tile != id,
                     fullscreen,
                     floating: window.floating,
                 });

@@ -23,10 +23,20 @@ impl TabGroup {
     }
 }
 
+impl Workspace {
+    fn tab_group(&self, id: WindowId) -> Option<&TabGroup> {
+        self.tabs.iter().find(|group| group.members.contains(&id))
+    }
+
+    pub(super) fn tile_for(&self, id: WindowId) -> WindowId {
+        self.tab_group(id).map_or(id, |group| group.active)
+    }
+}
+
 impl World {
     pub fn tab_group(&self, id: WindowId) -> Option<&TabGroup> {
         let workspace = self.windows.get(&id)?.workspace;
-        self.workspaces[workspace.index()].tabs.iter().find(|group| group.members.contains(&id))
+        self.workspaces[workspace.index()].tab_group(id)
     }
 
     pub fn inactive_tab(&self, id: WindowId) -> bool {
