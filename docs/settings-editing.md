@@ -32,6 +32,13 @@ removes that field. Removing a row requires setting the resulting list. Direct
 null values require Reset; nullable properties inside complete JSON row objects
 are omitted from TOML.
 
+In **App rules**, clear **Enabled** to try opening a new window without one
+personal rule. Save to apply the change or discard the draft to cancel it.
+Existing rules default to enabled. Moon validates a disabled rule and keeps
+its position and comments, but skips its commands and game override. Overview
+shows current matches separately from the original placement explanation.
+Select **Enabled** and save again to restore the rule.
+
 Edits preserve untouched formatting and comments. Workspace/monitor names and
 widget IDs keep comments attached to their rows during reordering. No-op saves
 retain the original bytes, and uniformly CRLF documents retain CRLF line endings.

@@ -243,7 +243,8 @@ const descriptions: Record<string, string> = {
   Workspaces:
     "Set workspace names, icons, monitors and apps to open on switch.",
   Shortcuts: "Find active shortcuts or edit your saved key bindings.",
-  Rules: "Moon applies your personal rules after its built-in rules.",
+  Rules:
+    "Moon checks enabled personal rules after its built-in rules. Changes apply on save. Disabled rules stay in place and must still be valid.",
   Advanced: "Edit bar colors, monitor overrides and automation.",
 };
 let loaded: Loaded;
@@ -5121,8 +5122,16 @@ function renderRules(): void {
     const rule = object(entry);
     const card = el("div", "card list-card");
     const head = el("div", "list-head");
+    const check = el("input");
+    check.type = "checkbox";
+    check.checked = rule.enabled !== false;
+    check.setAttribute("aria-label", `Enabled for rule ${index + 1}`);
+    check.addEventListener("change", () => update({ enabled: check.checked }));
+    const enabled = el("label", "rule-enabled");
+    enabled.append(check, "Enabled");
     head.append(
       el("h3", "", `Rule ${index + 1}`),
+      enabled,
       button(
         "Remove",
         () => {

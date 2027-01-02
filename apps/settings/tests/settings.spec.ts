@@ -747,6 +747,84 @@ test("sequential rule edits retain commands and every matcher in the submitted p
   });
 });
 
+test("Personal rule toggles preserve sibling order and stay in the draft until saved", async ({
+  page,
+}) => {
+  const rules = ["First", "Middle", "Last"].map((process) => ({
+    commands: ["set-floating"],
+    matches: [{ process: { equals: process } }],
+  }));
+  const host = await open(page, { rules });
+  await navigate(page, "Rules");
+  const enabled = page.getByRole("checkbox", {
+    name: "Enabled for rule 2",
+    exact: true,
+  });
+  await expect(
+    page.getByRole("checkbox", { name: /Enabled for rule/ }),
+  ).toHaveCount(3);
+  await expect(enabled).toBeChecked();
+  await enabled.press("Space");
+  await expect(enabled).not.toBeChecked();
+  await navigate(page, "General");
+  await navigate(page, "Rules");
+  await expect(enabled).not.toBeChecked();
+  await expect(
+    page.getByRole("checkbox", { name: "Enabled for rule 1" }),
+  ).toBeChecked();
+  await expect(
+    page.getByRole("checkbox", { name: "Enabled for rule 3" }),
+  ).toBeChecked();
+  await page.getByRole("button", { name: "Discard", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Discard changes", exact: true })
+    .click();
+  await expect(enabled).toBeChecked();
+  expect(saveCalls(host)).toHaveLength(0);
+  await enabled.uncheck();
+  expect(
+    (await enabled.locator("..").boundingBox())!.height,
+  ).toBeGreaterThanOrEqual(24);
+  await page.screenshot({
+    path: "../../target/settings-polish/disabled-rule.png",
+    animations: "disabled",
+  });
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    {
+      op: "set",
+      path: ["rules"],
+      value: [rules[0], { ...rules[1], enabled: false }, rules[2]],
+    },
+  ]);
+});
+
+test("A saved disabled rule stays editable and can be enabled with its game mode", async ({
+  page,
+}) => {
+  const saved = {
+    ...structuredClone(personalRule),
+    enabled: false,
+    "game-mode": "always",
+  };
+  const host = await open(page, { rules: [saved] });
+  await navigate(page, "Rules");
+  const enabled = page.getByRole("checkbox", { name: "Enabled for rule 1" });
+  await expect(enabled).not.toBeChecked();
+  await page.getByLabel("Game mode", { exact: true }).selectOption("never");
+  await enabled.check();
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    {
+      op: "set",
+      path: ["rules"],
+      value: [{ ...saved, "game-mode": "never", enabled: true }],
+    },
+  ]);
+});
+
 test("game settings save a selected executable, per-app overrides and shortcut passthrough", async ({
   page,
 }) => {

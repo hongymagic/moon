@@ -184,6 +184,9 @@ fn weather_interval() -> u32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Rule {
+    /// Set to false to keep a personal rule without applying its commands or game override.
+    #[serde(default = "enabled", skip_serializing_if = "enabled_is_true")]
+    pub enabled: bool,
     /// Overrides automatic detection for windows matched by this rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_mode: Option<GameRule>,
@@ -191,6 +194,18 @@ pub struct Rule {
     pub commands: Vec<String>,
     pub matches: Vec<WindowMatch>,
 }
+
+fn enabled_is_true(enabled: &bool) -> bool {
+    *enabled
+}
+
+impl Rule {
+    /// Whether this enabled rule matches the supplied window metadata.
+    pub fn matches_window(&self, process: &str, class: &str, title: &str) -> bool {
+        self.enabled && self.matches.iter().any(|matched| matched.matches(process, class, title))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum GameRule {
@@ -457,9 +472,10 @@ impl Config {
         }
     }
     pub fn game_rule(&self, process: &str, class: &str, title: &str) -> Option<GameRule> {
-        self.rules.iter().rev().find_map(|rule| {
-            rule.game_mode.filter(|_| rule.matches.iter().any(|m| m.matches(process, class, title)))
-        })
+        self.rules
+            .iter()
+            .rev()
+            .find_map(|rule| rule.game_mode.filter(|_| rule.matches_window(process, class, title)))
     }
     pub fn validate(&self) -> Result<(), String> {
         if !["dark", "light", "system"].contains(&self.theme.as_str()) {
