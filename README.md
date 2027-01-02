@@ -44,6 +44,12 @@ and `moon focus previous` to cycle through tiled windows in layout order, then
 floating windows. The cycle wraps on the current workspace and skips minimized
 windows and games. Bind these actions under **Settings → Shortcuts**.
 
+Bind `cycle-share width` or `cycle-share height` in **Settings → Shortcuts**.
+The focused branch grows to the next preset in its nearest split on that axis.
+From half it moves to two thirds, then wraps to one third. The other branches
+keep their proportions. Moon skips presets that would make a sibling too small.
+If none fits, the split and Undo stay unchanged.
+
 On a wide display, set **General → Maximum width for a single tile** to a value
 from 320 to 16,384 logical pixels. Moon centers a lone tile, including when
 the other tiles are minimized. A second tile uses the full available area again.

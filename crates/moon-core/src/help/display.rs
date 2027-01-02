@@ -184,6 +184,11 @@ fn describe(command: &Command, after: Option<&World>) -> String {
             *delta,
             after.is_some(),
         ),
+        CycleShare(axis) => format!(
+            "{} tile {}",
+            verb("Cycle", "Cycled"),
+            if *axis == Axis::Horizontal { "width" } else { "height" }
+        ),
         Balance => verb("Balance layout", "Balanced layout").into(),
         ToggleDirection => match after {
             None => "Switch split direction",
@@ -292,8 +297,12 @@ impl ShortcutFeedback {
         let action = Action::resolve(&world.config, commands)?;
         let layout = matches!(
             action,
-            Action::Single(Command::Move(_) | Command::Resize { .. } | Command::Balance)
-                | Action::ResizeBoth(_)
+            Action::Single(
+                Command::Move(_)
+                    | Command::Resize { .. }
+                    | Command::CycleShare(_)
+                    | Command::Balance
+            ) | Action::ResizeBoth(_)
         )
         .then(|| {
             (world.workspaces[world.current_workspace().index()].tree.clone(), floating_rect(world))
@@ -343,7 +352,9 @@ impl ShortcutFeedback {
             }
             Action::Single(Move(_)) if same_layout => "Window position unchanged".into(),
             Action::Single(Balance) if same_layout => "Layout already balanced".into(),
-            Action::Single(Resize { .. }) | Action::ResizeBoth(_) if same_layout => {
+            Action::Single(Resize { .. } | CycleShare(_)) | Action::ResizeBoth(_)
+                if same_layout =>
+            {
                 "Window size unchanged".into()
             }
             _ => self.action.label(Some(world)),

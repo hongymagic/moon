@@ -940,6 +940,8 @@ function readableChord(chord: string): string {
 }
 const layoutActions = [
   ["balance", "Balance splits on this workspace"],
+  ["cycle-share width", "Cycle tile width through thirds and halves"],
+  ["cycle-share height", "Cycle tile height through thirds and halves"],
   ["focus next", "Focus the next window on this workspace"],
   ["focus previous", "Focus the previous window on this workspace"],
   ["pin", "Pin the focused window across workspaces"],
@@ -5944,7 +5946,7 @@ const searchIndex: [
   [
     "Shortcuts",
     "Keyboard shortcuts",
-    "keys bindings commands hotkey balance splits focus next previous cycle pin scratchpad stash hide release overlay screen recordings helper guide",
+    "keys bindings commands hotkey balance splits width height share thirds halves focus next previous cycle pin scratchpad stash hide release overlay screen recordings helper guide",
     "Available now",
   ],
   [
