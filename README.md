@@ -38,6 +38,10 @@ Moon remembers the last workspace for apps without a workspace rule, including a
 
 ### Arrange the current workspace
 
+Use **Ctrl + Alt + Z** to step back through layout edits and `moon redo` to
+reapply one. Both actions are available in **Overview** and **Shortcuts**.
+[Layout history](docs/settings-editing.md#layout-history)
+
 Use `moon balance` to give the children of each split equal space. The layout keeps
 its nesting and tile order. **Ctrl + Alt + Z** reverses the edit. Use `moon focus next`
 and `moon focus previous` to cycle through tiled windows in layout order, then
