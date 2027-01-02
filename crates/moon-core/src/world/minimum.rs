@@ -42,12 +42,15 @@ impl World {
         // impossible combination of sibling floors takes the normal fallback.
         if let std::collections::btree_map::Entry::Vacant(entry) = self.minimums.entry(id) {
             entry.insert(limit);
-            if self
-                .plan()
-                .placements
-                .iter()
-                .any(|p| p.id == id && p.rect.width >= limit.width && p.rect.height >= limit.height)
-            {
+            // An infeasible split falls back to its original shares. That can
+            // satisfy the newest request by taking space from an earlier one.
+            let workspace = self.windows[&id].workspace;
+            if self.plan().placements.iter().all(|p| {
+                self.windows[&p.id].workspace != workspace
+                    || self.minimums.get(&p.id).is_none_or(|minimum| {
+                        p.rect.width >= minimum.width && p.rect.height >= minimum.height
+                    })
+            }) {
                 return;
             }
         }
@@ -156,7 +159,8 @@ mod tests {
 
     #[test]
     fn competing_minimums_or_a_second_refusal_float_only_the_rejecting_app() {
-        for (id, width) in [(2, 720), (1, 780), (1, 680)] {
+        // 550 would fit in the original 600, but only 480 remain after the first refusal.
+        for (id, width) in [(2, 550), (2, 720), (1, 780), (1, 680)] {
             let mut w = fixture();
             refuse(&mut w, 1, 720);
             let target = rect(&w, id);

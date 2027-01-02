@@ -65,15 +65,32 @@ function Test-WorkspaceTools {
     Wait-Until -Description 'next tile in layout order' -Condition { (Invoke-Moon query world).focused -eq $c }
     $null = Invoke-Moon focus previous
     Wait-Until -Description 'previous tile in layout order' -Condition { (Invoke-Moon query world).focused -eq $b }
+    $original = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
     $null = Invoke-Moon resize width '+5%'
     Wait-WorkspaceLayout
     $unequal = Invoke-Moon query windows | ForEach-Object { $_.rect.width } | Measure-Object -Maximum -Minimum
     if ($unequal.Maximum - $unequal.Minimum -le 2) { throw 'Fixture resize did not change the split.' }
+    $resized = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
     $null = Invoke-Moon balance
     Wait-WorkspaceLayout
     $sizes = Invoke-Moon query windows | ForEach-Object { $_.rect.width } | Measure-Object -Maximum -Minimum
     if ($sizes.Maximum - $sizes.Minimum -gt 2) { throw 'Balance left unequal tiles.' }
     Record-Pass 'workspace-local cycling and balance match the native layout'
+
+    $balanced = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+    foreach ($edit in @(
+        @{command='undo'; expected=$resized}
+        @{command='undo'; expected=$original}
+        @{command='redo'; expected=$resized}
+        @{command='redo'; expected=$balanced}
+    )) {
+        $null = Invoke-Moon $edit.command
+        Wait-WorkspaceLayout
+        $current = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+        if ($current -ne $edit.expected) { throw "Layout history failed to restore all four positions after $($edit.command)." }
+    }
+    if ((Invoke-Moon query undo).redo_label) { throw 'Redo stayed available past the newest edit.' }
+    Record-Pass 'two Undo and two Redo operations restore the four native frames in order'
 
     $report = Invoke-Moon query report
     if ($report.windows.Count -ne 4 -or $report.mismatches -ne 0 -or $report.unavailable -ne 0 -or $report.switch_pending) {
@@ -132,6 +149,36 @@ function Test-WorkspaceTools {
         throw 'Single-window width or center did not match its display.'
     }
     Record-Pass 'single-window width cap centers the last tile and hides three siblings'
+
+    $beforeLoan = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+    foreach ($return in @('manual','switch')) {
+        $null = Invoke-Moon window $b borrow-here
+        Wait-WorkspaceLayout
+        $null = Invoke-Moon window $b focus
+        Wait-WorkspaceLayout
+        $catalog = Invoke-Moon query desktop
+        $guest = @($catalog.windows | Where-Object { [long]$_.id -eq $b })
+        $here = @(Invoke-Moon query windows | Where-Object visible)
+        if ($catalog.active_workspace -ne '1' -or $guest.Count -ne 1 -or $guest[0].workspace -ne '2' -or
+            $guest[0].state.borrowed_on -ne '1' -or !$guest[0].state.focused -or
+            $here.Count -ne 2 -or $here.id -notcontains $a -or $here.id -notcontains $b) {
+            throw 'Borrowing a hidden window changed its home or the active workspace.'
+        }
+        if ($return -eq 'manual') {
+            $null = Invoke-Moon window $b return-borrowed
+        } else {
+            $null = Invoke-Moon workspace 2
+            Wait-WorkspaceLayout
+            $homeTiles = @(Invoke-Moon query windows | Where-Object visible)
+            if ($homeTiles.Count -ne 3 -or $homeTiles.id -contains $a) { throw 'Leaving did not return the borrowed tile.' }
+            $null = Invoke-Moon workspace 1
+        }
+        Wait-WorkspaceLayout
+        if ((@(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress) -ne $beforeLoan) {
+            throw 'Returning a borrowed tile changed its neighbors or the original workspace.'
+        }
+    }
+    Record-Pass 'borrowing and focusing a hidden tile preserves its home and both return paths restore all four frames'
 
     $null = Invoke-Moon window $a pin
     Wait-WorkspaceLayout

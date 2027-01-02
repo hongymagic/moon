@@ -110,9 +110,10 @@ pub fn derive_with_bar_bounds<E>(
             || plan.placements.iter().any(|p| {
                 p.visible
                     && p.fullscreen
-                    && world.windows.get(&p.id).is_some_and(|w| {
-                        world.workspaces[w.workspace.index()].monitor == monitor.id
-                    })
+                    && world
+                        .windows
+                        .get(&p.id)
+                        .is_some_and(|w| world.displayed_monitor(w) == monitor.id)
             });
         let scale = monitor.scale as f32;
         let height = (config.bar_height_on(&monitor.name) as f32 * scale).round() as i32;
@@ -126,7 +127,7 @@ pub fn derive_with_bar_bounds<E>(
                 if world
                     .windows
                     .get(&placement.id)
-                    .is_none_or(|w| world.workspaces[w.workspace.index()].monitor != monitor.id)
+                    .is_none_or(|w| world.displayed_monitor(w) != monitor.id)
                 {
                     continue;
                 }

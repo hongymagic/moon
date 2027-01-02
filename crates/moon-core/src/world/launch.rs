@@ -22,6 +22,20 @@ pub struct SavedLayout {
 }
 
 impl SavedLayout {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        fn children(node: &TreeSnapshot) -> usize {
+            match node {
+                TreeSnapshot::Split { children: items, .. } => {
+                    items.capacity() * size_of::<TreeSnapshot>()
+                        + items.iter().map(children).sum::<usize>()
+                }
+                TreeSnapshot::Window { .. } => 0,
+            }
+        }
+        self.apps.capacity() * size_of::<String>()
+            + self.apps.iter().map(String::capacity).sum::<usize>()
+            + children(&self.tree)
+    }
     pub fn valid(&self) -> bool {
         if !(1..=12).contains(&self.apps.len())
             || self.apps.iter().collect::<BTreeSet<_>>().len() != self.apps.len()
@@ -54,6 +68,12 @@ pub(super) struct Reservations {
 pub(crate) struct LaunchOrder {
     started: u64,
     appended: Vec<WindowId>,
+}
+
+impl LaunchOrder {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.appended.capacity() * size_of::<WindowId>()
+    }
 }
 
 fn remap(tree: &mut TreeSnapshot, ids: &BTreeMap<WindowId, WindowId>) {
@@ -387,6 +407,42 @@ mod tests {
 
     fn rect(w: &World, id: u64) -> Rect {
         w.plan().placements.into_iter().find(|p| p.id == WindowId(id)).unwrap().rect
+    }
+
+    #[test]
+    fn switching_home_matches_the_returning_app_before_restoring_saved_splits() {
+        let mut w = fixture(&["Alpha", "Beta"]);
+        apply(&mut w, Event::WindowAdded(window(1)));
+        apply(&mut w, launch());
+        apply(&mut w, Event::WindowAdded(app(2, "Alpha")));
+        apply(&mut w, Event::WindowAdded(app(3, "Beta")));
+        apply(&mut w, Event::Command("resize width +10%".parse().unwrap()));
+        assert_ne!(rect(&w, 2).width, rect(&w, 3).width);
+        apply(&mut w, Event::Command(Command::Workspace("1".into())));
+        let control = reduce(&w, launch()).unwrap();
+        apply(
+            &mut w,
+            Event::WindowAction {
+                id: WindowId(2),
+                action: crate::command::WindowAction::BorrowHere,
+            },
+        );
+        apply(&mut w, launch());
+        assert_eq!(w.borrowed_window(), None);
+        assert_eq!(w.focused, Some(WindowId(2)));
+        assert_eq!(w.saved_layouts, control.world.saved_layouts);
+        assert_eq!(w.plan(), control.world.plan());
+    }
+
+    #[test]
+    fn loans_cannot_use_a_workspace_with_pending_launch_slots() {
+        let mut w = fixture(&["Alpha", "Beta"]);
+        apply(&mut w, Event::WindowAdded(window(1)));
+        apply(&mut w, launch());
+        assert!(!w.can_borrow(WindowId(1)));
+        apply(&mut w, Event::WindowAdded(app(2, "Alpha")));
+        apply(&mut w, Event::Command(Command::Workspace("1".into())));
+        assert!(!w.can_borrow(WindowId(2)));
     }
 
     #[test]
