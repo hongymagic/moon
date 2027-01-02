@@ -28,7 +28,9 @@ pub fn capture(
     }
     let mut tiles = Vec::new();
     for window in windows {
-        if window["workspace"] != workspace || window["state"]["can_drop"] != true {
+        let state = &window["state"];
+        let eligible = state.get("can_capture_app").unwrap_or(&state["can_drop"]);
+        if window["workspace"] != workspace || eligible != true {
             continue;
         }
         let index = window["tile_index"].as_u64().ok_or(
@@ -62,17 +64,54 @@ mod tests {
     fn fixture() -> Value {
         let tile = |id: u64, index: u64, name: &str| {
             json!({
-                "id":id.to_string(), "process_id":"42", "process_birth":"134391580679147114",
-                "workspace":"Work", "tile_index":index, "state":{"can_drop": true},
-                "process":name, "title":"Private file", "class":"Private class"
+                "id": id.to_string(),
+                "process_id": "42",
+                "process_birth": "134391580679147114",
+                "workspace": "Work",
+                "tile_index": index,
+                "state": { "can_drop": true },
+                "process": name,
+                "title": "Private file",
+                "class": "Private class"
             })
         };
-        json!({"workspaces":[{"name":"Work"}],"paused":false,"session_suspended":false,
-        "total_windows":6,"windows":[
-            tile(1,3,"EDITOR"), tile(2,0,"Browser"),tile(3,1,"Editor"),tile(4,2,"Terminal"),
-            {"workspace":"Elsewhere","state":{"can_drop":true}},
-            {"workspace":"Work","state":{"can_drop":false}}
-        ]})
+        json!({
+            "workspaces": [{ "name": "Work" }],
+            "paused": false,
+            "session_suspended": false,
+            "total_windows": 6,
+            "windows": [
+                tile(1, 3, "EDITOR"),
+                tile(2, 0, "Browser"),
+                tile(3, 1, "Editor"),
+                tile(4, 2, "Terminal"),
+                { "workspace": "Elsewhere", "state": { "can_drop": true } },
+                { "workspace": "Work", "state": { "can_drop": false } }
+            ]
+        })
+    }
+
+    #[test]
+    fn capture_uses_the_catalog_permission_for_parked_tabs_and_excluded_tiles() {
+        let mut view = fixture();
+        let tiles = view["windows"].as_array_mut().unwrap();
+        tiles[1]["state"] = json!({ "can_drop": false, "can_capture_app": true });
+        tiles[2]["state"] = json!({ "can_drop": true, "can_capture_app": false });
+        let paths = capture(&view, "Work", |id, _, _| match id.0 {
+            2 => Some(r"C:\Browser.exe".into()),
+            4 => Some(r"C:\Terminal.exe".into()),
+            1 => Some(r"C:\Editor.exe".into()),
+            _ => panic!("looked up an excluded tile"),
+        })
+        .unwrap();
+        assert_eq!(
+            paths,
+            [
+                Some(r"C:\Browser.exe".into()),
+                Some(r"C:\Terminal.exe".into()),
+                Some(r"C:\Editor.exe".into()),
+            ]
+        );
     }
 
     #[test]

@@ -10,8 +10,11 @@ pub enum Command {
     Focus(Direction),
     FocusNext,
     FocusPrevious,
+    TabNext,
+    TabPrevious,
     Move(Direction),
     Resize { axis: Axis, delta: f64 },
+    CycleShare(Axis),
     Balance,
     ToggleDirection,
     Direction(Axis),
@@ -43,6 +46,7 @@ pub enum Command {
     Settings,
     Overview,
     Undo,
+    Redo,
     Mode(String),
     Exec(String),
     Ignore,
@@ -102,9 +106,12 @@ impl FromStr for Command {
         };
         match words.as_slice() {
             ["focus", "next"] => Ok(Self::FocusNext),
+            ["tab", "next"] => Ok(Self::TabNext),
+            ["tab", "previous"] => Ok(Self::TabPrevious),
             ["focus", "previous" | "prev"] => Ok(Self::FocusPrevious),
             ["focus", d] | ["focus", "--direction", d] => Ok(Self::Focus(direction(d)?)),
             ["move", d] | ["move", "--direction", d] => Ok(Self::Move(direction(d)?)),
+            ["cycle-share", a] => Ok(Self::CycleShare(axis(a)?)),
             ["balance"] => Ok(Self::Balance),
             ["resize", a, amount] => {
                 let amount = amount
@@ -146,6 +153,7 @@ impl FromStr for Command {
             ["settings"] => Ok(Self::Settings),
             ["overview" | "window-search"] => Ok(Self::Overview),
             ["undo" | "layout-undo"] => Ok(Self::Undo),
+            ["redo" | "layout-redo"] => Ok(Self::Redo),
             ["mode", name] => Ok(Self::Mode((*name).into())),
             ["ignore"] => Ok(Self::Ignore),
             ["exec" | "shell-exec", ..] if words.len() > 1 => Ok(Self::Exec(args.into())),
@@ -154,12 +162,14 @@ impl FromStr for Command {
     }
 }
 
-/// Deliberate layout edits eligible for the single in-memory undo checkpoint.
+/// Deliberate layout edits eligible for in-memory layout history.
 impl Command {
     pub fn layout_label(&self) -> Option<&'static str> {
         Some(match self {
             Self::Move(_) => "Move window",
             Self::Resize { .. } => "Resize window",
+            Self::CycleShare(Axis::Horizontal) => "Cycle tile width",
+            Self::CycleShare(Axis::Vertical) => "Cycle tile height",
             Self::Balance => "Balance layout",
             Self::ToggleDirection | Self::Direction(_) => "Change split direction",
             Self::ToggleFloating | Self::SetFloating | Self::SetTiling => "Change floating state",
@@ -181,6 +191,11 @@ impl Command {
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum WindowAction {
     Focus,
+    BorrowHere,
+    ReturnBorrowed,
+    Ungroup,
+    RememberPlacement,
+    ForgetPlacement,
     MoveToWorkspace { workspace: String, follow: bool },
     Float,
     Tile,
@@ -194,7 +209,12 @@ pub enum WindowAction {
 impl WindowAction {
     pub(crate) fn into_command(self) -> Option<Command> {
         Some(match self {
-            Self::Focus => return None,
+            Self::Focus
+            | Self::BorrowHere
+            | Self::ReturnBorrowed
+            | Self::Ungroup
+            | Self::RememberPlacement
+            | Self::ForgetPlacement => return None,
             Self::MoveToWorkspace { workspace, follow } => {
                 Command::MoveToWorkspace { workspace, follow }
             }
@@ -209,6 +229,9 @@ impl WindowAction {
         })
     }
     pub fn layout_label(&self) -> Option<&'static str> {
+        if *self == Self::Ungroup {
+            return Some("Remove from group");
+        }
         self.clone().into_command()?.layout_label()
     }
 }
@@ -257,6 +280,15 @@ mod tests {
             "exec cmd /c echo hello".parse::<Command>().unwrap(),
             Command::Exec("cmd /c echo hello".into())
         );
+    }
+
+    #[test]
+    fn cycle_share_requires_one_axis() {
+        assert_eq!("cycle-share width".parse(), Ok(Command::CycleShare(Axis::Horizontal)));
+        assert_eq!("cycle-share height".parse(), Ok(Command::CycleShare(Axis::Vertical)));
+        for command in ["cycle-share", "cycle-share bigger", "cycle-share width 50%"] {
+            assert!(command.parse::<Command>().is_err());
+        }
     }
 
     #[test]
