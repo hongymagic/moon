@@ -1,7 +1,7 @@
 # Older windows-11-arm images can start tests behind first-sign-in windows.
 # https://github.com/actions/runner-images/issues/14069
 [CmdletBinding()]
-param()
+param([switch]$BeforeInput)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'require-hosted-desktop.ps1')
@@ -9,6 +9,41 @@ if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'Arm64') {
     throw 'This preparation is specific to Windows on Arm.'
 }
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+
+# An Arm64 image can relaunch the WSL update prompt during an input test.
+# https://github.com/actions/runner-images/issues/14264
+function Get-RunnerUpdate {
+    Get-CimInstance -ClassName Win32_Process -Filter "Name='wsl.exe' AND SessionId=$session" -OperationTimeoutSec 5 -Property CommandLine,ExecutablePath,CreationDate |
+        Where-Object {
+            $_.CreationDate -is [DateTime] -and $_.ExecutablePath -eq "$env:SystemRoot\System32\wsl.exe" -and
+            $_.CommandLine -match '\s--update\s+--confirm\s+--prompt-before-exit\s*$'
+        } | Sort-Object CreationDate -Descending | Select-Object -First 1
+}
+function Wait-RunnerDesktop {
+    $update = Get-RunnerUpdate
+    if (!$update) {
+        Write-Host 'No WSL update prompt detected.'
+        return
+    }
+    # On affected images the prompt recurs about every 90 seconds. Start
+    # the input tests just after a launch. Never interact with the prompt.
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    while ($elapsed.Elapsed.TotalSeconds -lt 100) {
+        if ($update -and ([DateTime]::UtcNow - $update.CreationDate.ToUniversalTime()).TotalSeconds -lt 8) {
+            Start-Sleep -Milliseconds 1500
+            Write-Host "Observed a fresh WSL update before input tests after $($elapsed.ElapsedMilliseconds) ms."
+            return
+        }
+        Start-Sleep -Milliseconds 500
+        $update = Get-RunnerUpdate
+    }
+    Write-Host 'No new WSL update prompt appeared. Continuing with the usual foreground checks.'
+}
+if ($BeforeInput) {
+    Wait-RunnerDesktop
+    return
+}
+
 function Get-ImageProcess([string]$Name) {
     Get-Process -Name $Name -ErrorAction SilentlyContinue | Where-Object {
         $_.SessionId -eq $session -and $_.Path -and

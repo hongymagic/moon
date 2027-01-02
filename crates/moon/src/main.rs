@@ -347,6 +347,8 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
         RequestAction::GroupTabs { generation, revision, source: find(id)?, target: find(other)? }
     } else {
         let action = match action {
+            [action] if action == "remember-placement" => WindowAction::RememberPlacement,
+            [action] if action == "forget-placement" => WindowAction::ForgetPlacement,
             [action] if action == "ungroup" => WindowAction::Ungroup,
             [action] if action == "borrow-here" => WindowAction::BorrowHere,
             [action] if action == "return-borrowed" => WindowAction::ReturnBorrowed,
@@ -389,6 +391,7 @@ moon settings                Open Moon Settings\n\
 moon overview                Search and arrange managed windows\n\
 moon undo                    Undo the last deliberate layout change\n\
 moon redo                    Reapply an undone layout change\n\
+moon window ID remember-placement|forget-placement\n\
 moon window ID focus|float|tile|move-to-workspace NAME [--follow]\n\
 moon window ID borrow-here|return-borrowed\n\
 moon window ID group-with OTHER_ID|ungroup\n\
@@ -528,6 +531,8 @@ mod tests {
             "return-borrowed",
             "pin",
             "unpin",
+            "remember-placement",
+            "forget-placement",
             "scratchpad-stash",
             "scratchpad-show",
             "scratchpad-hide",
