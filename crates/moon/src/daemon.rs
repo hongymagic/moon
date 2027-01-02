@@ -3024,8 +3024,11 @@ impl Daemon {
                     preview,
                 } => {
                     self.check_desktop_guard(&generation, &revision)?;
-                    let rect = self.tile_drop(&source, &target, zone, preview)?;
-                    Ok(json!({"rect":rect}))
+                    let (rect, returned) = self.tile_drop(&source, &target, zone, preview)?;
+                    Ok(match returned {
+                        Some(other) => json!({"rect":rect,"return_rect":other}),
+                        None => json!({"rect":rect}),
+                    })
                 }
                 moon_core::protocol::RequestAction::Undo { generation, revision } => {
                     self.check_desktop_guard(&generation, &revision)?;

@@ -184,6 +184,10 @@ fn observations_distinguish_invisible_states_without_exposing_window_metadata() 
 }
 
 fn check_outline(outline: HWND, frame: Rect, translucent: bool) -> Result<()> {
+    check_highlight(outline, frame, translucent, false)
+}
+
+fn check_highlight(outline: HWND, frame: Rect, translucent: bool, filled: bool) -> Result<()> {
     use windows::core::Owned;
 
     assert_eq!(window_rect(window_id(outline))?, frame);
@@ -200,7 +204,7 @@ fn check_outline(outline: HWND, frame: Rect, translucent: bool) -> Result<()> {
         let rgn = Owned::new(CreateRectRgn(0, 0, 0, 0));
         assert_ne!(GetWindowRgn(outline, *rgn), RGN_ERROR);
         assert!(PtInRegion(*rgn, 1, frame.height / 2).as_bool());
-        assert!(!PtInRegion(*rgn, frame.width / 2, frame.height / 2).as_bool());
+        assert_eq!(PtInRegion(*rgn, frame.width / 2, frame.height / 2).as_bool(), filled);
     }
     Ok(())
 }
@@ -235,7 +239,7 @@ fn drag_destination_must_still_be_visible_under_the_pointer() -> Result<()> {
 }
 
 #[test]
-fn tile_drop_outline_is_hollow_and_leaves_real_windows_in_place_until_commit() -> Result<()> {
+fn tile_drop_shows_both_swap_frames_and_leaves_real_windows_in_place_until_commit() -> Result<()> {
     use crate::surfaces::DropPreview;
     use moon_core::world::DropZone;
 
@@ -249,17 +253,28 @@ fn tile_drop_outline_is_hollow_and_leaves_real_windows_in_place_until_commit() -
         assert!(TileDrag::start(a).is_none());
         for zone in [DropZone::Center, DropZone::Bottom] {
             let transition = reduce(&f.world, Event::TileDrop { id: c, target: a, zone }).unwrap();
-            let landing = transition.plan.placements.iter().find(|p| p.id == c).unwrap().rect;
+            let (landing, returned) = transition.plan.drop_frames(c, a, zone).unwrap();
             let before = f.world.clone();
             let active = unsafe { GetActiveWindow() };
-            preview.show(landing)?;
-            let outline = preview.handle().unwrap();
-            preview.show(landing)?;
-            assert_eq!(preview.handle(), Some(outline));
-            check_outline(outline, landing, false)?;
+            preview.show(landing, returned)?;
+            let handles = preview.handles();
+            let outline = handles.0.unwrap();
+            preview.show(landing, returned)?;
+            assert_eq!(preview.handles(), handles);
+            if zone == DropZone::Center {
+                check_highlight(outline, landing, true, true)?;
+                assert_eq!(returned, Some(original.2));
+                check_outline(handles.1.unwrap(), original.2, false)?;
+            } else {
+                assert!(handles.1.is_none());
+                check_outline(outline, landing, false)?;
+            }
             assert_eq!(unsafe { GetActiveWindow() }, active);
             preview.hide();
             assert!(!is_window(window_id(outline)));
+            if let Some(other) = handles.1 {
+                assert!(!is_window(window_id(other)));
+            }
             assert_eq!((window_rect(a)?, window_rect(b)?, window_rect(c)?), original);
             f.apply(transition)?;
             assert_eq!(window_rect(c)?, landing);

@@ -41,6 +41,16 @@ function Test-WorkspaceDrop([long]$Source,[long]$Destination,[string]$Zone) {
             throw "The live $Zone placement differs from the preview."
         }
     }
+    if ($Zone -eq 'center') {
+        $peer = @(Invoke-Moon query windows | Where-Object { $_.id -eq $Destination })
+        foreach ($field in @('x','y','width','height')) {
+            if ($peer.Count -ne 1 -or $peer[0].rect.$field -ne $predicted.result.return_rect.$field) {
+                throw 'The live return placement differs from its preview.'
+            }
+        }
+    } elseif ($predicted.result.PSObject.Properties['return_rect']) {
+        throw 'An edge split unexpectedly advertised a return frame.'
+    }
     if ((Invoke-PublicRequest $request).ok) { throw 'A drop using the stale revision was accepted twice.' }
     $null = Invoke-Moon undo
     Wait-WorkspaceLayout
