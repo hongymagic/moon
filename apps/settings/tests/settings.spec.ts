@@ -128,6 +128,7 @@ function desktopFixture() {
     undo: {
       available: true,
       label: "Undo resize",
+      redo_label: null as string | null,
       reason: null as string | null,
     },
     workspaces: [
@@ -3034,6 +3035,48 @@ test("Layout Undo preserves the independent Settings draft", async ({
     page.getByRole("button", { name: "Save changes" }),
   ).toBeEnabled();
   expect(host.calls.filter((c) => c.method === "save")).toHaveLength(0);
+});
+
+test("Redo uses the refreshed layout revision and stays independent of draft Undo", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await page
+    .getByRole("spinbutton", { name: "Inner gap", exact: true })
+    .fill("29");
+  await navigate(page, "Overview");
+  const redo = page.getByRole("button", { name: "Redo layout", exact: true });
+  await expect(redo).toBeDisabled();
+  host.desktop.undo.redo_label = "Resize window";
+  host.desktop.revision = "12345678901234567891";
+  await page.getByRole("button", { name: "Refresh windows" }).click();
+  await expect(redo).toBeEnabled();
+  await expect(redo).toHaveAttribute("title", "Resize window");
+  const undo = page.getByRole("button", { name: "Undo layout", exact: true });
+  const undoRect = await undo.boundingBox();
+  const redoRect = await redo.boundingBox();
+  expect(redoRect!.y).toBe(undoRect!.y);
+  expect(redoRect!.x - undoRect!.x - undoRect!.width).toBeGreaterThanOrEqual(8);
+  await redo.press("Enter");
+  await expect
+    .poll(() =>
+      host.calls.filter((c) => c.method === "layout-redo").map((c) => c.params),
+    )
+    .toEqual([
+      { generation: host.desktop.generation, revision: host.desktop.revision },
+    ]);
+  await expect(redo).toBeFocused();
+  expect(host.calls.filter((c) => c.method === "save")).toHaveLength(0);
+  await navigate(page, "General");
+  await expect(
+    page.getByRole("spinbutton", { name: "Inner gap", exact: true }),
+  ).toHaveValue("29");
+  await navigate(page, "Shortcuts");
+  await page.getByRole("button", { name: "Add shortcut" }).click();
+  await page.getByLabel("Shortcut action").selectOption("redo");
+  await expect(
+    page.getByLabel("Commands", { exact: true }).first(),
+  ).toHaveValue("redo");
 });
 
 test("Rule creation after a workspace rename requires a destination from the draft", async ({
