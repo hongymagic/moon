@@ -25,7 +25,8 @@ Open two ordinary app windows on the same workspace, then try these default shor
 | Switch to workspace 2 | **Alt + 2** |
 | Move the focused window to workspace 2 and follow it | **Alt + Shift + 2** |
 | Find a window across all workspaces | **Ctrl + Alt + Space** |
-| Undo your last layout change | **Ctrl + Alt + Z** |
+| Undo up to 20 layout edits | **Ctrl + Alt + Z** |
+| Redo a layout edit | **Overview → Redo layout** or `moon redo` |
 | Show or hide the shortcut guide | **Alt + Shift + /** |
 
 Click the crescent in the bar to keep a **shortcut guide** handy while you learn Moon. The guide floats above your apps and stays put when you switch workspaces. Drag its title to move it. Press **Alt + Shift + /** again or click **×** to close it. Edit bindings in **Settings → Shortcuts**.

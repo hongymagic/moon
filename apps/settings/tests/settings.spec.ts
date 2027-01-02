@@ -125,6 +125,11 @@ function desktopFixture() {
     truncated: false,
     rule_evaluation: "current-metadata",
     active_workspace: "1",
+    redo: {
+      available: false,
+      label: null as string | null,
+      reason: "No layout change to redo" as string | null,
+    },
     undo: {
       available: true,
       label: "Undo resize",
@@ -3034,6 +3039,64 @@ test("Layout Undo preserves the independent Settings draft", async ({
     page.getByRole("button", { name: "Save changes" }),
   ).toBeEnabled();
   expect(host.calls.filter((c) => c.method === "save")).toHaveLength(0);
+});
+
+test("Redo layout carries the current guard and keeps the draft and shortcut history separate", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await change(page, "Inner gap", "29");
+  await navigate(page, "Overview");
+  const redo = page.getByRole("button", { name: "Redo layout", exact: true });
+  const undo = page.getByRole("button", { name: "Undo layout", exact: true });
+  await expect(redo).toBeDisabled();
+  const original = host.desktop.revision;
+  host.desktop.revision = "12345678901234567891";
+  Object.assign(host.desktop.redo, {
+    available: true,
+    label: "Resize window",
+    reason: null,
+  });
+  await undo.press("Enter");
+  await expect(redo).toBeEnabled();
+  await expect(redo).toHaveAttribute("title", "Resize window");
+  expect((await redo.boundingBox())!.height).toBeGreaterThanOrEqual(24);
+  await page.screenshot({
+    path: "../../target/settings-polish/layout-redo.png",
+    animations: "disabled",
+  });
+  expect(
+    host.calls.find((c) => c.method === "layout-undo")?.params.revision,
+  ).toBe(original);
+  await redo.press("Enter");
+  await expect(redo).toBeFocused();
+  expect(
+    host.calls.filter((c) => c.method === "layout-redo").map((c) => c.params),
+  ).toEqual([
+    { generation: host.desktop.generation, revision: host.desktop.revision },
+  ]);
+  host.methodErrors["layout-redo"] = {
+    code: "stale",
+    message: "The desktop changed.",
+    help: "Refresh and try again.",
+  };
+  host.desktop.redo.available = false;
+  await redo.click();
+  await expect(page.getByRole("alert")).toContainText("The desktop changed");
+  await expect(redo).toBeDisabled();
+  expect(host.calls.filter((c) => c.method === "layout-redo")).toHaveLength(2);
+  await navigate(page, "Shortcuts");
+  await page.getByRole("button", { name: "Add shortcut" }).click();
+  await page.getByLabel("Shortcut action").selectOption("redo");
+  await expect(page.getByLabel("Commands", { exact: true })).toHaveValue(
+    "redo",
+  );
+  await page.keyboard.press("Escape");
+  await navigate(page, "General");
+  await expect(
+    page.getByRole("spinbutton", { name: "Inner gap", exact: true }),
+  ).toHaveValue("29");
+  expect(saveCalls(host)).toHaveLength(0);
 });
 
 test("Rule creation after a workspace rename requires a destination from the draft", async ({

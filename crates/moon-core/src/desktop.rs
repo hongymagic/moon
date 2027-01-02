@@ -1,4 +1,4 @@
-//! Committed desktop projection and one-step, in-memory layout recovery.
+//! Committed desktop projection and bounded, in-memory layout history.
 //! Neither API enumerates native windows or restores application contents.
 use crate::{
     command::Command,
@@ -8,7 +8,10 @@ use crate::{
     world::{Event, PlacementReason, Scratchpad, Transition, WindowState, Workspace, World},
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 pub const MAX_CATALOG_BYTES: usize = 1_048_576;
 
@@ -35,6 +38,7 @@ pub struct Catalog {
     pub paused: bool,
     pub session_suspended: bool,
     pub undo: UndoStatus,
+    pub redo: UndoStatus,
     pub active_workspace: Option<String>,
     pub total_windows: usize,
     pub truncated: bool,
@@ -136,7 +140,7 @@ pub fn catalog(
     births: &BTreeMap<WindowId, u64>,
     generation: String,
     session_suspended: bool,
-    undo: UndoStatus,
+    history: &LayoutUndo,
 ) -> Catalog {
     // Pausing suppresses effects, not the logical layout shown in the overview.
     let mut preview = world.clone();
@@ -149,7 +153,8 @@ pub fn catalog(
         revision: world.revision.to_string(),
         paused: world.paused,
         session_suspended,
-        undo,
+        undo: history.status(world, session_suspended),
+        redo: history.redo_status(world, session_suspended),
         active_workspace: world
             .active
             .get(&world.active_monitor)
@@ -372,16 +377,28 @@ struct Checkpoint {
     native_fullscreen: Option<(WindowId, MonitorId)>,
     fullscreen_presenters: BTreeMap<MonitorId, WindowId>,
 }
-/// One nonpersistent checkpoint. Metadata/focus navigation does not erase a
-/// deliberate edit; liveness, configuration and display changes do.
+const MAX_LAYOUT_EDITS: usize = 20;
+
+/// Deliberate edits stay in memory. A change in the window set, its
+/// identities, display topology or configuration invalidates both directions.
 #[derive(Clone, Debug, Default)]
 pub struct LayoutUndo {
-    checkpoint: Option<Checkpoint>,
+    past: VecDeque<Checkpoint>,
+    future: VecDeque<Checkpoint>,
+    resize: Option<(crate::config::KeyChord, u64, Option<WindowId>)>,
 }
+
 impl LayoutUndo {
     pub fn clear(&mut self) {
-        self.checkpoint = None;
+        self.past.clear();
+        self.future.clear();
+        self.resize = None;
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.past.is_empty() && self.future.is_empty()
+    }
+
     pub fn observe(&mut self, event: &Event) {
         if Self::invalidates(event) {
             self.clear();
@@ -407,29 +424,77 @@ impl LayoutUndo {
         )
     }
     pub fn record(&mut self, before: &World, after: &World, label: &str) -> bool {
+        self.resize = None;
+        self.reconcile(before);
         if Layout::changed(before, after) {
-            self.checkpoint = Some(Checkpoint {
-                layout: Layout::capture(before),
-                launch_orders: before.launch_orders(),
-                app_workspaces: before.app_workspaces.clone(),
-                saved_layouts: before.saved_layouts.clone(),
-                label: label.into(),
-                config: after.config.clone(),
-                monitors: after.monitors.clone(),
-                identities: after
-                    .windows
-                    .iter()
-                    .map(|(&id, w)| (id, (w.info.process_id, w.suspended, w.app_dialog)))
-                    .collect(),
-                native_fullscreen: after.native_fullscreen,
-                fullscreen_presenters: after.fullscreen_presenters.clone(),
-            });
-            return true;
+            self.past.push_back(Self::capture(before, after, label));
+            if self.past.len() > MAX_LAYOUT_EDITS {
+                self.past.pop_front();
+            }
+            self.future.clear();
+            true
+        } else {
+            false
         }
-        false
     }
+
+    fn capture(before: &World, after: &World, label: &str) -> Checkpoint {
+        Checkpoint {
+            layout: Layout::capture(before),
+            launch_orders: before.launch_orders(),
+            app_workspaces: before.app_workspaces.clone(),
+            saved_layouts: before.saved_layouts.clone(),
+            label: label.into(),
+            config: after.config.clone(),
+            monitors: after.monitors.clone(),
+            identities: after
+                .windows
+                .iter()
+                .map(|(&id, w)| (id, (w.info.process_id, w.suspended, w.app_dialog)))
+                .collect(),
+            native_fullscreen: after.native_fullscreen,
+            fullscreen_presenters: after.fullscreen_presenters.clone(),
+        }
+    }
+
+    /// Repeated downs for the same matched chord belong to its first edit.
+    /// A release followed by a fresh press always starts a new checkpoint.
+    pub fn record_resize(
+        &mut self,
+        before: &World,
+        after: &World,
+        chord: crate::config::KeyChord,
+        generation: u64,
+        repeat: bool,
+    ) -> bool {
+        let key = (chord, generation, before.focused);
+        if repeat && self.resize == Some(key) && self.compatible(before) {
+            return false;
+        }
+        let changed = self.record(before, after, "Resize window");
+        if changed {
+            self.resize = Some(key);
+        }
+        changed
+    }
+
+    /// Only advance after the transition's revision was durably committed.
+    /// The inverse snapshots current focus and routing, never app contents.
+    pub fn advance(&mut self, current: &World, redo: bool) {
+        self.resize = None;
+        let step = if redo { self.future.pop_back() } else { self.past.pop_back() };
+        if let Some(checkpoint) = step {
+            let inverse = Self::capture(current, current, &checkpoint.label);
+            if redo {
+                self.past.push_back(inverse);
+            } else {
+                self.future.push_back(inverse);
+            }
+        }
+    }
+
     fn compatible(&self, world: &World) -> bool {
-        self.checkpoint.as_ref().is_none_or(|saved| {
+        self.past.back().into_iter().chain(self.future.back()).all(|saved| {
             saved.config == world.config
                 && saved.monitors == world.monitors
                 && saved.native_fullscreen == world.native_fullscreen
@@ -447,37 +512,45 @@ impl LayoutUndo {
         }
     }
     pub fn status(&self, world: &World, session_suspended: bool) -> UndoStatus {
+        self.action_status(world, session_suspended, false)
+    }
+    pub fn redo_status(&self, world: &World, session_suspended: bool) -> UndoStatus {
+        self.action_status(world, session_suspended, true)
+    }
+    fn action_status(&self, world: &World, session_suspended: bool, redo: bool) -> UndoStatus {
+        let checkpoint = if redo { self.future.back() } else { self.past.back() };
         let reason = if session_suspended {
             Some("Windows session is suspended")
         } else if world.paused {
-            Some("Resume Moon before undoing a layout change")
+            Some("Resume Moon before restoring a layout")
         } else if world.windows.values().any(|w| w.suspended) {
-            Some("Restore suspended windows before undoing a layout change")
+            Some("Restore suspended windows before restoring a layout")
         } else if !self.compatible(world) {
-            Some("Desktop changed; the layout cannot be undone")
-        } else if self.checkpoint.is_none() {
-            Some("No layout change to undo")
+            Some("Desktop changed. The layout cannot be restored.")
+        } else if checkpoint.is_none() {
+            Some(if redo { "No layout change to redo" } else { "No layout change to undo" })
         } else {
             None
         };
         UndoStatus {
             available: reason.is_none(),
-            label: self.checkpoint.as_ref().map(|c| c.label.clone()),
+            label: checkpoint.map(|c| c.label.clone()),
             reason: reason.map(str::to_owned),
         }
     }
     pub fn transition(&self, world: &World) -> Result<Transition, String> {
-        if world.paused {
-            return Err("Resume Moon before undoing a layout change".into());
+        self.restore(world, false)
+    }
+    pub fn restore(&self, world: &World, redo: bool) -> Result<Transition, String> {
+        if let Some(reason) = self.action_status(world, false, redo).reason {
+            return Err(reason);
         }
-        if !self.compatible(world) {
-            return Err("Desktop changed; the layout cannot be undone".into());
-        }
-        let checkpoint = self.checkpoint.as_ref().ok_or("No layout change to undo")?;
+        let checkpoint =
+            if redo { self.future.back() } else { self.past.back() }.ok_or("No layout history")?;
         if !checkpoint.layout.windows.keys().eq(world.windows.keys())
             || world.windows.values().any(|w| w.suspended)
         {
-            return Err("Window availability changed; the layout cannot be undone".into());
+            return Err("Window availability changed. The layout cannot be restored.".into());
         }
         let mut next = world.clone();
         next.revision = next.revision.saturating_add(1);
@@ -584,8 +657,7 @@ mod tests {
             let step = action(&world, id, edit);
             assert!(undo.record(&world, &step.world, label));
             let catalog_state = |suspended| {
-                let status = undo.status(&step.world, suspended);
-                catalog(&step.world, &devices, "test".into(), suspended, status)
+                catalog(&step.world, &devices, "test".into(), suspended, &undo)
                     .windows
                     .remove(0)
                     .state
@@ -624,13 +696,7 @@ mod tests {
         let floated = action(&moved, 1, WindowAction::Float).world;
         let mut undo = LayoutUndo::default();
         assert!(undo.record(&moved, &floated, "Float window"));
-        let catalog = catalog(
-            &floated,
-            &births(&floated),
-            "test".into(),
-            false,
-            undo.status(&floated, false),
-        );
+        let catalog = catalog(&floated, &births(&floated), "test".into(), false, &undo);
         assert_eq!(
             catalog.windows[0].placement,
             PlacementReason {
@@ -780,13 +846,7 @@ mod tests {
         let id = WindowId(1);
         world.windows.get_mut(&id).unwrap().info.rect = Rect::new(-32000, 0, 1, 1);
         let mut undo = LayoutUndo::default();
-        let result = catalog(
-            &world,
-            &births(&world),
-            "10:134391580679147114".into(),
-            false,
-            undo.status(&world, false),
-        );
+        let result = catalog(&world, &births(&world), "10:134391580679147114".into(), false, &undo);
         let item = result.windows.iter().find(|w| w.id == "1").unwrap();
         assert_eq!(item.rect, plan.placements.iter().find(|p| p.id == id).unwrap().rect);
         assert!(!item.state.visible);
@@ -797,12 +857,10 @@ mod tests {
         assert!(!item.rules[0].matches[1].matched);
         assert!(item.rules[0].matches[0].conditions.iter().all(|c| c.matched));
         assert_eq!(result.workspaces[1].bounds, world.monitors[0].work_area);
-        let suspended =
-            catalog(&world, &births(&world), "10:1".into(), true, undo.status(&world, true));
+        let suspended = catalog(&world, &births(&world), "10:1".into(), true, &undo);
         assert!(suspended.windows.iter().all(|w| !w.state.can_drop));
         world.paused = true;
-        let paused =
-            catalog(&world, &births(&world), "10:1".into(), false, undo.status(&world, false));
+        let paused = catalog(&world, &births(&world), "10:1".into(), false, &undo);
         assert_eq!(paused.windows[0].rect, item.rect);
         assert!(paused.windows.iter().all(|w| !w.state.can_drop));
         assert!(!paused.undo.available);
@@ -814,20 +872,167 @@ mod tests {
         for window in world.windows.values_mut() {
             window.info.title = "雪\u{0001}".repeat(5000);
         }
-        let result = catalog(
-            &world,
-            &births(&world),
-            "10:1".into(),
-            false,
-            LayoutUndo::default().status(&world, false),
-        );
+        let result = catalog(&world, &births(&world), "10:1".into(), false, &LayoutUndo::default());
         assert!(result.truncated);
         assert_eq!(result.total_windows, 3);
         assert!(result.windows.iter().all(|w| w.title.chars().count() <= 1024));
         assert!(serde_json::to_vec(&result).unwrap().len() <= MAX_CATALOG_BYTES);
     }
+    fn history_step(h: &mut LayoutUndo, w: &World, redo: bool) -> World {
+        let change = h.restore(w, redo).unwrap();
+        assert!(change.plan.close.is_empty() && change.plan.launch.is_empty());
+        assert!(change.plan.control.is_none());
+        h.advance(w, redo);
+        change.world
+    }
+
     #[test]
-    fn undo_restores_layout_without_rewinding_application_metadata_and_has_one_step() {
+    fn history_steps_through_split_resize_swap_and_exact_focus_and_app_routes() {
+        let mut current = fixture();
+        let mut history = LayoutUndo::default();
+        let mut expected = vec![current.clone()];
+        for (change, label) in [
+            (
+                Event::TileDrop {
+                    id: WindowId(3),
+                    target: WindowId(1),
+                    zone: crate::world::DropZone::Bottom,
+                },
+                "Split",
+            ),
+            (Event::Command(Command::Resize { axis: Axis::Vertical, delta: 0.1 }), "Resize"),
+            (
+                Event::TileDrop {
+                    id: WindowId(1),
+                    target: WindowId(2),
+                    zone: crate::world::DropZone::Center,
+                },
+                "Swap",
+            ),
+            (
+                Event::Command(Command::MoveToWorkspace { workspace: "2".into(), follow: true }),
+                "Move",
+            ),
+        ] {
+            let next = reduce(&current, change).unwrap().world;
+            assert!(history.record(&current, &next, label));
+            expected.push(next.clone());
+            current = next;
+        }
+        let check = |w: &World, index| {
+            let saved: &World = &expected[index];
+            assert_eq!(Layout::capture(w), Layout::capture(saved));
+            assert_eq!(w.app_workspaces, saved.app_workspaces);
+            assert_eq!(w.plan(), saved.plan());
+        };
+        for i in (0..4).rev() {
+            current = history_step(&mut history, &current, false);
+            check(&current, i);
+        }
+        assert!(!history.status(&current, false).available);
+        let desktop = catalog(&current, &births(&current), "1:1".into(), false, &history);
+        assert_eq!(desktop.redo.label.as_deref(), Some("Split"));
+        assert!(desktop.redo.available);
+        for i in 1..=4 {
+            current = history_step(&mut history, &current, true);
+            check(&current, i);
+        }
+        assert!(!history.redo_status(&current, false).available);
+        current = history_step(&mut history, &current, false);
+        let nav = action(&current, 2, WindowAction::Focus).world;
+        assert!(!history.record(&current, &nav, "Navigate"));
+        assert!(history.redo_status(&nav, false).available);
+        let edit = action(&nav, 1, WindowAction::Float).world;
+        assert!(history.record(&nav, &edit, "Float"));
+        assert!(!history.redo_status(&edit, false).available);
+    }
+
+    #[test]
+    fn history_evicts_oldest_and_transfers_only_committed_checkpoints() {
+        let mut w = fixture();
+        let mut history = LayoutUndo::default();
+        for n in 1..=23 {
+            let next = reduce(&w, Event::Command(Command::ToggleFloating)).unwrap().world;
+            assert!(history.record(&w, &next, &n.to_string()));
+            w = next;
+        }
+        assert_eq!(history.past.len(), 20);
+        for n in (4..=23).rev() {
+            assert_eq!(history.status(&w, false).label, Some(n.to_string()));
+            w = history_step(&mut history, &w, false);
+        }
+        assert!(history.transition(&w).is_err());
+        assert_eq!(history.future.len(), 20);
+        for n in 4..=23 {
+            assert_eq!(history.redo_status(&w, false).label, Some(n.to_string()));
+            w = history_step(&mut history, &w, true);
+        }
+        let _uncommitted = history.transition(&w).unwrap();
+        assert_eq!(history.status(&w, false).label.as_deref(), Some("23"));
+        assert!(history.future.is_empty());
+    }
+
+    #[test]
+    fn held_resize_is_one_edit_but_fresh_presses_are_distinct() {
+        let start = fixture();
+        let chord = crate::config::parse_chord("alt+h").unwrap();
+        let mut history = LayoutUndo::default();
+        let mut w = start.clone();
+        let mut after_first_press = None;
+        for (index, repeat) in [false, true, true, false, true].into_iter().enumerate() {
+            let next =
+                reduce(&w, Event::Command(Command::Resize { axis: Axis::Horizontal, delta: 0.02 }))
+                    .unwrap()
+                    .world;
+            assert_eq!(history.record_resize(&w, &next, chord, 1, repeat), !repeat);
+            w = next;
+            if index == 2 {
+                after_first_press = Some(w.clone());
+            }
+        }
+        let first = history_step(&mut history, &w, false);
+        assert_eq!(first.plan(), after_first_press.unwrap().plan());
+        let original = history_step(&mut history, &first, false);
+        assert_eq!(original.plan(), start.plan());
+        assert!(history.transition(&original).is_err());
+        let again = history_step(&mut history, &original, true);
+        let again = history_step(&mut history, &again, true);
+        assert_eq!(again.plan(), w.plan());
+    }
+
+    #[test]
+    fn both_directions_expire_on_lifetime_configuration_or_display_changes() {
+        let start = fixture();
+        let floated = action(&start, 1, WindowAction::Float).world;
+        let two = action(&floated, 2, WindowAction::Float).world;
+        let mut history = LayoutUndo::default();
+        history.record(&start, &floated, "One");
+        history.record(&floated, &two, "Two");
+        let now = history_step(&mut history, &two, false);
+        assert!(
+            history.status(&now, false).available && history.redo_status(&now, false).available
+        );
+        let mut reused = now.clone();
+        reused.windows.get_mut(&WindowId(3)).unwrap().info.process_id += 1;
+        let mut monitor = now.clone();
+        monitor.monitors[0].scale = 1.5;
+        let mut native = now.clone();
+        native.native_fullscreen = Some((WindowId(3), MonitorId(1)));
+        let mut settings = now.clone();
+        settings.config.gaps.inner += 1;
+        let closed = reduce(&now, Event::WindowRemoved(WindowId(3))).unwrap().world;
+        for changed in [reused, monitor, native, settings, closed] {
+            let mut h = history.clone();
+            assert!(h.transition(&changed).is_err() && h.restore(&changed, true).is_err());
+            h.reconcile(&changed);
+            assert!(h.is_empty());
+        }
+        history.observe(&Event::ConfigChanged(Box::new(now.config)));
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn undo_restores_layout_without_rewinding_application_metadata() {
         let before = fixture();
         let command = Command::MoveToWorkspace { workspace: "2".into(), follow: true };
         let changed = reduce(&before, Event::Command(command.clone())).unwrap().world;

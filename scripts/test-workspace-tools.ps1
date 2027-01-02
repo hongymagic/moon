@@ -65,8 +65,10 @@ function Test-WorkspaceTools {
     Wait-Until -Description 'next tile in layout order' -Condition { (Invoke-Moon query world).focused -eq $c }
     $null = Invoke-Moon focus previous
     Wait-Until -Description 'previous tile in layout order' -Condition { (Invoke-Moon query world).focused -eq $b }
+    $initialFrames = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
     $null = Invoke-Moon resize width '+5%'
     Wait-WorkspaceLayout
+    $resizedFrames = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
     $unequal = Invoke-Moon query windows | ForEach-Object { $_.rect.width } | Measure-Object -Maximum -Minimum
     if ($unequal.Maximum - $unequal.Minimum -le 2) { throw 'Fixture resize did not change the split.' }
     $null = Invoke-Moon balance
@@ -74,6 +76,24 @@ function Test-WorkspaceTools {
     $sizes = Invoke-Moon query windows | ForEach-Object { $_.rect.width } | Measure-Object -Maximum -Minimum
     if ($sizes.Maximum - $sizes.Minimum -gt 2) { throw 'Balance left unequal tiles.' }
     Record-Pass 'workspace-local cycling and balance match the native layout'
+    $balancedFrames = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+    foreach ($step in @(
+        @{action='undo'; expected=$resizedFrames},
+        @{action='undo'; expected=$initialFrames},
+        @{action='redo'; expected=$resizedFrames},
+        @{action='redo'; expected=$balancedFrames},
+        @{action='undo'; expected=$resizedFrames}
+    )) {
+        $null = Invoke-Moon $step.action
+        Wait-WorkspaceLayout
+        if ((@(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress) -ne $step.expected) {
+            throw "A $($step.action) step did not restore all four settled frames."
+        }
+    }
+    $null = Invoke-Moon balance
+    Wait-WorkspaceLayout
+    if ((Invoke-Moon query redo).available) { throw 'A new edit left a stale Redo branch available.' }
+    Record-Pass 'multi-step Undo and Redo restore four live windows and a new edit discards Redo'
 
     $report = Invoke-Moon query report
     if ($report.windows.Count -ne 4 -or $report.mismatches -ne 0 -or $report.unavailable -ne 0 -or $report.switch_pending) {

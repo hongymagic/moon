@@ -380,11 +380,12 @@ moon explain                 Explain window assignments and exclusions\n\
 moon settings                Open Moon Settings\n\
 moon overview                Search and arrange managed windows\n\
 moon undo                    Undo the last deliberate layout change\n\
+moon redo                    Reapply the last undone layout change\n\
 moon window ID focus|float|tile|move-to-workspace NAME [--follow]\n\
 moon window ID pin|unpin|scratchpad-stash|scratchpad-show|scratchpad-hide|scratchpad-release\n\
 moon pin|unpin|toggle-pin     Keep a float visible across workspaces on its monitor\n\
 moon scratchpad stash|show|hide|release|toggle\n\
-moon query [world|stats|windows|monitors|transactions|config|restart-config|shortcuts|overview|desktop|undo]\n\
+moon query [world|stats|windows|monitors|transactions|config|restart-config|shortcuts|overview|desktop|undo|redo]\n\
 moon subscribe               Stream committed state changes\n\
 moon config default|show|validate|schema|reference|migrate|path\n\
 moon focus|move left|right|up|down\n\

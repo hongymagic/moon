@@ -134,6 +134,21 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
+### Layout history
+
+Use **Ctrl + Alt + Z** or **Undo layout** in Overview to step back through
+up to 20 changes. **Redo layout** reapplies the last undone change. Assign a
+shortcut in **Shortcuts → Add shortcut → Redo layout change**, or run
+`moon undo` and `moon redo`. Query the next action with `moon query undo`
+or `moon query redo`.
+
+A tile drag or one held resize shortcut counts as a single edit. Switching
+focus leaves the history available. Editing after Undo clears Redo. Each
+step restores layout, focus and remembered app destinations without opening
+or closing applications. History stays in memory. Changes to the available
+windows, display configuration, native fullscreen or loaded configuration
+invalidate it. The Settings draft keeps its own Undo.
+
 ### Jump by label
 
 In **Overview**, type to filter the windows or leave the search blank. Press
@@ -161,7 +176,7 @@ destination and placement, review the outline and select **Apply layout**.
 Both preview and commit use the same layout calculation. Moon rechecks the
 desktop revision and the identities of both windows before applying. A change
 to either window can require refreshing Overview. A successful edit supports
-one-step Undo. Restore minimized windows and leave fullscreen before arranging
+Undo and Redo. Restore minimized windows and leave fullscreen before arranging
 them. Floating windows, games and application dialogs cannot be drop targets.
 
 Enable `tile-drag = true` under General to use a title-bar drag on the desktop.

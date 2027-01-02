@@ -9,6 +9,7 @@ pub fn request(method: &str, params: &Value) -> Result<Value, String> {
             ("tile-drop", &["generation", "revision", "source", "target", "zone", "preview"])
         }
         "layout-undo" => ("undo", &["generation", "revision"]),
+        "layout-redo" => ("redo", &["generation", "revision"]),
         "desktop-action" => ("control", &["generation", "revision", "action"]),
         _ => return Err("This desktop action is not supported.".into()),
     };
@@ -25,6 +26,20 @@ pub fn request(method: &str, params: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redo_requires_the_same_guard_as_undo() {
+        for (action, method) in [("layout-undo", "undo"), ("layout-redo", "redo")] {
+            let params = json!({"generation":"7:42","revision":"3"});
+            assert_eq!(request(action, &params).unwrap()["method"], method);
+            assert!(request(action, &json!({"generation":"7:42"})).is_err());
+            assert!(request(action, &json!({"revision":"3","generation":"wrong"})).is_err());
+            assert!(
+                request(action, &json!({"generation":"7:42","revision":"3","commands":["exit"]}))
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn shortcut_guide_uses_the_guarded_control_without_command_text() {

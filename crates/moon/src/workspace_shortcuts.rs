@@ -13,6 +13,7 @@ const FRAME: Duration = Duration::from_millis(16);
 
 pub struct Shortcut {
     pub chord: KeyChord,
+    pub repeat: bool,
     pub commands: Arc<[String]>,
     pub received: Instant,
     pub desktop_generation: u64,
@@ -81,6 +82,7 @@ mod tests {
             commands: vec![format!("workspace {name}")].into(),
             received,
             foreground: None,
+            repeat: false,
             desktop_generation: 0,
         }
     }
@@ -148,6 +150,7 @@ mod tests {
             let mut key = shortcut(if n % 2 == 0 { "1" } else { "2" }, received);
             key.foreground = Some(WindowId(n));
             key.desktop_generation = 7;
+            key.repeat = n == 128;
             queue.submit(key);
             assert!(queue.take_due(received).is_none());
         }
@@ -157,6 +160,7 @@ mod tests {
         assert_eq!(latest.received, start + Duration::from_micros(12800));
         assert_eq!(latest.foreground, Some(WindowId(128)));
         assert_eq!(latest.desktop_generation, 7);
+        assert!(latest.repeat);
         apply(&mut world, latest);
         assert_eq!(world.revision, leading_revision + 1);
         assert_eq!(world.current_workspace(), WorkspaceId(0));
