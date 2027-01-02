@@ -339,6 +339,14 @@ impl Tree {
         true
     }
 
+    /// A tab selection keeps the slot's next insertion direction.
+    pub(crate) fn replace_tab(&mut self, old: WindowId, new: WindowId) {
+        let leaf = self.leaves.remove(&old).expect("selected tab occupies a leaf");
+        let Kind::Leaf { window, .. } = &mut self.node_mut(leaf).kind else { unreachable!() };
+        *window = new;
+        self.leaves.insert(new, leaf);
+    }
+
     /// Replace the occupant during a swap between two workspace trees.
     pub(crate) fn replace_window(&mut self, old: WindowId, new: WindowId) -> bool {
         if self.contains(new) {

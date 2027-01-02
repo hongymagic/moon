@@ -64,6 +64,40 @@ mod tests {
             assert!(request("tile-drop", &params).is_err());
         }
     }
+
+    #[test]
+    fn select_tab_checks_the_complete_window_request() {
+        for action in [json!({"type":"select-tab"}), json!({"type":"remove-from-group"})] {
+            let mut params = json!({"generation":"7:42","revision":"3",
+                "target":{"id":"9007199254740993","process_id":"2","process_birth":"134391580679147115"},
+                "action":action});
+            let parsed = request("window-action", &params).unwrap();
+            assert_eq!(parsed["method"], "window");
+            assert_eq!(parsed["target"], params["target"]);
+            assert_eq!(parsed["action"], action);
+            params["action"]["commands"] = json!(["exit"]);
+            assert!(request("window-action", &params).is_err());
+        }
+    }
+
+    #[test]
+    fn grouping_requires_two_distinct_and_fully_identified_windows() {
+        let mut params = json!({"generation":"7:42","revision":"3",
+            "target":{"id":"1","process_id":"2","process_birth":"3"},
+            "action":{"type":"group-with","target":{"id":"4","process_id":"5","process_birth":"6"}}});
+        let request_value = request("window-action", &params).unwrap();
+        assert_eq!(request_value["action"], params["action"]);
+        for target in [
+            json!({"id":"1","process_id":"2","process_birth":"3"}),
+            json!({"id":"4","process_id":"5"}),
+            json!({"id":"4","process_id":"5","process_birth":"6","extra":true}),
+            json!({"id":"4","process_id":"0","process_birth":"6"}),
+        ] {
+            params["action"]["target"] = target;
+            assert!(request("window-action", &params).is_err());
+        }
+    }
+
     #[test]
     fn borrow_and_return_use_only_guarded_window_identities() {
         for action in ["borrow-here", "return-borrowed"] {

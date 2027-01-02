@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { nextTabIndex } from "../src/tabs";
 import { readFile } from "node:fs/promises";
 import defaults from "./fixtures/defaults.json" with { type: "json" };
 
@@ -89,6 +90,8 @@ function desktopFixture() {
       fullscreen: false,
       suspended: false,
       can_drop: true,
+      can_group: false,
+      tab: undefined as { active: string; index: number } | undefined,
       can_pin: true,
       can_stash: true,
       pinned: false,
@@ -4824,6 +4827,175 @@ test("bundled icon bytes preload on General before opening the first picker", as
   );
 });
 
+test("nextTabIndex cycles, jumps and rejects invalid input", () => {
+  expect(nextTabIndex("ArrowRight", 0, 3)).toBe(1);
+  expect(nextTabIndex("ArrowRight", 2, 3)).toBe(0);
+  expect(nextTabIndex("ArrowLeft", 0, 3)).toBe(2);
+  expect(nextTabIndex("Home", 2, 3)).toBe(0);
+  expect(nextTabIndex("End", 0, 3)).toBe(2);
+  expect(nextTabIndex("ArrowDown", 0, 3)).toBeUndefined();
+  expect(nextTabIndex("ArrowRight", 3, 3)).toBeUndefined();
+  expect(nextTabIndex("ArrowRight", 0, 0)).toBeUndefined();
+});
+
+test("Window tabs group by guarded identity, cycle and detach without editing a draft", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await change(page, "Inner gap", "27");
+  const [first, second, other] = host.desktop.windows;
+  for (const win of [first, second, other]) win.state.can_group = true;
+  await navigate(page, "Overview");
+  const options = page.getByRole("button", {
+    name: "Options for Project notes",
+    exact: true,
+  });
+  const dialog = page.getByRole("dialog");
+  await options.click();
+  const picker = dialog.getByLabel("Window to group with");
+  const group = dialog.getByRole("button", { name: "Group with…" });
+  await expect(group).toBeDisabled();
+  await expect(picker.locator("option")).toHaveCount(2);
+  await picker.selectOption({ label: "Research browser" });
+  await expect(group).toBeEnabled();
+  await page.screenshot({
+    path: "../../target/settings-polish/group-with.png",
+    animations: "disabled",
+  });
+  const select = (active: string) => {
+    for (const [index, w] of [second, first].entries()) {
+      w.state.tab = { active, index };
+      w.state.visible =
+        w.state.focused =
+        w.state.can_drop =
+        w.state.can_group =
+          w.id === active;
+      w.rect = { x: 0, y: 0, width: 1920, height: 1080 };
+    }
+  };
+  const target = (w: typeof first) => ({
+    id: w.id,
+    process_id: w.process_id,
+    process_birth: w.process_birth,
+  });
+  const calls = () => host.calls.filter((c) => c.method === "window-action");
+  select(first.id);
+  host.desktop.undo.label = "Group windows";
+  await group.click();
+  const list = page.getByRole("tablist", {
+    name: /Window tabs on workspace 1/,
+  });
+  const editor = list.getByRole("tab", { name: first.title, exact: true });
+  const browser = list.getByRole("tab", { name: second.title, exact: true });
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveAttribute("aria-selected", "true");
+  await expect(browser).toHaveAttribute("tabindex", "-1");
+  await expect(page.getByRole("tabpanel", { name: first.title })).toBeVisible();
+  expect(calls()).toHaveLength(1);
+  expect(calls()[0].params).toEqual({
+    generation: host.desktop.generation,
+    revision: host.desktop.revision,
+    target: target(first),
+    action: { type: "group-with", target: target(second) },
+  });
+  const card = page.locator('.workspace-card[data-workspace="1"]');
+  await expect(card.locator(".window-preview")).toHaveCount(1);
+  await expect(card.locator(".window-drag")).toHaveCount(1);
+  const jump = page.getByRole("button", { name: "Jump", exact: true });
+  await jump.click();
+  await expect(card.locator(".window-activate .jump-key")).toHaveCount(1);
+  await expect(card.locator(".window-preview .jump-key")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await editor.focus();
+  expect((await browser.boundingBox())!.height).toBeGreaterThanOrEqual(32);
+  await page.screenshot({
+    path: "../../target/settings-polish/tablist.png",
+    animations: "disabled",
+  });
+  for (const [key, win] of [
+    ["ArrowRight", second],
+    ["ArrowLeft", first],
+    ["Home", second],
+    ["End", first],
+    ["click", second],
+  ] as const) {
+    const count = calls().length;
+    select(win.id);
+    const tab = win === second ? browser : editor;
+    if (key === "click") await tab.click();
+    else await page.keyboard.press(key);
+    await expect(tab).toBeFocused();
+    await expect(tab).toHaveAttribute("aria-selected", "true");
+    await expect(tab).toHaveAttribute("tabindex", "0");
+    await expect(list.locator('[aria-selected="true"]')).toHaveCount(1);
+    await expect(page.getByRole("tabpanel", { name: win.title })).toBeVisible();
+    await expect(card.locator(".window-preview")).toHaveAttribute(
+      "data-window-id",
+      win.id,
+    );
+    expect(calls()).toHaveLength(count + 1);
+    expect(calls().at(-1)?.params).toEqual({
+      generation: host.desktop.generation,
+      revision: host.desktop.revision,
+      target: target(win),
+      action: { type: "select-tab" },
+    });
+  }
+  const search = page.getByRole("searchbox", { name: "Find an app or window" });
+  await search.fill("Project notes");
+  await expect(card.locator(".window-preview")).toHaveCount(0);
+  await expect(card.locator(".window-drag")).toBeDisabled();
+  await jump.click();
+  await expect(card.locator(".window-activate .jump-key")).toHaveCount(1);
+  await expect(card.locator(".window-preview .jump-key")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await options.click();
+  await expect(dialog.getByRole("button", { name: "Move window" })).toHaveCount(
+    0,
+  );
+  for (const w of [first, second]) {
+    delete w.state.tab;
+    w.state.visible = w.state.can_drop = w.state.can_group = true;
+  }
+  await dialog.getByRole("button", { name: "Remove from group" }).click();
+  await expect(options).toBeFocused();
+  expect(calls().at(-1)?.params.action).toEqual({ type: "remove-from-group" });
+  await search.fill("");
+  await expect(list).toHaveCount(0);
+  await expect(card.locator(".window-preview")).toHaveCount(2);
+  expect(saveCalls(host)).toHaveLength(0);
+  await navigate(page, "General");
+  await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("27");
+});
+
+test("Window tabs in a paused or truncated catalog retain a usable window list", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [one, two] = host.desktop.windows;
+  one.state.tab = { active: one.id, index: 0 };
+  two.state.tab = { active: one.id, index: 1 };
+  two.state.can_drop = false;
+  host.desktop.paused = true;
+  await navigate(page, "Overview");
+  await expect(page.getByRole("tab", { name: one.title })).toBeDisabled();
+  await expect(page.getByRole("tab", { name: two.title })).toBeDisabled();
+  await navigate(page, "General");
+  host.desktop.paused = false;
+  host.desktop.truncated = true;
+  host.desktop.windows.shift();
+  await navigate(page, "Overview");
+  await expect(page.getByRole("tablist", { name: /Window tabs/ })).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByRole("button", { name: "Activate Research browser" }),
+  ).toBeVisible();
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+});
+
 test("Jump labels select identical titles in visual order and preserve guarded identities", async ({
   page,
 }) => {
@@ -5031,6 +5203,32 @@ for (const opener of ["Options for Project notes", "Arrange Project notes"]) {
   });
 }
 
+test("Borrowed tiles appear alongside grouped tabs without duplicating inactive previews", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [first, second, guest] = host.desktop.windows;
+  Object.assign(first.state, { tab: { active: first.id, index: 0 } });
+  Object.assign(second.state, {
+    tab: { active: first.id, index: 1 },
+    can_drop: false,
+  });
+  Object.assign(guest.state, {
+    borrowed_on: "1",
+    home_rect: { ...guest.rect },
+    can_drop: false,
+    can_borrow: false,
+  });
+  await navigate(page, "Overview");
+  const hostCard = page.locator('.workspace-card[data-workspace="1"]');
+  await expect(hostCard.getByRole("tablist")).toBeVisible();
+  await expect(hostCard.locator(".window-preview")).toHaveCount(2);
+  await expect(
+    hostCard.getByRole("button", { name: "Return to 2" }),
+  ).toBeVisible();
+  await expect(page.locator(".borrowed-home")).toHaveCount(1);
+});
+
 test("Borrow here labels the home tile and returns with the same guarded identity", async ({
   page,
 }) => {
@@ -5155,6 +5353,34 @@ test("Borrow here is absent on visible tiles and a stale loan is never retried",
   expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
     1,
   );
+});
+
+test("Overview retains tab state and adjusted sizes together", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [first, second] = host.desktop.windows;
+  first.rect = { x: 0, y: 0, width: 720, height: 900 };
+  second.rect = { ...first.rect };
+  Object.assign(first.state, {
+    tile_minimum: { width: 720, height: 0 },
+    tab: { active: first.id, index: 0 },
+  });
+  Object.assign(second.state, {
+    tab: { active: first.id, index: 1 },
+    can_drop: false,
+  });
+  await navigate(page, "Overview");
+  await expect(
+    page.getByRole("tablist", { name: /Window tabs/ }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Code · 720 × 900 px", { exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("searchbox", { name: "Find an app or window" })
+    .fill("Research browser");
+  await expect(page.getByText(/Inactive tab/, { exact: false })).toBeVisible();
 });
 
 test("Overview shows both adjusted sizes and explains a size conflict", async ({

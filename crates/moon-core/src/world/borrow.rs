@@ -33,6 +33,7 @@ impl World {
         self.current_workspace() == host
             && !self.workspace_visible(home)
             && self.can_manage(id)
+            && self.tab_for(id).is_none()
             && !window.floating
             && !self.presenting_on(self.workspaces[home.index()].monitor)
             && !self.presenting_on(self.active_monitor)
@@ -130,6 +131,39 @@ mod tests {
         apply(&mut w, Event::Command(Command::Resize { axis: Axis::Horizontal, delta: 0.1 }));
         apply(&mut w, Event::Command(Command::Workspace("1".into())));
         w
+    }
+
+    #[test]
+    fn grouped_windows_cannot_be_borrowed_or_grouped_during_a_loan() {
+        let target = |id: u64| crate::protocol::WindowTarget {
+            id: id.to_string(),
+            process_id: id.to_string(),
+            process_birth: "1".into(),
+        };
+        let mut grouped = fixture();
+        apply(&mut grouped, action(WindowAction::GroupWith { target: target(4) }));
+        for id in [WindowId(3), WindowId(4)] {
+            assert!(!grouped.can_borrow(id));
+            assert!(
+                reduce(&grouped, Event::WindowAction { id, action: WindowAction::BorrowHere })
+                    .is_err()
+            );
+        }
+        let mut borrowed = fixture();
+        apply(&mut borrowed, action(WindowAction::BorrowHere));
+        assert!(
+            reduce(
+                &borrowed,
+                Event::WindowAction {
+                    id: WindowId(4),
+                    action: WindowAction::GroupWith { target: target(3) },
+                },
+            )
+            .is_err()
+        );
+        assert!(reduce(&borrowed, action(WindowAction::GroupWith { target: target(4) })).is_err());
+        apply(&mut borrowed, action(WindowAction::ReturnBorrowed));
+        assert_eq!(borrowed.borrowed_window(), None);
     }
 
     #[test]

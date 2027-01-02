@@ -105,6 +105,32 @@ function Test-WorkspaceTools {
         throw 'Live explanation is missing the workspace placement source.'
     }
     Record-Pass 'redacted report and live placement explanation for all owned windows'
+    $originalTiles = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+    $null = Invoke-Moon window $c group-with $b
+    Wait-WorkspaceLayout
+    $editor = [MoonIntegrationNative]::Frame($a)
+    $slot = [MoonIntegrationNative]::Frame($c)
+    if ((Invoke-Moon query world).tab_groups[0].active -ne $c -or [MoonIntegrationNative]::Cloaked($b) -ne 0 -or
+        [MoonIntegrationNative]::Frame($b).Left -gt -30000) { throw 'Expected the inactive tab to be parked without a shell cloak.' }
+    $null = Invoke-Moon window $b select-tab
+    Wait-WorkspaceLayout
+    if (!(Test-EffectFrame ([MoonIntegrationNative]::Frame($a)) $editor) -or
+        !(Test-EffectFrame ([MoonIntegrationNative]::Frame($b)) $slot) -or
+        [MoonIntegrationNative]::Frame($c).Left -gt -30000) { throw 'Tab selection changed an unrelated tile or failed to reveal the member.' }
+    $null = Invoke-Moon workspace 2
+    Wait-WorkspaceLayout
+    $null = Invoke-Moon workspace 1
+    Wait-WorkspaceLayout
+    if ([MoonIntegrationNative]::Cloaked($c) -ne 0 -or [MoonIntegrationNative]::Frame($c).Left -gt -30000) {
+        throw 'Returning to the group failed to uncloak its inactive tab.'
+    }
+    $null = Invoke-Moon undo
+    Wait-WorkspaceLayout
+    if ((@(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress) -ne $originalTiles) {
+        throw 'Undo did not restore the original four tiles after grouping.'
+    }
+    Record-Pass 'tab selection preserves adjacent frames and native switcher eligibility, and Undo restores the group edit'
+
     $beforeLimit = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
     $baseline = @(Invoke-Moon query windows | Sort-Object { $_.rect.x })
     $minimum = [uint32]($baseline[0].rect.width + 32)
@@ -205,4 +231,7 @@ function Test-WorkspaceTools {
         throw 'The scratchpad window did not return to hidden state.'
     }
     Record-Pass 'pinned and scratchpad windows follow their expected visibility on both pages'
+    $null = Invoke-Moon window $c group-with $d
+    Wait-WorkspaceLayout
+    if ([MoonIntegrationNative]::Frame($d).Left -gt -30000) { throw 'Expected a parked member before exit.' }
 }

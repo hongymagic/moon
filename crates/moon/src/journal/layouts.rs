@@ -165,7 +165,11 @@ mod tests {
         let mut tree = Tree::new(Axis::Vertical);
         tree.insert(WindowId(2), None);
         tree.insert(WindowId(1), None);
-        SavedLayout { apps: vec!["editor".into(), "chat".into()], tree: tree.snapshot() }
+        SavedLayout {
+            groups: Vec::new(),
+            apps: vec!["editor".into(), "chat".into()],
+            tree: tree.snapshot(),
+        }
     }
 
     #[test]

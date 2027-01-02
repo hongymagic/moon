@@ -2,7 +2,7 @@
 //! Pending slots exist only while computing geometry and never enter the
 //! window index, navigation tree, native plan or recovery journal.
 
-use super::{Command, Rect, WindowId, WindowInfo, WorkspaceChange, WorkspaceId, World};
+use super::{Command, Rect, TabGroup, WindowId, WindowInfo, WorkspaceChange, WorkspaceId, World};
 use crate::{
     config::{launch_process, validate_launch_path},
     tree::{Tree, TreeSnapshot},
@@ -19,6 +19,8 @@ use std::{
 pub struct SavedLayout {
     pub apps: Vec<String>,
     pub tree: TreeSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<TabGroup>,
 }
 
 impl SavedLayout {
@@ -35,6 +37,12 @@ impl SavedLayout {
         self.apps.capacity() * size_of::<String>()
             + self.apps.iter().map(String::capacity).sum::<usize>()
             + children(&self.tree)
+            + self.groups.capacity() * size_of::<TabGroup>()
+            + self
+                .groups
+                .iter()
+                .map(|group| group.members.capacity() * size_of::<WindowId>())
+                .sum::<usize>()
     }
     pub fn valid(&self) -> bool {
         if !(1..=12).contains(&self.apps.len())
@@ -47,10 +55,22 @@ impl SavedLayout {
             return false;
         }
         // A malformed journal tree can fall back to a flat tree. Recall needs
-        // an exact shape and one distinct leaf per configured application.
+        // an exact shape and one slot per app. Only active tabs are leaves.
         let tree = Tree::from_snapshot(&self.tree, &|_| true);
-        tree.len() == self.apps.len()
-            && (1..=self.apps.len()).all(|n| tree.contains(WindowId(n as u64)))
+        let mut slots = tree.windows().into_iter().collect::<BTreeSet<_>>();
+        let mut members = BTreeSet::new();
+        for group in &self.groups {
+            if !group.valid() || !tree.contains(group.active) {
+                return false;
+            }
+            for &slot in &group.members {
+                if !members.insert(slot) || (slot != group.active && !slots.insert(slot)) {
+                    return false;
+                }
+            }
+        }
+        slots.len() == self.apps.len()
+            && (1..=self.apps.len()).all(|n| slots.contains(&WindowId(n as u64)))
             && tree.snapshot() == self.tree
     }
 }
@@ -169,8 +189,10 @@ impl World {
     fn participants(&self, tree: &Tree, apps: &[String]) -> BTreeMap<WindowId, WindowId> {
         let mut slots = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
-        for id in tree.windows() {
-            if !self.can_drop(id) {
+        for id in tree.windows().into_iter().flat_map(|id| {
+            self.tab_for(id).map(|group| group.members.clone()).unwrap_or_else(|| vec![id])
+        }) {
+            if !self.can_drop(self.active_tab(id)) {
                 continue;
             }
             let process = self.windows[&id].info.process.to_lowercase();
@@ -182,25 +204,31 @@ impl World {
             }
         }
         slots.retain(|slot, _| !ambiguous.contains(slot));
+        // A partially matched live group belongs with the unrelated extras.
+        let matched = slots.values().copied().collect::<BTreeSet<_>>();
+        slots.retain(|_, id| {
+            self.tab_for(*id)
+                .is_none_or(|group| group.members.iter().all(|id| matched.contains(id)))
+        });
         slots
     }
 
-    fn snapshot_apps(&self, id: WorkspaceId, apps: &[String]) -> Tree {
+    fn snapshot_apps(&self, id: WorkspaceId, apps: &[String]) -> SavedLayout {
         let live = &self.workspaces[id.index()].tree;
         let indexes: BTreeMap<_, _> =
             self.participants(live, apps).into_iter().map(|(slot, id)| (id, slot)).collect();
         let mut tree =
             Tree::from_snapshot(&live.snapshot(), &|id| indexes.contains_key(&id)).snapshot();
         remap(&mut tree, &indexes);
-        Tree::from_snapshot(&tree, &|_| true)
+        let groups = self.tab_groups.iter().filter_map(|group| group.remapped(&indexes)).collect();
+        SavedLayout { apps: apps.to_vec(), tree, groups }
     }
 
     fn remember_layout(&mut self, id: WorkspaceId) {
         let Some(apps) = self.launch_apps(id) else { return };
-        let tree = self.snapshot_apps(id, &apps);
-        if tree.len() == apps.len() {
+        let saved = self.snapshot_apps(id, &apps);
+        if saved.valid() {
             let name = &self.workspaces[id.index()].name;
-            let saved = SavedLayout { apps, tree: tree.snapshot() };
             if self.saved_layouts.get(name) != Some(&saved) {
                 Arc::make_mut(&mut self.saved_layouts).insert(name.clone(), saved);
             }
@@ -244,7 +272,11 @@ impl World {
                 pending.insert(app.clone());
                 continue;
             };
-            if candidates.next().is_some() || window.workspace == id || !self.can_drop(window_id) {
+            if candidates.next().is_some()
+                || window.workspace == id
+                || self.tab_for(window_id).is_some()
+                || !self.can_drop(window_id)
+            {
                 continue;
             }
             let rules = self.window_commands(&window.info)?;
@@ -269,7 +301,7 @@ impl World {
                 for slot in 1..=apps.len() {
                     tree.insert(WindowId(slot as u64), None);
                 }
-                SavedLayout { apps, tree: tree.snapshot() }
+                SavedLayout { apps, tree: tree.snapshot(), groups: Vec::new() }
             });
         let reservation = Reservations {
             pending,
@@ -277,8 +309,7 @@ impl World {
             order: LaunchOrder { started: self.revision, appended: Vec::new() },
         };
         if !reservation.pending.is_empty()
-            || self.snapshot_apps(id, &reservation.template.apps).snapshot()
-                != reservation.template.tree
+            || self.snapshot_apps(id, &reservation.template.apps) != reservation.template
         {
             self.apply_template(id, &reservation);
         }
@@ -294,7 +325,7 @@ impl World {
     fn focus_participant(&mut self, id: WorkspaceId, apps: &[String]) {
         let slots = self.participants(&self.workspaces[id.index()].tree, apps);
         if let Some(&window) = slots.values().next() {
-            self.set_focus(Some(window));
+            self.set_focus(Some(self.active_tab(window)));
         }
     }
 
@@ -314,7 +345,20 @@ impl World {
         let tree = &self.workspaces[id.index()].tree;
         let ids = self.participants(tree, &reservation.template.apps);
         if !ids.is_empty() {
-            self.workspaces[id.index()].tree = reservation.compose(tree, ids);
+            self.workspaces[id.index()].tree = reservation.compose(tree, &ids);
+            if reservation.order.appended.is_empty() {
+                self.tab_groups.retain(|group| !ids.values().any(|&id| id == group.active));
+                self.tab_groups.extend(
+                    reservation.template.groups.iter().filter_map(|group| group.remapped(&ids)),
+                );
+                self.workspaces[id.index()].focused =
+                    self.workspaces[id.index()].focused.map(|id| self.active_tab(id));
+                if let Some(focused) = self.focused
+                    && self.active_tab(focused) != focused
+                {
+                    self.set_focus(Some(self.active_tab(focused)));
+                }
+            }
         }
     }
 
@@ -331,11 +375,20 @@ impl World {
             (0..=u64::MAX).rev().map(WindowId).filter(|id| !self.windows.contains_key(id));
         let mut pending = Vec::new();
         for slot in reservation.pending_slots() {
+            // A group gets one outline only until its first real member arrives.
+            if reservation.order.appended.is_empty()
+                && reservation.template.groups.iter().any(|group| {
+                    group.members.contains(&slot)
+                        && group.members.iter().any(|id| ids.contains_key(id))
+                })
+            {
+                continue;
+            }
             let placeholder = available.next().unwrap();
             pending.push(placeholder);
             ids.insert(slot, placeholder);
         }
-        *tree = Cow::Owned(reservation.compose(tree, ids));
+        *tree = Cow::Owned(reservation.compose(tree, &ids));
         pending
     }
 }
@@ -347,7 +400,7 @@ impl Reservations {
         })
     }
 
-    fn compose(&self, live: &Tree, ids: BTreeMap<WindowId, WindowId>) -> Tree {
+    fn compose(&self, live: &Tree, ids: &BTreeMap<WindowId, WindowId>) -> Tree {
         if !self.order.appended.is_empty() {
             let mut edited = live.clone();
             let appended = self.order.appended.iter().filter_map(|slot| ids.get(slot));
@@ -359,9 +412,15 @@ impl Reservations {
             }
             return edited;
         }
+        let mut leaves = ids.clone();
+        for group in &self.template.groups {
+            if let Some(&first) = group.members.iter().find_map(|slot| ids.get(slot)) {
+                leaves.entry(group.active).or_insert(first);
+            }
+        }
         let mut snapshot =
-            Tree::from_snapshot(&self.template.tree, &|id| ids.contains_key(&id)).snapshot();
-        remap(&mut snapshot, &ids);
+            Tree::from_snapshot(&self.template.tree, &|id| leaves.contains_key(&id)).snapshot();
+        remap(&mut snapshot, &leaves);
         let mut participants = Tree::from_snapshot(&snapshot, &|_| true);
         let mut extras = live.clone();
         for id in ids.values() {
@@ -407,6 +466,67 @@ mod tests {
 
     fn rect(w: &World, id: u64) -> Rect {
         w.plan().placements.into_iter().find(|p| p.id == WindowId(id)).unwrap().rect
+    }
+
+    #[test]
+    fn tabs_recall_by_slot_in_any_arrival_order_and_read_older_layouts() {
+        use crate::{command::WindowAction, protocol::WindowTarget};
+        let apps = ["editor", "terminal", "browser"];
+        let mut w = fixture(&apps);
+        apply(&mut w, launch());
+        for (i, app_name) in apps.iter().enumerate() {
+            apply(&mut w, Event::WindowAdded(app(i as u64 + 10, app_name)));
+        }
+        let old = serde_json::to_string(&w.saved_layouts["2"]).unwrap();
+        assert!(!old.contains("groups"));
+        apply(
+            &mut w,
+            Event::WindowAction {
+                id: WindowId(12),
+                action: WindowAction::GroupWith {
+                    target: WindowTarget {
+                        id: "11".into(),
+                        process_id: "11".into(),
+                        process_birth: "1".into(),
+                    },
+                },
+            },
+        );
+        apply(&mut w, Event::WindowAction { id: WindowId(11), action: WindowAction::SelectTab });
+        let saved = w.saved_layouts["2"].clone();
+        assert!(saved.valid());
+        assert_eq!(saved.groups[0].active, WindowId(2));
+        assert_eq!(saved.groups[0].members, [WindowId(2), WindowId(3)]);
+        let mut bad = saved.clone();
+        bad.groups[0].members.push(WindowId(1));
+        assert!(!bad.valid());
+        bad = saved.clone();
+        bad.groups.push(saved.groups[0].clone());
+        assert!(!bad.valid());
+        bad = saved.clone();
+        bad.groups[0].active = WindowId(3);
+        assert!(!bad.valid());
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [2, 0, 1], [1, 2, 0], [0, 2, 1]] {
+            let mut recovered = fixture(&apps);
+            recovered.saved_layouts = w.saved_layouts.clone();
+            apply(&mut recovered, launch());
+            assert_eq!(recovered.launch_previews().len(), 2);
+            for i in order {
+                let id = 20 + i as u64;
+                apply(&mut recovered, Event::WindowAdded(app(id, apps[i])));
+                assert_eq!(rect(&recovered, id), rect(&w, 10 + i as u64));
+            }
+            assert!(recovered.launch_previews().is_empty());
+            assert_eq!(recovered.tab_groups[0].active, WindowId(21));
+            assert_eq!(recovered.workspaces[1].tree.len(), 2);
+            assert_eq!(recovered.saved_layouts["2"], saved);
+            let old_layout: SavedLayout = serde_json::from_str(&old).unwrap();
+            assert!(old_layout.valid());
+            Arc::make_mut(&mut recovered.saved_layouts).insert("2".into(), old_layout);
+            apply(&mut recovered, launch());
+            assert!(recovered.tab_groups.is_empty());
+            assert_eq!(recovered.workspaces[1].tree.len(), 3);
+        }
     }
 
     #[test]
@@ -618,8 +738,11 @@ mod tests {
         let mut template = Tree::new(Axis::Vertical);
         template.insert(WindowId(2), None);
         template.insert(WindowId(1), None);
-        let valid =
-            SavedLayout { apps: vec!["alpha".into(), "beta".into()], tree: template.snapshot() };
+        let valid = SavedLayout {
+            groups: Vec::new(),
+            apps: vec!["alpha".into(), "beta".into()],
+            tree: template.snapshot(),
+        };
         assert!(valid.valid());
         for invalid in [
             vec!["alpha".into(), "alpha".into()],
@@ -627,10 +750,14 @@ mod tests {
             vec!["alpha".into()],
             vec![r"private\alpha".into(), "beta".into()],
         ] {
-            assert!(!SavedLayout { apps: invalid, tree: valid.tree.clone() }.valid());
+            assert!(
+                !SavedLayout { groups: Vec::new(), apps: invalid, tree: valid.tree.clone() }
+                    .valid()
+            );
         }
         template.replace_window(WindowId(2), WindowId(99));
-        let invalid = SavedLayout { apps: valid.apps, tree: template.snapshot() };
+        let invalid =
+            SavedLayout { groups: Vec::new(), apps: valid.apps, tree: template.snapshot() };
         assert!(!invalid.valid());
         Arc::make_mut(&mut w.saved_layouts).insert("2".into(), invalid);
         apply(&mut w, launch());
@@ -675,7 +802,11 @@ mod tests {
         template.insert(WindowId(2), None);
         Arc::make_mut(&mut w.saved_layouts).insert(
             "2".into(),
-            SavedLayout { apps: vec!["alpha".into(), "beta".into()], tree: template.snapshot() },
+            SavedLayout {
+                groups: Vec::new(),
+                apps: vec!["alpha".into(), "beta".into()],
+                tree: template.snapshot(),
+            },
         );
         apply(&mut w, launch());
         let outlines = w.launch_previews();

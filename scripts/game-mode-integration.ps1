@@ -267,6 +267,34 @@ try {
     [MoonGameFixture]::Chord($desktop,$helper.Id,9,$false)
     Wait-GameFocus $game $false
     Passed 'An upgraded profile uses native app switching with both windows outside game mode'
+    # Both helpers are ordinary desktop tiles now. The last two native
+    # activations established their order in the Windows task switcher.
+    $null=Invoke-MoonNative $moon @('window',"$game",'group-with',"$desktop")
+    Wait-MoonCondition -Description 'one selected member, one parked tab' -Condition {
+        $tiles=@(Query-GameFixture windows)
+        $tiles.Count -eq 2 -and @($tiles | Where-Object visible).id -eq $game -and
+            ([MoonGameFixture]::Frame($desktop) -match '^-3[0-9]{4},') -and
+            ([MoonGameFixture]::Frame($game) -notmatch '^-3[0-9]{4},')
+    }
+    $slot=[MoonGameFixture]::Frame($game)
+    [MoonGameFixture]::Chord($game,$helper.Id,9,$false)
+    Wait-GameFocus $desktop $false
+    Wait-MoonCondition -Description 'Windows activation reveals the parked member in place' -Condition {
+        (Query-GameFixture world).tab_groups[0].active -eq $desktop -and
+            [MoonGameFixture]::Frame($desktop) -eq $slot -and [MoonGameFixture]::Frame($game) -match '^-3[0-9]{4},'
+    }
+    [MoonGameFixture]::Chord($desktop,$helper.Id,9,$false)
+    Wait-GameFocus $game $false
+    Wait-MoonCondition -Description 'the second native switch restores the first tab' -Condition {
+        (Query-GameFixture world).tab_groups[0].active -eq $game -and
+            [MoonGameFixture]::Frame($game) -eq $slot -and [MoonGameFixture]::Frame($desktop) -match '^-3[0-9]{4},'
+    }
+    $null=Invoke-MoonNative $moon @('window',"$desktop",'remove-from-group')
+    Wait-MoonCondition -Description 'both detached native tiles are visible' -Condition {
+        @(Query-GameFixture windows | Where-Object visible).Count -eq 2 -and
+            [MoonGameFixture]::Frame($desktop) -notmatch '^-3[0-9]{4},'
+    }
+    Passed 'Native Alt+Tab selects both members in the same slot and detach restores both tiles'
     $null=Invoke-MoonRpc -Method command -Commands @('restart') -DevelopmentPath $moon
     Wait-MoonCondition -Description 'restarted daemon owns this test configuration' -Condition {
         $current=Query-GameFixture stats

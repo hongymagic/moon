@@ -437,6 +437,7 @@ fn run_session(
     world.native_fullscreen =
         native.filter(|(id, m)| world.fullscreen_presenters.get(m) == Some(id));
     world.games = gaming.observe(&world, foreground, native, options.only.as_deref(), false);
+    world.detach_unavailable_tabs();
     record.world = serde_json::to_value(&world)?;
     record.app_workspaces = world.app_workspaces.clone();
     record.saved_layouts = world.saved_layouts.clone();
@@ -1143,7 +1144,14 @@ impl Daemon {
             Event::WindowAction { action, .. } => action.layout_label(),
             _ => None,
         };
-        let transition = world::reduce(&self.world, event).map_err(anyhow::Error::msg)?;
+        let mut transition = world::reduce(&self.world, event).map_err(anyhow::Error::msg)?;
+        // Keep keyboard focus in Overview when its tablist drives selection.
+        // A CLI edit may instead be parking the actual foreground window.
+        if let Some(id) = platform::foreground().filter(|id| self.world.focused == Some(*id))
+            && transition.plan.placements.iter().any(|p| p.id == id && p.parked_tab)
+        {
+            transition.plan.focus = transition.world.focused;
+        }
         let revision = transition.world.revision;
         let result = self.commit_edit(transition, kind, started, label, None);
         if invalidates_undo && self.world.revision == revision {
@@ -1652,9 +1660,12 @@ impl Daemon {
         }
         for placement in outgoing {
             if self.owns_native_window(placement.id) {
-                let result = platform::set_hidden_if(placement.id, true, || {
-                    self.desktop_active() && self.owns_native_window(placement.id)
-                })
+                let current = || self.desktop_active() && self.owns_native_window(placement.id);
+                let result = if placement.parked_tab {
+                    platform::park_tab_if(placement.id, current)
+                } else {
+                    platform::set_hidden_if(placement.id, true, current)
+                }
                 .map(|_| ());
                 self.record_placement(placement, result.map_err(Into::into));
             }
@@ -2292,6 +2303,7 @@ impl Daemon {
             self.options.only.as_deref(),
             self.handoff.pending.is_some() || self.handoff_retry,
         );
+        transition.world.detach_unavailable_tabs();
         let effective_plan = transition.world.plan();
         transition.plan.placements = effective_plan.placements;
         transition.plan.focus =
@@ -3118,6 +3130,9 @@ impl Daemon {
                     self.check_desktop_guard(&generation, &revision)?;
                     self.check_interactive_action()?;
                     let id = self.check_target(&target)?;
+                    if let moon_core::command::WindowAction::GroupWith { target: other } = &action {
+                        self.check_target(other)?;
+                    }
                     self.commit(Event::WindowAction { id, action }, "command")?;
                     Ok(Value::Null)
                 }

@@ -45,6 +45,49 @@
           {
             "additionalProperties": false,
             "properties": {
+              "target": {
+                "$ref": "#/$defs/WindowTarget"
+              },
+              "type": {
+                "const": "group-with",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "remove-from-group",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "select-tab",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "type": {
                 "const": "borrow-here",
                 "type": "string"

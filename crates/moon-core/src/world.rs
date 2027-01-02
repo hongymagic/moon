@@ -4,6 +4,8 @@ mod launch;
 mod minimum;
 pub use minimum::SizeConflict;
 mod overlays;
+mod tabs;
+pub use tabs::TabGroup;
 
 pub(crate) use launch::LaunchOrder;
 use launch::Reservations;
@@ -181,6 +183,8 @@ pub struct World {
     pub monitors: Vec<Monitor>,
     pub workspaces: Vec<Workspace>,
     pub windows: BTreeMap<WindowId, WindowState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_groups: Vec<TabGroup>,
     pub active: BTreeMap<MonitorId, WorkspaceId>,
     pub focused: Option<WindowId>,
     pub active_monitor: MonitorId,
@@ -316,6 +320,8 @@ pub struct Placement {
     pub id: WindowId,
     pub rect: Rect,
     pub visible: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parked_tab: bool,
     pub fullscreen: bool,
     pub floating: bool,
 }
@@ -419,6 +425,7 @@ impl World {
             monitors,
             workspaces,
             windows: BTreeMap::new(),
+            tab_groups: previous.map(|w| w.tab_groups.clone()).unwrap_or_default(),
             active,
             focused: None,
             active_monitor,
@@ -459,7 +466,8 @@ impl World {
         self.borrowed_window() == Some(window.info.id)
             || window.pinned
             || (window.scratchpad.is_none_or(|s| s.shown)
-                && self.workspace_visible(window.workspace))
+                && self.workspace_visible(window.workspace)
+                && self.active_tab(window.info.id) == window.info.id)
     }
     fn window_commands(&self, info: &WindowInfo) -> Result<Vec<RuleCommand>, String> {
         let mut commands = Vec::new();
@@ -811,12 +819,14 @@ impl World {
                 } else if window.floating {
                     window.floating_rect.clamped_within(&monitor.work_area)
                 } else {
-                    layout[&id]
+                    layout[&self.active_tab(id)]
                 };
                 placements.push(Placement {
                     id,
                     rect,
                     visible: self.window_visible(window),
+                    parked_tab: self.workspace_visible(window.workspace)
+                        && self.active_tab(id) != id,
                     fullscreen,
                     floating: window.floating,
                 });
@@ -881,7 +891,10 @@ impl World {
                 .is_some_and(|w| self.games.covers(self.workspaces[w.workspace.index()].monitor))
     }
     pub fn can_drop(&self, id: WindowId) -> bool {
-        self.borrowed_window() != Some(id) && self.can_manage(id) && !self.windows[&id].floating
+        self.borrowed_window() != Some(id)
+            && self.can_manage(id)
+            && !self.windows[&id].floating
+            && self.active_tab(id) == id
     }
     pub fn can_pin(&self, id: WindowId) -> bool {
         self.borrowed_window() != Some(id)
@@ -949,11 +962,12 @@ impl World {
                 return Err("workspace focus is stale".into());
             }
         }
+        self.check_tabs(&tiled)?;
         let mut shown = false;
         for (&id, window) in &self.windows {
             if window.info.id != id
                 || window.workspace.index() >= self.workspaces.len()
-                || (!window.floating && !tiled.contains(&id))
+                || (!window.floating && !tiled.contains(&self.active_tab(id)))
             {
                 return Err("window membership is invalid".into());
             }
@@ -1006,6 +1020,9 @@ impl World {
         }
     }
     fn focus_window(&mut self, id: WindowId) -> bool {
+        if self.active_tab(id) != id {
+            let _ = self.select_tab(id);
+        }
         let Some(window) = self.windows.get(&id).filter(|w| !w.suspended) else {
             return false;
         };
@@ -1063,6 +1080,7 @@ impl World {
         self.set_focus(self.fallback_focus(id));
     }
     fn remove_window(&mut self, id: WindowId) {
+        self.unlink_tab(id, false);
         if self.native_fullscreen.is_some_and(|(window, _)| window == id) {
             self.native_fullscreen = None;
         }
@@ -1089,6 +1107,7 @@ impl World {
             return;
         }
         let floating = window.floating;
+        self.unlink_tab(id, false);
         self.workspaces[old.index()].tree.remove(id);
         if self.workspaces[old.index()].focused == Some(id) {
             self.workspaces[old.index()].focused = None;
@@ -1146,12 +1165,10 @@ impl World {
             }
             self.workspaces[to.index()].focused = Some(id);
             if swapped {
-                self.relocate_window(target, from);
-                self.remember_window_workspace(target)?;
+                self.relocate_tile(target, from)?;
             }
             // If both windows belong to one app, remember the one the user dragged.
-            self.relocate_window(id, to);
-            self.remember_window_workspace(id)?;
+            self.relocate_tile(id, to)?;
         }
         if self.workspace_visible(to) {
             self.set_focus(Some(id));
@@ -1183,6 +1200,11 @@ impl World {
                     height: placed.height.min(area.height * 3 / 4),
                 })
             };
+            let focused = self.focused == Some(id);
+            self.unlink_tab(id, false);
+            if focused {
+                self.set_focus(Some(id));
+            }
             self.workspaces[workspace.index()].tree.remove(id);
             let window = self.windows.get_mut(&id).unwrap();
             window.floating = true;
@@ -1534,6 +1556,24 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             world.can_stash(id) && world.windows[&id].scratchpad.is_some_and(|s| s.shown)
         });
     }
+    let matches_tab_selection = matches!(
+        &event,
+        Event::WindowFocused(_)
+            | Event::WindowAction {
+                action: crate::command::WindowAction::SelectTab
+                    | crate::command::WindowAction::Focus,
+                ..
+            }
+    );
+    let tab_control = matches!(
+        &event,
+        Event::WindowAction {
+            action: crate::command::WindowAction::SelectTab
+                | crate::command::WindowAction::GroupWith { .. }
+                | crate::command::WindowAction::RemoveFromGroup,
+            ..
+        }
+    );
     let visible_dialog_change = matches!(&event, Event::VisibleDialogChanged(_));
     let mut next = world.clone();
     next.revision = next.revision.saturating_add(1);
@@ -1603,6 +1643,9 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             }
         }
         Event::WindowSuspended { id, suspended } => {
+            if suspended {
+                next.unlink_tab(id, true);
+            }
             if let Some(window) = next.windows.get_mut(&id) {
                 window.suspended = suspended;
                 if suspended {
@@ -1664,6 +1707,13 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                 return Err("Show this scratchpad window before changing it".into());
             }
             match action {
+                WindowAction::GroupWith { target } => next.group_with(id, &target)?,
+                WindowAction::RemoveFromGroup => {
+                    if !next.unlink_tab(id, true) {
+                        return Err("Window is not grouped".into());
+                    }
+                }
+                WindowAction::SelectTab => next.select_tab(id)?,
                 WindowAction::BorrowHere => next.borrow_here(id)?,
                 WindowAction::ReturnBorrowed => {
                     if next.borrowed_window() != Some(id) {
@@ -1674,11 +1724,14 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                 WindowAction::Focus => {
                     next.focus_window(id);
                 }
-                action => next.command(
-                    action.into_command().ok_or("Unsupported window action")?,
-                    &mut effects,
-                    Some(id),
-                )?,
+                _ if next.active_tab(id) != id => {
+                    return Err("Select this tab before changing it".into());
+                }
+                other => {
+                    if let Some(command) = other.into_command() {
+                        next.command(command, &mut effects, Some(id))?;
+                    }
+                }
             }
         }
         Event::ConfigChanged(config) => {
@@ -1719,6 +1772,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                 }
                 window.info.monitor = monitor;
                 if !window.floating
+                    && rebuilt.active_tab(id) == id
                     && !rebuilt.workspaces[window.workspace.index()].tree.contains(id)
                 {
                     rebuilt.workspaces[window.workspace.index()].tree.insert(id, None);
@@ -1765,9 +1819,14 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             next.update_monitors(world, monitors)?;
         }
     }
+    next.detach_unavailable_tabs();
     next.reconcile_loan();
     next.reconcile_minimums(world);
-    if edit {
+    if edit
+        || (!world.config.workspace_launch.is_empty()
+            && world.tab_groups != next.tab_groups
+            && matches_tab_selection)
+    {
         next.remember_edits(world);
     }
     if next.paused || next.games.foreground.is_some() {
@@ -1781,7 +1840,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
     plan.launch = effects.launch;
     plan.control = effects.control;
     // Metadata/location echoes never steal focus back from a user's foreground app.
-    if next.focused == world.focused && !focus_requested {
+    if tab_control || (next.focused == world.focused && !focus_requested) {
         plan.focus = None;
     }
     Ok(Transition { world: next, plan })

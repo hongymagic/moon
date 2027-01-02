@@ -22,6 +22,9 @@ impl Fixture {
             if p.visible {
                 place(p.id, p.rect)?;
                 assert_eq!(window_rect(p.id)?, p.rect);
+            } else if p.parked_tab {
+                park_tab_if(p.id, || true)?;
+                assert!(visible_uncloaked(p.id));
             } else {
                 fallback_visibility(p.id, true)?;
             }
@@ -500,6 +503,41 @@ fn launch_slots_follow_arrivals_and_release_the_last_reservation_on_timeout() ->
         assert!(window_rect(a)?.width > slots[0].width);
         assert!(window_rect(c)?.width > slots[2].width);
         assert_eq!(unsafe { GetActiveWindow() }, active);
+        Ok(())
+    })
+}
+
+#[test]
+fn tab_members_restore_on_a_private_desktop() -> Result<()> {
+    on_private_desktop(|f| {
+        let [editor, browser, terminal] = f.ids;
+        f.add(editor)?;
+        f.add(browser)?;
+        f.add(terminal)?;
+        let target = moon_core::protocol::WindowTarget {
+            id: browser.0.to_string(),
+            process_id: process_id(browser).to_string(),
+            process_birth: "1".into(),
+        };
+        f.event(Event::WindowAction {
+            id: terminal,
+            action: moon_core::command::WindowAction::GroupWith { target },
+        })?;
+        assert!(visible_on_screen(editor, &f.world.monitors));
+        assert!(visible_on_screen(terminal, &f.world.monitors));
+        assert!(!visible_on_screen(browser, &f.world.monitors));
+        let editor_rect = window_rect(editor)?;
+        let slot = window_rect(terminal)?;
+        f.event(Event::WindowFocused(browser))?;
+        assert_eq!(window_rect(editor)?, editor_rect);
+        assert_eq!(window_rect(browser)?, slot);
+        assert!(visible_on_screen(browser, &f.world.monitors));
+        assert!(!visible_on_screen(terminal, &f.world.monitors));
+        f.event(Event::WindowFocused(terminal))?;
+        assert_eq!(window_rect(editor)?, editor_rect);
+        assert_eq!(window_rect(terminal)?, slot);
+        assert!(visible_on_screen(terminal, &f.world.monitors));
+        assert!(!visible_on_screen(browser, &f.world.monitors));
         Ok(())
     })
 }

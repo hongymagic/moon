@@ -12,11 +12,18 @@ cargo test --locked -p moon-settings --bin moon-settings native::webview_test::l
 
 The daemon manages four owned test windows. The script checks cycling,
 balance, report redaction, placement history, swap and split previews, stale
-requests, Undo, the width cap, pins and scratchpad visibility. On exit it
+requests, tab selection, Undo, the width cap, pins and scratchpad visibility.
+It leaves a tab parked until exit. On exit it
 compares all four original frames and checks for leftover cloaks and a
 recovery journal. Only the GitHub-hosted Windows jobs send pointer input for
 the title-bar drag. Inspect the drag result in `workspace-tools-results.json`
 separately from the [game keyboard result](gaming-mode.md#verification).
+
+The regular integration run groups two surviving helpers before the watchdog
+test. Check the original frames after the forced exit and after resuming and
+exiting normally. In the game test, look for the separate grouped Alt+Tab
+round trip while both windows are ordinary tiles. A skipped foreground
+fixture gives no evidence for this path.
 
 The Settings test runs the embedded frontend in a hidden WebView2 window
 with a temporary profile. Local runs default to a private desktop. Both

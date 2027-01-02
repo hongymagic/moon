@@ -174,10 +174,11 @@ impl Request {
                 .ok_or("Window action must be an object")?;
             let fields: &[&str] = match action.get("type").and_then(|t| t.as_str()) {
                 Some(
-                    "focus" | "borrow-here" | "return-borrowed" | "float" | "tile" | "pin"
-                    | "unpin" | "scratchpad-stash" | "scratchpad-show" | "scratchpad-hide"
-                    | "scratchpad-release",
+                    "focus" | "float" | "tile" | "pin" | "unpin" | "scratchpad-stash"
+                    | "scratchpad-show" | "scratchpad-hide" | "scratchpad-release" | "select-tab"
+                    | "remove-from-group" | "borrow-here" | "return-borrowed",
                 ) => &["type"],
+                Some("group-with") => &["type", "target"],
                 Some("move-to-workspace") => &["type", "workspace", "follow"],
                 _ => {
                     return Err("Unknown window action".into());
@@ -208,7 +209,12 @@ impl Request {
             }
             RequestAction::Window { generation, revision, target, action } => {
                 validate_guard(generation, revision)?;
-                target.numbers()?;
+                let source = target.numbers()?.0;
+                if let crate::command::WindowAction::GroupWith { target: other } = action
+                    && other.numbers()?.0 == source
+                {
+                    return Err("Choose two different windows to group".into());
+                }
                 if let crate::command::WindowAction::MoveToWorkspace { workspace, .. } = action
                     && (workspace.trim().is_empty() || workspace.len() > 4096)
                 {

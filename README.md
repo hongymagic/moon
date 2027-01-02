@@ -69,6 +69,10 @@ split tiles** provides the same choices by keyboard. Enable native title-bar
 dragging in **General** to use the gesture directly on your desktop.
 [Placement and Undo](docs/settings-editing.md#swap-and-split)
 
+To switch between apps in one tile, open **Options** in Overview, choose
+another tile and select **Group with…**. Use the tab strip or **Alt + Tab**
+to switch. [Grouping windows](docs/settings-editing.md#window-tabs)
+
 ### Keep a window handy
 
 Hover over a workspace in the bar to see its layout and apps. Move across

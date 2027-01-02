@@ -158,6 +158,42 @@ mod tests {
     }
 
     #[test]
+    fn tab_selection_reconciles_minimums_and_fallback_detaches_only_the_active_member() {
+        let mut w = fixture();
+        apply(&mut w, Event::WindowAdded(window(3)));
+        apply(
+            &mut w,
+            Event::WindowAction {
+                id: WindowId(2),
+                action: WindowAction::GroupWith {
+                    target: crate::protocol::WindowTarget {
+                        id: "1".into(),
+                        process_id: "1".into(),
+                        process_birth: "1".into(),
+                    },
+                },
+            },
+        );
+        let tree = w.workspaces[0].tree.clone();
+        let width = rect(&w, 2).width;
+        refuse(&mut w, 2, width + 60);
+        assert_eq!(rect(&w, 2).width, width + 60);
+        assert_eq!(rect(&w, 1), rect(&w, 2));
+        assert_eq!(w.workspaces[0].tree, tree);
+        apply(&mut w, Event::WindowAction { id: WindowId(1), action: WindowAction::SelectTab });
+        assert_eq!(w.tile_minimum(WindowId(2)), None);
+        assert_eq!(rect(&w, 1).width, width);
+        refuse(&mut w, 1, width + 60);
+        assert_eq!(rect(&w, 1).width, width + 60);
+        refuse(&mut w, 1, width + 120);
+        assert!(w.windows[&WindowId(1)].floating);
+        assert!(!w.windows[&WindowId(2)].floating);
+        assert!(!w.windows[&WindowId(3)].floating);
+        assert!(w.tab_groups.is_empty());
+        assert!(w.check().is_ok());
+    }
+
+    #[test]
     fn competing_minimums_or_a_second_refusal_float_only_the_rejecting_app() {
         // 550 would fit in the original 600, but only 480 remain after the first refusal.
         for (id, width) in [(2, 550), (2, 720), (1, 780), (1, 680)] {
