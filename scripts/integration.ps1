@@ -73,6 +73,11 @@ matches = [{process={equals="testwin"},title={equals="moon test window 3"}}]
 [[rules]]
 commands = ["move-to-workspace 2"]
 matches = [{process={equals="testwin"},title={equals="moon test window 4"}}]
+# If a disabled personal rule is applied, all four helpers go to 4 and float.
+[[rules]]
+enabled = false
+commands = ["move-to-workspace 4", "set-floating"]
+matches = [{process={equals="testwin"}}]
 '@, $utf8)
 }
 $buildEvidence = [pscustomobject]@{
