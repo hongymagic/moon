@@ -967,7 +967,7 @@ impl Daemon {
                         && !w.suspended
                         && world.window_visible(w)
                 })
-                .map_or(info.monitor, |w| world.workspaces[w.workspace.index()].monitor);
+                .map_or(info.monitor, |w| world.displayed_monitor(w));
             Event::DialogAdded { info, monitor, activate: foreground == Some(id) }
         } else {
             Event::WindowAdded(info)
@@ -1225,7 +1225,7 @@ impl Daemon {
             successor: self.journal.successor,
             adopting_update: self.journal.adopting_update.clone(),
             windows: self.journal.windows.clone(),
-            world: serde_json::to_value(&transition.world)?,
+            world: serde_json::to_value(transition.world.recovery_state())?,
             app_workspaces: transition.world.app_workspaces.clone(),
             saved_layouts: transition.world.saved_layouts.clone(),
             game_overrides: self.gaming.manual.clone(),
@@ -1458,9 +1458,11 @@ impl Daemon {
             // obscure a pin or briefly reveal a dismissed scratchpad.
             if [next, &self.world].iter().any(|state| {
                 state.windows.values().any(|w| {
-                    (w.pinned || w.scratchpad.is_some_and(|s| s.shown))
+                    (w.pinned
+                        || w.scratchpad.is_some_and(|s| s.shown)
+                        || state.borrowed_window() == Some(w.info.id))
                         && !w.suspended
-                        && state.workspaces[w.workspace.index()].monitor == monitor.id
+                        && state.displayed_monitor(w) == monitor.id
                 })
             }) {
                 continue;
@@ -1596,7 +1598,7 @@ impl Daemon {
                 && !self.dialog_resizes.contains_key(&id)
                 && platform::window_rect(id).is_ok_and(|frame| {
                     let window = &self.world.windows[&id];
-                    let monitor = self.world.workspaces[window.workspace.index()].monitor;
+                    let monitor = self.world.displayed_monitor(window);
                     let area =
                         self.world.monitor(monitor).expect("live workspace monitor").work_area;
                     frames_match(frame, placement.rect)
@@ -1794,8 +1796,7 @@ impl Daemon {
                 && !platform::is_minimized(id)
                 && let Some(parent_id) = managed_owner
                 && let Some(parent) = self.world.windows.get(&parent_id)
-                && let Some(monitor) =
-                    self.world.monitor(self.world.workspaces[parent.workspace.index()].monitor)
+                && let Some(monitor) = self.world.monitor(self.world.displayed_monitor(parent))
                 && platform::window_monitor(id).is_some_and(|current| current != monitor.id)
                 && platform::window_on_current_virtual_desktop(parent_id).unwrap_or(false)
             {
@@ -1868,7 +1869,7 @@ impl Daemon {
                 placement,
                 pid: original.process_id,
                 birth: original.process_birth,
-                monitor: self.world.workspaces[window.workspace.index()].monitor,
+                monitor: self.world.displayed_monitor(window),
             });
         }
         self.handoff_retry = false;
@@ -1967,7 +1968,8 @@ impl Daemon {
                 platform::is_desktop_window(id)
                     || confirmed.contains(&id)
                         && self.applied.get(&id).is_some_and(|p| p.visible)
-                        && self.world.windows[&id].workspace == self.world.windows[&focus].workspace
+                        && self.world.displayed_workspace(&self.world.windows[&id])
+                            == self.world.displayed_workspace(&self.world.windows[&focus])
             })
         {
             self.handoff_focus = None;
@@ -1990,7 +1992,7 @@ impl Daemon {
         }
         let Some(id) = platform::foreground() else { return };
         let Some(tile) = self.world.windows.get(&id) else { return };
-        let monitor = self.world.workspaces[tile.workspace.index()].monitor;
+        let monitor = self.world.displayed_monitor(tile);
         if tile.floating
             || tile.fullscreen
             || tile.app_dialog
@@ -2005,7 +2007,7 @@ impl Daemon {
         for (&pin, w) in &self.world.windows {
             if w.pinned
                 && !w.suspended
-                && self.world.workspaces[w.workspace.index()].monitor == monitor
+                && self.world.displayed_monitor(w) == monitor
                 && self.journal.windows.get(&pin).is_some_and(|original| {
                     original.process_id == w.info.process_id
                         && runtime::process_matches(original.process_id, original.process_birth)
@@ -2446,7 +2448,7 @@ impl Daemon {
                             .and_then(|owner| self.managed_dialog_owner(owner))
                             .and_then(|owner| self.world.windows.get(&owner))
                             .filter(|w| self.world.window_visible(w))
-                            .map(|w| self.world.workspaces[w.workspace.index()].monitor)
+                            .map(|w| self.world.displayed_monitor(w))
                             .or(self.prompt_origin)
                             .and_then(|monitor| self.world.monitor(monitor))
                             .or_else(|| self.world.monitor(self.world.active_monitor))
@@ -2472,7 +2474,7 @@ impl Daemon {
             // An invoker and its panel can both gain focus before the pump drains
             // their ordered notifications. Use the prior visible window's monitor
             // as context only; never replay its stale focus or switch workspaces.
-            self.prompt_origin = Some(self.world.workspaces[window.workspace.index()].monitor);
+            self.prompt_origin = Some(self.world.displayed_monitor(window));
         }
         if kind == 3
             || self.world.games.sessions.contains_key(&id)
@@ -2769,7 +2771,7 @@ impl Daemon {
         }
         let Ok(frame) = platform::window_rect(id) else { return };
         let window = &self.world.windows[&id];
-        let monitor = self.world.workspaces[window.workspace.index()].monitor;
+        let monitor = self.world.displayed_monitor(window);
         let area = self.world.monitor(monitor).expect("live workspace monitor").work_area;
         let requested = window.requested_dialog_frame(frame, area).unwrap_or(frame);
         if frame == placement.rect && requested == frame {

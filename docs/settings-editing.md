@@ -199,6 +199,23 @@ branch. A change to the managed window set, configuration, displays or
 native fullscreen state clears incompatible history. Layout history never
 launches or closes apps, and expires when Moon exits.
 
+### Borrow a tile
+
+In Overview, open **Options** on a tile from a hidden workspace and choose
+**Borrow here**. The window shares the current workspace until you leave.
+Its original tile is marked **Borrowed**. Choose **Return to 4** on the
+current workspace to send a window back to workspace 4. Its neighbors keep
+their proportions. Closing a neighbor leaves the remaining windows in place.
+
+Only one tile can be borrowed at once. Minimized windows, floats, games,
+dialogs, fullscreen windows, pins and the scratchpad are excluded. Wait
+for pending app launches on either workspace to finish. Return a borrowed
+tile before rearranging it or undoing a layout change. A reload or display
+disconnect ends the loan. The app's remembered workspace stays the same.
+
+Use `moon query desktop` to find IDs for `moon window ID borrow-here` and
+`moon window ID return-borrowed`.
+
 ### Pins and the scratchpad
 
 In Overview, use a window's **Options** to pin, unpin, stash, show, hide or
