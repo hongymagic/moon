@@ -1462,6 +1462,40 @@ impl World {
                     }
                 }
             }
+            Command::CycleShare(axis) => {
+                if let Some(id) = focused
+                    && self.games.foreground.is_none()
+                    && self.can_drop(id)
+                    && self.window_visible(&self.windows[&id])
+                {
+                    let ws = self.windows[&id].workspace;
+                    // A launch outline takes part in the displayed split but has no
+                    // saved weight. Cycling the live tree would move that outline.
+                    if self.presenting_on(self.workspaces[ws.index()].monitor)
+                        || self.reservations.contains_key(&ws)
+                    {
+                        return Ok(());
+                    }
+                    if self.loan.is_some_and(|loan| loan.host == ws) {
+                        return Ok(());
+                    }
+                    let available =
+                        |id| !self.windows[&id].suspended && !self.games.sessions.contains_key(&id);
+                    if self.minimums.is_empty() {
+                        self.workspaces[ws.index()]
+                            .tree
+                            .cycle_share(id, axis, &available, |_| true);
+                    } else {
+                        // Reject a preset that would immediately be clamped by a measured floor.
+                        let mut candidate = self.workspaces[ws.index()].tree.clone();
+                        if candidate
+                            .cycle_share(id, axis, &available, |tree| self.fits_minimums(ws, tree))
+                        {
+                            self.workspaces[ws.index()].tree = candidate;
+                        }
+                    }
+                }
+            }
             Command::Balance => {
                 let ws = self.current_workspace();
                 if !self.paused && !self.games.covers(self.active_monitor) {
@@ -3223,6 +3257,39 @@ matches=[{class={equals='Reader tools'}}]
         assert!(w.plan().placements[0].rect.x >= 1920);
     }
     #[test]
+    fn cycle_share_uses_visible_siblings_and_only_records_an_actual_change() {
+        let mut w = world();
+        for id in 1..=3 {
+            apply(&mut w, Event::WindowAdded(window(id)));
+        }
+        let mut undo = crate::desktop::LayoutUndo::default();
+        let cycle = Command::CycleShare(Axis::Horizontal);
+        let step = reduce(&w, Event::Command(cycle.clone())).unwrap();
+        assert_eq!(step.plan.focus, None);
+        assert_eq!(step.world.focused, Some(WindowId(3)));
+        assert!(undo.record(&w, &step.world, cycle.layout_label().unwrap()));
+        let other = Command::CycleShare(Axis::Vertical);
+        let same = reduce(&step.world, Event::Command(other.clone())).unwrap().world;
+        assert!(!undo.record(&step.world, &same, other.layout_label().unwrap()));
+        assert_eq!(undo.transition(&same).unwrap().plan, w.plan());
+        apply(&mut w, Event::WindowSuspended { id: WindowId(2), suspended: true });
+        let step = reduce(&w, Event::Command(cycle.clone())).unwrap();
+        let width =
+            |id| step.plan.placements.iter().find(|p| p.id == WindowId(id)).unwrap().rect.width;
+        assert!((width(3) - 2 * width(1)).abs() <= 1);
+        let mut restored = step.world;
+        apply(&mut restored, Event::WindowSuspended { id: WindowId(2), suspended: false });
+        let middle = |world: &World| {
+            world.plan().placements.iter().find(|p| p.id == WindowId(2)).unwrap().rect.width
+        };
+        apply(&mut w, Event::WindowSuspended { id: WindowId(2), suspended: false });
+        assert!((middle(&w) - middle(&restored)).abs() <= 1);
+        apply(&mut w, Event::Command(Command::SetFloating));
+        let unchanged = reduce(&w, Event::Command(cycle)).unwrap();
+        assert_eq!(unchanged.world.windows, w.windows);
+        assert_eq!(unchanged.world.workspaces, w.workspaces);
+    }
+    #[test]
     fn balance_only_edits_the_current_workspace_and_undo_restores_weights() {
         let mut w = world();
         for (ws, start) in [("2", 1), ("1", 3)] {
@@ -3316,7 +3383,12 @@ matches=[{class={equals='Reader tools'}}]
         for paused in [true, false] {
             w.paused = paused;
             w.games.sessions.get_mut(&WindowId(1)).unwrap().presenting = !paused;
-            for command in [Command::FocusNext, Command::FocusPrevious, Command::Balance] {
+            for command in [
+                Command::FocusNext,
+                Command::FocusPrevious,
+                Command::Balance,
+                Command::CycleShare(Axis::Horizontal),
+            ] {
                 let step = reduce(&w, Event::Command(command)).unwrap();
                 assert_eq!(step.plan.focus, None);
                 assert_eq!(step.world.workspaces, w.workspaces);

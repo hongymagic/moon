@@ -3448,6 +3448,7 @@ fn keyboard_targets_window(command: &moon_core::command::Command) -> bool {
         command,
         Command::Move(_)
             | Command::Resize { .. }
+            | Command::CycleShare(_)
             | Command::Pin
             | Command::Unpin
             | Command::TogglePin

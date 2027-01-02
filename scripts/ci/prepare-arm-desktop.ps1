@@ -21,23 +21,21 @@ function Get-RunnerUpdate {
 }
 function Wait-RunnerDesktop {
     $update = Get-RunnerUpdate
-    if (!$update) {
-        Write-Host 'No WSL update prompt detected.'
-        return
-    }
-    # On affected images the prompt recurs about every 90 seconds. Start
-    # the input tests just after a launch. Never interact with the prompt.
+    # The prompt can run for 60 seconds out of every 90. An empty sample
+    # can put its next launch in the middle of a keyboard test. Allow for
+    # the gap, or a full cycle if a prompt is already open.
+    $limit = if ($update) { 100 } else { 35 }
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
-    while ($elapsed.Elapsed.TotalSeconds -lt 100) {
+    while ($elapsed.Elapsed.TotalSeconds -lt $limit) {
         if ($update -and ([DateTime]::UtcNow - $update.CreationDate.ToUniversalTime()).TotalSeconds -lt 8) {
             Start-Sleep -Milliseconds 1500
-            Write-Host "Observed a fresh WSL update before input tests after $($elapsed.ElapsedMilliseconds) ms."
+            Write-Host "Observed a fresh WSL update before input tests after $($elapsed.ElapsedMilliseconds) ms (limit $limit s)."
             return
         }
         Start-Sleep -Milliseconds 500
         $update = Get-RunnerUpdate
     }
-    Write-Host 'No new WSL update prompt appeared. Continuing with the usual foreground checks.'
+    Write-Host "No new WSL update prompt appeared in $limit seconds. Continuing with the usual foreground checks."
 }
 if ($BeforeInput) {
     Wait-RunnerDesktop
