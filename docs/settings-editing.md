@@ -172,6 +172,16 @@ have no live thumbnail. Showing a window on a different workspace leaves
 the app's remembered destination intact. Restore minimized windows before
 using these actions. Games, fullscreen windows and app dialogs are excluded.
 
+To bind one window, open its **Options** after stashing it. Enter a unique
+**Scratchpad name** such as `term`, then select **Set name**. In **Shortcuts**,
+bind `scratchpad toggle term`. Press the shortcut again to hide it. Without
+a name, the usual scratchpad rotation still works.
+
+Names ignore case and accept up to 32 letters A–Z, digits, dashes or underscores.
+Clear the field and select **Clear name** to free a name. Your shortcut stays
+in the configuration, but its assignment ends when you release or close
+the window or restart Moon. You can also use `moon window ID scratchpad-name term`.
+
 Hover over a workspace button to see its layout. Once the preview opens,
 move along the row to compare workspaces. The outline marks the focused
 window. Tiles show app icons or initials and, when space allows, app names.

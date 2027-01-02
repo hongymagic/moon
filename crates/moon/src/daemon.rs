@@ -2168,6 +2168,19 @@ impl Daemon {
                     self.cheatsheet()?;
                     continue;
                 }
+                if let Command::ScratchpadNamed(name) = &command {
+                    self.flush_resizes(&mut pending)?;
+                    self.check_interactive_action()?;
+                    let id = self.world.named_scratchpad(name).map_err(anyhow::Error::msg)?;
+                    let original =
+                        self.journal.windows.get(&id).context("Scratchpad window has closed")?;
+                    self.check_target(&moon_core::protocol::WindowTarget {
+                        id: id.0.to_string(),
+                        process_id: original.process_id.to_string(),
+                        process_birth: original.process_birth.to_string(),
+                    })
+                    .with_context(|| format!("Scratchpad name {name} is unavailable"))?;
+                }
                 if command == Command::Undo {
                     self.flush_resizes(&mut pending)?;
                     self.undo_layout()?;

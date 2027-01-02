@@ -204,6 +204,11 @@ impl Request {
             RequestAction::Window { generation, revision, target, action } => {
                 validate_guard(generation, revision)?;
                 target.numbers()?;
+                if let crate::command::WindowAction::ScratchpadName { name } = action
+                    && !name.is_empty()
+                {
+                    crate::command::scratch_name(name)?;
+                }
                 if let crate::command::WindowAction::MoveToWorkspace { workspace, .. } = action
                     && (workspace.trim().is_empty() || workspace.len() > 4096)
                 {

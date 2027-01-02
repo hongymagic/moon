@@ -27,6 +27,7 @@ pub enum Command {
     ScratchpadShow,
     ScratchpadHide,
     ScratchpadToggle,
+    ScratchpadNamed(String),
     ScratchpadRelease,
     Workspace(String),
     MoveToWorkspace { workspace: String, follow: bool },
@@ -132,6 +133,7 @@ impl FromStr for Command {
             ["scratchpad", "show"] => Ok(Self::ScratchpadShow),
             ["scratchpad", "hide"] => Ok(Self::ScratchpadHide),
             ["scratchpad", "toggle"] => Ok(Self::ScratchpadToggle),
+            ["scratchpad", "toggle", name] => Ok(Self::ScratchpadNamed(scratch_name(name)?)),
             ["scratchpad", "release"] => Ok(Self::ScratchpadRelease),
             ["focus-monitor", d] => Ok(Self::FocusMonitor(direction(d)?)),
             ["move-to-monitor", d] => Ok(Self::MoveToMonitor(direction(d)?)),
@@ -165,9 +167,10 @@ impl Command {
             Self::ToggleFloating | Self::SetFloating | Self::SetTiling => "Change floating state",
             Self::Pin | Self::Unpin | Self::TogglePin => "Change pin",
             Self::ScratchpadStash => "Stash window",
-            Self::ScratchpadShow | Self::ScratchpadHide | Self::ScratchpadToggle => {
-                "Change scratchpad visibility"
-            }
+            Self::ScratchpadShow
+            | Self::ScratchpadHide
+            | Self::ScratchpadToggle
+            | Self::ScratchpadNamed(_) => "Change scratchpad visibility",
             Self::ScratchpadRelease => "Release scratchpad window",
             Self::ToggleFullscreen => "Change fullscreen state",
             Self::MoveToWorkspace { .. } => "Move window to workspace",
@@ -190,11 +193,12 @@ pub enum WindowAction {
     ScratchpadShow,
     ScratchpadHide,
     ScratchpadRelease,
+    ScratchpadName { name: String },
 }
 impl WindowAction {
     pub(crate) fn into_command(self) -> Option<Command> {
         Some(match self {
-            Self::Focus => return None,
+            Self::Focus | Self::ScratchpadName { .. } => return None,
             Self::MoveToWorkspace { workspace, follow } => {
                 Command::MoveToWorkspace { workspace, follow }
             }
@@ -211,6 +215,20 @@ impl WindowAction {
     pub fn layout_label(&self) -> Option<&'static str> {
         self.clone().into_command()?.layout_label()
     }
+}
+
+/// Scratchpad shortcuts take exactly one case-insensitive token.
+pub fn scratch_name(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+
+    if bytes.is_empty() || bytes.len() > 32 {
+        return Err("Use 1 to 32 characters for a scratchpad name".to_string());
+    }
+
+    if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        return Err("Use letters A-Z, digits, dashes or underscores for a scratchpad name".into());
+    }
+    Ok(input.to_ascii_lowercase())
 }
 
 pub(crate) fn workspace_command(name: &str) -> String {
@@ -239,8 +257,17 @@ mod tests {
         ] {
             assert_eq!(input.parse::<Command>().unwrap(), expected);
             assert!(expected.layout_label().is_some());
-            assert!(format!("{input} extra").parse::<Command>().is_err());
+            if input != "scratchpad toggle" {
+                assert!(format!("{input} extra").parse::<Command>().is_err());
+            }
         }
+        assert_eq!("scratchpad toggle Ab_1".parse(), Ok(Command::ScratchpadNamed("ab_1".into())));
+        assert_eq!(scratch_name("a"), Ok("a".to_string()));
+        assert_eq!(scratch_name(&"b".repeat(32)), Ok("b".repeat(32)));
+        for bad in ["", &"a".repeat(33), "a b", "a/b", "é"] {
+            assert!(scratch_name(bad).is_err());
+        }
+        assert!("scratchpad toggle a b".parse::<Command>().is_err());
         assert!("scratchpad".parse::<Command>().is_err());
     }
 
