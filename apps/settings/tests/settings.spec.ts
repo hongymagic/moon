@@ -4822,3 +4822,209 @@ test("Overview shows adjusted sizes and explains a refused split", async ({
   );
   expect(saveCalls(host)).toHaveLength(0);
 });
+test("Jump labels select identical titles in visual order and preserve guarded identities", async ({
+  page,
+}) => {
+  const host = await open(page);
+  for (const w of host.desktop.windows) {
+    w.process = "Arc";
+    w.title = "Browser";
+  }
+  await navigate(page, "Overview");
+  const search = page.getByRole("searchbox", { name: "Find an app or window" });
+  await search.fill("browser");
+  await search.press("Tab");
+  const jump = page.getByRole("button", { name: "Jump", exact: true });
+  await expect(jump).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".window-preview .jump-key")).toHaveText([
+    "A",
+    "B",
+    "C",
+  ]);
+  await expect(page.locator(".window-activate .jump-key")).toHaveText([
+    "A",
+    "B",
+    "C",
+  ]);
+  await expect(
+    page.getByRole("button", { name: "Activate Browser · B" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Arrange Browser · B" }),
+  ).toBeVisible();
+  const badge = page.locator(".window-preview .jump-key").nth(1);
+  const size = await badge.boundingBox();
+  expect(size!.width).toBeGreaterThanOrEqual(26);
+  expect(size!.height).toBeGreaterThanOrEqual(24);
+  await page.screenshot({ path: "../../target/settings-polish/jump.png" });
+  await page.keyboard.press("b");
+  await expect
+    .poll(() =>
+      host.calls
+        .filter((c) => c.method === "window-action")
+        .map((c) => c.params),
+    )
+    .toEqual([
+      {
+        generation: host.desktop.generation,
+        revision: host.desktop.revision,
+        target: {
+          id: host.desktop.windows[1]!.id,
+          process_id: "4000",
+          process_birth: "134391583249052813",
+        },
+        action: { type: "focus" },
+      },
+    ]);
+});
+
+test("Two-letter Jump stays stable, cancels without losing focus and ignores a changed desktop", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const base = host.desktop.windows[0]!;
+  host.desktop.windows = Array.from({ length: 27 }, (_, i) => ({
+    ...base,
+    id: String(900 + i),
+    title: `Editor ${i}`,
+  }));
+  await navigate(page, "Overview");
+  const search = page.getByRole("searchbox", { name: "Find an app or window" });
+  await search.fill("editor");
+  const jump = page.getByRole("button", { name: "Jump", exact: true });
+  await jump.press("Enter");
+  const keys = page.locator(".window-activate .jump-key");
+  await expect(keys).toHaveCount(27);
+  const original = await keys.allTextContents();
+  expect(new Set(original).size).toBe(27);
+  expect(original.every((label) => label.length === 2)).toBe(true);
+  await page.keyboard.press("b");
+  await expect(keys).toHaveText(original);
+  await page.keyboard.press("Escape");
+  await expect(keys).toHaveCount(0);
+  await expect(jump).toBeFocused();
+  await expect(search).toHaveValue("editor");
+  await search.press("End");
+  await page.keyboard.press("x");
+  await expect(search).toHaveValue("editorx");
+  await search.fill("editor");
+  await jump.press("Enter");
+  await page.keyboard.press("b");
+  await page.keyboard.press("a");
+  const calls = () => host.calls.filter((c) => c.method === "window-action");
+  await expect.poll(() => calls().length).toBe(1);
+  expect(calls()[0]!.params.target).toMatchObject({ id: "926" });
+  await jump.press("Enter");
+  await page.keyboard.press("b");
+  host.desktop.windows.pop();
+  host.desktop.revision = "400";
+  await page.evaluate(() =>
+    (window as unknown as { moonActivated: () => void }).moonActivated(),
+  );
+  await expect(keys).toHaveCount(0);
+  await expect(jump).toBeFocused();
+  await page.keyboard.press("a");
+  expect(calls()).toHaveLength(1);
+  await jump.press("Enter");
+  await expect(keys).toHaveCount(26);
+  await expect(keys.first()).toHaveText("A");
+});
+test("Jump chooses a destination only for preview and Escape keeps the dialog open", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Overview" });
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  await page.getByText("Swap or split tiles", { exact: true }).click();
+  const jump = page.getByRole("button", { name: "Jump to destination" });
+  await jump.press("Enter");
+  await expect(page.locator(".jump-destinations li .jump-key")).toHaveText([
+    "A",
+    "B",
+  ]);
+  await page.keyboard.press("Escape");
+  await expect(jump).toBeFocused();
+  await jump.press("Enter");
+  await page.keyboard.press("b");
+  await expect(page.getByLabel("Destination tile")).toHaveValue(
+    host.desktop.windows[2]!.id,
+  );
+  await expect(page.getByRole("status")).toContainText("Second project");
+  expect(drops(host, false)).toHaveLength(0);
+  await page.getByRole("button", { name: "Apply layout" }).click();
+  await expect.poll(() => drops(host, false).length).toBe(1);
+  expect(drops(host, false)[0]?.params.target).toMatchObject({
+    id: host.desktop.windows[2]!.id,
+  });
+});
+
+test("Jump distinguishes matching destinations by position and discards a stale placement", async ({
+  page,
+}) => {
+  const host = await open(page);
+  for (const item of host.desktop.windows.slice(0, 2)) item.title = "Browser";
+  await navigate(page, "Overview");
+  await page
+    .getByRole("button", { name: "Options for Second project" })
+    .click();
+  await page.getByText("Swap or split tiles", { exact: true }).click();
+  const jump = page.getByRole("button", { name: "Jump to destination" });
+  await jump.press("Enter");
+  const tiles = page.locator(".jump-destinations .window-preview");
+  await expect(tiles).toHaveText(["A", "B"]);
+  expect((await tiles.nth(0).boundingBox())!.x).toBeLessThan(
+    (await tiles.nth(1).boundingBox())!.x,
+  );
+  await page.keyboard.press("b");
+  await expect(page.getByLabel("Destination tile")).toHaveValue(
+    host.desktop.windows[1]!.id,
+  );
+  await jump.press("Enter");
+  host.desktop.windows.splice(1, 1);
+  host.desktop.revision = "500";
+  await page.evaluate(() =>
+    (window as unknown as { moonActivated: () => void }).moonActivated(),
+  );
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Options for Second project" }),
+  ).toBeFocused();
+  expect(drops(host, false)).toHaveLength(0);
+});
+
+for (const opener of ["Options for Project notes", "Arrange Project notes"]) {
+  test(`Jump returns to ${opener} after refresh and rejects a reused handle`, async ({
+    page,
+  }) => {
+    const host = await open(page, {}, { startPage: "Overview" });
+    const start = page.getByRole("button", { name: opener, exact: true });
+    const reads = () => host.calls.filter((c) => c.method === "desktop").length;
+    for (const replaced of [false, true]) {
+      await start.press("Enter");
+      const dialog = page.getByRole("dialog");
+      await dialog.getByText("Swap or split tiles", { exact: true }).click();
+      const jump = dialog.getByRole("button", { name: "Jump to destination" });
+      await jump.press("Enter");
+      const before = reads();
+      if (replaced) {
+        if (opener.startsWith("Options")) host.desktop.revision = "519";
+        host.desktop.windows[0]!.process_birth = "134391583249052815";
+      }
+      await page.evaluate(() =>
+        (window as unknown as { moonActivated(): void }).moonActivated(),
+      );
+      await expect.poll(reads).toBeGreaterThan(before);
+      if (replaced) {
+        await expect(dialog).toHaveCount(0);
+        await expect(page.getByLabel("Find an app or window")).toBeFocused();
+      } else {
+        await expect(page.locator(".window-options").first()).toBeEnabled();
+        await page.keyboard.press("Escape");
+        await expect(jump).toBeFocused();
+        await page.keyboard.press("Escape");
+        await expect(start).toBeFocused();
+      }
+    }
+    expect(drops(host, false)).toHaveLength(0);
+  });
+}
