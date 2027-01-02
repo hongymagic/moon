@@ -13,6 +13,7 @@ const FRAME: Duration = Duration::from_millis(16);
 
 pub struct Shortcut {
     pub chord: KeyChord,
+    pub repeated: bool,
     pub commands: Arc<[String]>,
     pub received: Instant,
     pub desktop_generation: u64,
@@ -96,6 +97,7 @@ mod tests {
     }
     fn shortcut(name: &str, received: Instant) -> Shortcut {
         Shortcut {
+            repeated: false,
             chord: moon_core::config::parse_chord(&format!("alt+{name}")).unwrap(),
             commands: vec![format!("workspace {name}")].into(),
             received,
@@ -166,6 +168,7 @@ mod tests {
             let received = start + Duration::from_micros(n * 100);
             let mut key = shortcut(if n % 2 == 0 { "1" } else { "2" }, received);
             key.foreground = Some(WindowId(n));
+            key.repeated = n == 128;
             key.desktop_generation = 7;
             queue.submit(key);
             assert!(queue.take_due(received).is_none());
@@ -175,6 +178,7 @@ mod tests {
         assert_eq!(latest.chord, moon_core::config::parse_chord("alt+1").unwrap());
         assert_eq!(latest.received, start + Duration::from_micros(12800));
         assert_eq!(latest.foreground, Some(WindowId(128)));
+        assert!(latest.repeated);
         assert_eq!(latest.desktop_generation, 7);
         apply(&mut world, latest);
         assert_eq!(world.revision, leading_revision + 1);

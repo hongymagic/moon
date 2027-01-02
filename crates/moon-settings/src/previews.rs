@@ -16,16 +16,6 @@ use windows::{
     core::BOOL,
 };
 
-fn target(value: &Value) -> Option<Target> {
-    let target: Target = serde_json::from_value(json!({
-        "id":value.get("id")?, "process_id":value.get("process_id")?,
-        "process_birth":value.get("process_birth")?
-    }))
-    .ok()?;
-    target.numbers()?;
-    Some(target)
-}
-
 fn window(target: &Target) -> Option<HWND> {
     let (id, pid, birth) = target.numbers()?;
     let id = WindowId(id);
@@ -63,8 +53,12 @@ impl Previews {
     pub fn accept_catalog(&mut self, catalog: &Value) {
         self.generation = catalog["generation"].as_str().unwrap_or_default().into();
         self.revision = catalog["revision"].as_str().unwrap_or_default().into();
-        self.allowed =
-            catalog["windows"].as_array().into_iter().flatten().filter_map(target).collect();
+        self.allowed = catalog["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Target::from_catalog)
+            .collect();
         self.thumbnails.retain(|target, _| self.allowed.contains(target));
         if self.generation.is_empty() || self.revision.is_empty() {
             self.clear();
@@ -280,7 +274,7 @@ pub fn add_icons(catalog: &mut Value) {
         if started.elapsed() > Duration::from_millis(1200) {
             break;
         }
-        let Some(target) = target(entry) else {
+        let Some(target) = Target::from_catalog(entry) else {
             continue;
         };
         let key = (target.process_id.clone(), target.process_birth.clone());
