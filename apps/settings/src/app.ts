@@ -1,4 +1,4 @@
-export {};
+import { nextTabIndex } from "./tabs";
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Obj = { [key: string]: Json };
 type Path = (string | number)[];
@@ -1414,6 +1414,8 @@ type DesktopWindow = {
     fullscreen: boolean;
     suspended: boolean;
     can_drop?: boolean;
+    can_group?: boolean;
+    tab?: { active: string; index: number };
     pinned?: boolean;
     scratchpad?: boolean;
     scratchpad_shown?: boolean;
@@ -1469,10 +1471,12 @@ type WindowTool =
   | "scratchpad-stash"
   | "scratchpad-show"
   | "scratchpad-hide"
-  | "scratchpad-release";
+  | "scratchpad-release"
+  | "remove-from-group";
 type WindowAction =
   | TileDrop
-  | { type: "focus" | "float" | "tile" | WindowTool }
+  | { type: "group-with"; target: ReturnType<typeof windowTarget> }
+  | { type: "focus" | "float" | "tile" | "select-tab" | WindowTool }
   | { type: "move-to-workspace"; workspace: string; follow: boolean };
 const windowTarget = (window: DesktopWindow) => ({
   id: window.id,
@@ -1503,10 +1507,15 @@ function canDrop(window: DesktopWindow): boolean {
     !scratchpad
   );
 }
+function inactiveTab({ id, state }: DesktopWindow): boolean {
+  return !!state.tab && state.tab.active !== id;
+}
 function hiddenScratchpad({ state }: DesktopWindow): boolean {
   return !!state.scratchpad && !state.scratchpad_shown;
 }
-function describeWindow({ state }: DesktopWindow): string {
+function describeWindow({ state, id }: DesktopWindow): string {
+  if (state.tab)
+    return state.tab.active === id ? "Selected tab" : "Inactive tab";
   if (state.pinned) return "Pinned";
   if (state.scratchpad)
     return state.scratchpad_shown
@@ -1998,6 +2007,12 @@ function describeWindowAction(
       return `Showing ${window.process} from the scratchpad.`;
     case "scratchpad-hide":
       return `Hid ${window.process} in the scratchpad.`;
+    case "select-tab":
+      return `Selected ${window.title || window.process}.`;
+    case "group-with":
+      return `Grouped ${window.process} with another window.`;
+    case "remove-from-group":
+      return `Removed ${window.process} from the group.`;
     case "scratchpad-release":
       return `Tiled ${window.process} on the active workspace.`;
   }
@@ -2040,7 +2055,16 @@ async function actOnWindow(
     desktopBusy = false;
     if (!dismissed) {
       await refreshDesktop();
-      if (succeeded && action.type !== "focus") focusDesktopWindow(window.id);
+      if (action.type === "select-tab" || action.type === "group-with") {
+        const tab = document.getElementById(`window-tab-${window.id}`);
+        if (tab && succeeded) tab.focus();
+        else if (action.type === "select-tab" && window.state.tab)
+          document
+            .getElementById(`window-tab-${window.state.tab.active}`)
+            ?.focus();
+        else focusDesktopWindow(window.id);
+      } else if (succeeded && action.type !== "focus")
+        focusDesktopWindow(window.id);
     }
   }
 }
@@ -2115,6 +2139,44 @@ function appIcon(window: DesktopWindow): HTMLElement {
   fallback.setAttribute("aria-hidden", "true");
   return fallback;
 }
+function tabList(
+  snapshot: Desktop,
+  members: DesktopWindow[],
+  selected: DesktopWindow,
+  disabled: boolean,
+): HTMLElement {
+  const tablist = el("div", "window-tabs");
+  tablist.setAttribute("role", "tablist");
+  tablist.setAttribute(
+    "aria-label",
+    `Window tabs on workspace ${selected.workspace}, ${members.map((member) => member.process).join(", ")}`,
+  );
+  const select = (member: DesktopWindow) => {
+    if (member.id !== selected.id && !disabled)
+      return actOnWindow(snapshot, member, { type: "select-tab" });
+  };
+  for (const [index, member] of members.entries()) {
+    const label = member.title || member.process;
+    const tab = button(label, () => select(member), "window-tab");
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(member.id === selected.id));
+    tab.tabIndex = member.id === selected.id ? 0 : -1;
+    tab.id = `window-tab-${member.id}`;
+    tab.setAttribute("aria-controls", `window-panel-${members[0].id}`);
+    tab.title = label;
+    tab.disabled = disabled;
+    tab.addEventListener("keydown", (event) => {
+      if (disabled || event.ctrlKey || event.altKey || event.metaKey) return;
+      const next = nextTabIndex(event.key, index, members.length);
+      if (next === undefined) return;
+      event.preventDefault();
+      void select(members[next]);
+    });
+    tablist.append(tab);
+  }
+  return tablist;
+}
+
 function paintDesktop(): void {
   if (!desktopPanel?.isConnected) return;
   finishWindowDrag();
@@ -2264,7 +2326,9 @@ function paintDesktop(): void {
       ),
     );
     card.append(heading);
-    const previews = members.filter((item) => !hiddenScratchpad(item));
+    const previews = members.filter(
+      (item) => !hiddenScratchpad(item) && !inactiveTab(item),
+    );
     if (previews.length) {
       const canvas = el("div", "workspace-canvas");
       canvas.setAttribute(
@@ -2294,8 +2358,34 @@ function paintDesktop(): void {
       card.append(canvas);
     }
     const list = el("ul", "workspace-windows");
-    for (const window of members) {
-      const row = el("li", "desktop-window");
+    // Keep filtered results individually searchable, including inactive tabs.
+    const groups = new Map<string, DesktopWindow[]>();
+    if (!desktopFilter.trim()) {
+      for (const member of members) {
+        const tab = member.state.tab;
+        if (!tab) continue;
+        const group = groups.get(tab.active) ?? [];
+        group.push(member);
+        groups.set(tab.active, group);
+      }
+      for (const [id, group] of groups) {
+        if (group.length < 2 || !group.some((item) => item.id === id))
+          groups.delete(id);
+        else group.sort((a, b) => a.state.tab!.index - b.state.tab!.index);
+      }
+    }
+    for (const member of members) {
+      const tabs = member.state.tab && groups.get(member.state.tab.active);
+      if (tabs && member !== tabs[0]) continue;
+      const window = tabs?.find((item) => !inactiveTab(item)) ?? member;
+      const item = el("li", tabs ? "window-tab-group" : "desktop-window");
+      const row = tabs ? el("div", "desktop-window") : item;
+      if (tabs) {
+        row.id = `window-panel-${tabs[0].id}`;
+        row.setAttribute("role", "tabpanel");
+        row.setAttribute("aria-labelledby", `window-tab-${window.id}`);
+        item.append(tabList(snapshot, tabs, window, disabled), row);
+      }
       row.dataset.windowId = window.id;
       const hidden = hiddenScratchpad(window);
       const activate = button(
@@ -2323,7 +2413,7 @@ function paintDesktop(): void {
         el(
           "span",
           "note",
-          `${window.process}${window.state.floating || window.state.pinned || window.state.scratchpad ? " · " + describeWindow(window) : ""}${window.state.fullscreen ? " · Fullscreen" : ""}${window.state.suspended ? " · Unavailable" : ""}`,
+          `${window.process}${window.state.floating || window.state.pinned || window.state.scratchpad || (window.state.tab && !tabs) ? " · " + describeWindow(window) : ""}${window.state.fullscreen ? " · Fullscreen" : ""}${window.state.suspended ? " · Unavailable" : ""}`,
         ),
       );
       activate.append(copy);
@@ -2338,11 +2428,15 @@ function paintDesktop(): void {
       );
       details.disabled = desktopBusy;
       row.append(
-        windowDragHandle(snapshot, window, disabled || hidden),
+        windowDragHandle(
+          snapshot,
+          window,
+          disabled || hidden || inactiveTab(window),
+        ),
         activate,
         details,
       );
-      list.append(row);
+      list.append(item);
     }
     if (!members.length)
       list.append(el("li", "empty", "Drop a window here to move it."));
@@ -2649,7 +2743,45 @@ function windowDetails(window: DesktopWindow): void {
     const controls = el("div", "actions");
     controls.append(choices, move);
     if (!window.state.scratchpad) controls.append(toggle);
-    if (!hiddenScratchpad(window)) dialog.append(controls);
+    if (!hiddenScratchpad(window) && !inactiveTab(window))
+      dialog.append(controls);
+    if (window.state.can_group && !window.state.tab) {
+      const destinations = snapshot.windows.filter(
+        (other) =>
+          other.workspace === window.workspace &&
+          other.id !== window.id &&
+          other.state.can_group &&
+          canDrop(other),
+      );
+      if (destinations.length) {
+        const picker = el("select");
+        picker.setAttribute("aria-label", "Window to group with");
+        picker.append(el("option", "", "Choose a window"));
+        picker.options[0].value = "";
+        for (const other of destinations) {
+          const option = el("option", "", other.title || other.process);
+          option.value = other.id;
+          picker.append(option);
+        }
+        const group = button("Group with…", () => {
+          const target = destinations.find((item) => item.id === picker.value);
+          if (!target) return;
+          close();
+          return actOnWindow(snapshot, window, {
+            type: "group-with",
+            target: windowTarget(target),
+          });
+        });
+        picker.disabled = move.disabled;
+        group.disabled = true;
+        picker.addEventListener("change", () => {
+          group.disabled = move.disabled || !picker.value;
+        });
+        const grouping = el("div", "actions window-grouping");
+        grouping.append(picker, group);
+        dialog.append(grouping);
+      }
+    }
     const { pinned, scratchpad, scratchpad_shown, can_pin, can_stash } =
       window.state;
     if (pinned || scratchpad_shown)
@@ -2681,6 +2813,13 @@ function windowDetails(window: DesktopWindow): void {
       group.append(hint, run);
       tools.append(group);
     };
+    if (window.state.tab)
+      addTool(
+        "Remove from group",
+        "Give this window its own tile next to the group.",
+        "remove-from-group",
+        true,
+      );
     if (pinned)
       addTool(
         "Unpin window",
@@ -2710,14 +2849,14 @@ function windowDetails(window: DesktopWindow): void {
         !!can_stash,
       );
     } else {
-      if (can_pin)
+      if (can_pin && !inactiveTab(window))
         addTool(
           "Pin window",
           "Keep this window visible across workspaces on its monitor.",
           "pin",
           true,
         );
-      if (can_stash)
+      if (can_stash && !inactiveTab(window))
         addTool(
           "Send to scratchpad",
           "Hide this window until you summon it from Overview or a shortcut.",

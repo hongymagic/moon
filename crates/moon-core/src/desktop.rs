@@ -66,8 +66,16 @@ pub struct CatalogWindow {
     pub rules: Vec<RuleExplanation>,
 }
 #[derive(Debug, Serialize)]
+pub struct TabStatus {
+    pub active: String,
+    pub index: usize,
+}
+#[derive(Debug, Serialize)]
 pub struct WindowStatus {
     pub can_drop: bool,
+    pub can_group: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<TabStatus>,
     pub can_pin: bool,
     pub can_stash: bool,
     pub pinned: bool,
@@ -266,6 +274,11 @@ pub fn catalog(
             rect,
             state: WindowStatus {
                 can_drop: !session_suspended && world.can_drop(id),
+                can_group: !session_suspended && world.can_group(id),
+                tab: world.tab_for(id).map(|group| TabStatus {
+                    active: group.active.0.to_string(),
+                    index: group.members.iter().position(|&m| m == id).unwrap(),
+                }),
                 can_pin: !session_suspended && world.can_pin(id),
                 can_stash: !session_suspended && world.can_stash(id),
                 pinned: window.pinned,
@@ -329,6 +342,7 @@ impl From<&WindowState> for WindowLayout {
 #[derive(Clone, Debug, PartialEq)]
 struct Layout {
     workspaces: Vec<Workspace>,
+    tab_groups: Vec<crate::world::TabGroup>,
     windows: BTreeMap<WindowId, WindowLayout>,
     active: BTreeMap<MonitorId, WorkspaceId>,
     focused: Option<WindowId>,
@@ -339,6 +353,7 @@ impl Layout {
     /// focus or the active workspace must not replace an existing checkpoint.
     fn changed(before: &World, after: &World) -> bool {
         before.workspaces.iter().map(|ws| &ws.tree).ne(after.workspaces.iter().map(|ws| &ws.tree))
+            || before.tab_groups != after.tab_groups
             || before.windows.len() != after.windows.len()
             || before.windows.iter().any(|(id, window)| {
                 after
@@ -352,6 +367,7 @@ impl Layout {
     fn capture(world: &World) -> Self {
         Self {
             workspaces: world.workspaces.clone(),
+            tab_groups: world.tab_groups.clone(),
             windows: world.windows.iter().map(|(&id, w)| (id, w.into())).collect(),
             active: world.active.clone(),
             focused: world.focused,
@@ -482,6 +498,7 @@ impl LayoutUndo {
         let mut next = world.clone();
         next.revision = next.revision.saturating_add(1);
         next.workspaces = checkpoint.layout.workspaces.clone();
+        next.tab_groups = checkpoint.layout.tab_groups.clone();
         next.active = checkpoint.layout.active.clone();
         next.focused = checkpoint.layout.focused;
         next.active_monitor = checkpoint.layout.active_monitor;

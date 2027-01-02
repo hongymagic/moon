@@ -320,8 +320,30 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
     let (id, action) = words
         .split_first()
         .context("Use moon window ID ACTION. See moon help for supported actions")?;
+    let field = |object: &serde_json::Value, key: &str| -> Result<String> {
+        Ok(object[key]
+            .as_str()
+            .with_context(|| format!("Desktop catalog is missing {key}"))?
+            .into())
+    };
+    let identify = |id: &str| -> Result<WindowTarget> {
+        let target = catalog["windows"]
+            .as_array()
+            .and_then(|windows| windows.iter().find(|window| window["id"].as_str() == Some(id)))
+            .context("Window is absent from the current desktop catalog")?;
+        Ok(WindowTarget {
+            id: field(target, "id")?,
+            process_id: field(target, "process_id")?,
+            process_birth: field(target, "process_birth")?,
+        })
+    };
     let action = match action {
         [action] if action == "focus" => WindowAction::Focus,
+        [action] if action == "select-tab" => WindowAction::SelectTab,
+        [action] if action == "remove-from-group" => WindowAction::RemoveFromGroup,
+        [action, other] if action == "group-with" => {
+            WindowAction::GroupWith { target: identify(other)? }
+        }
         [action] if action == "float" => WindowAction::Float,
         [action] if action == "tile" => WindowAction::Tile,
         [action] if action == "pin" => WindowAction::Pin,
@@ -340,27 +362,13 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
         }
         _ => bail!("Unknown window action. See moon help"),
     };
-    let target = catalog["windows"]
-        .as_array()
-        .and_then(|windows| windows.iter().find(|window| window["id"].as_str() == Some(id)))
-        .context("Window is absent from the current desktop catalog")?;
-    let field = |object: &serde_json::Value, key: &str| -> Result<String> {
-        Ok(object[key]
-            .as_str()
-            .with_context(|| format!("Desktop catalog is missing {key}"))?
-            .into())
-    };
     let request = Request {
         version: 1,
         id: serde_json::json!(1),
         action: RequestAction::Window {
             generation: field(catalog, "generation")?,
             revision: field(catalog, "revision")?,
-            target: WindowTarget {
-                id: field(target, "id")?,
-                process_id: field(target, "process_id")?,
-                process_birth: field(target, "process_birth")?,
-            },
+            target: identify(id)?,
             action,
         },
     };
@@ -381,6 +389,7 @@ moon settings                Open Moon Settings\n\
 moon overview                Search and arrange managed windows\n\
 moon undo                    Undo the last deliberate layout change\n\
 moon window ID focus|float|tile|move-to-workspace NAME [--follow]\n\
+moon window ID group-with OTHER_ID|select-tab|remove-from-group\n\
 moon window ID pin|unpin|scratchpad-stash|scratchpad-show|scratchpad-hide|scratchpad-release\n\
 moon pin|unpin|toggle-pin     Keep a float visible across workspaces on its monitor\n\
 moon scratchpad stash|show|hide|release|toggle\n\
@@ -506,10 +515,20 @@ mod tests {
             "scratchpad-show",
             "scratchpad-hide",
             "scratchpad-release",
+            "select-tab",
+            "remove-from-group",
         ] {
             let request = window_request(&["42", action].map(str::to_owned), &catalog).unwrap();
             assert_eq!(request["action"], serde_json::json!({"type":action}));
         }
+        let mut pair = catalog.clone();
+        pair["windows"].as_array_mut().unwrap().push(
+            serde_json::json!({"id":"45","process_id":"14","process_birth":"134391580679147118"}),
+        );
+        let group = window_request(&["42", "group-with", "45"].map(str::to_owned), &pair).unwrap();
+        assert_eq!(group["action"]["target"], pair["windows"][1]);
+        assert!(window_request(&["42", "group-with", "42"].map(str::to_owned), &pair).is_err());
+        assert!(window_request(&["42", "group-with", "45"].map(str::to_owned), &catalog).is_err());
         assert!(window_request(&["43", "focus"].map(str::to_owned), &catalog).is_err());
         assert!(window_request(&["42", "exec", "example"].map(str::to_owned), &catalog).is_err());
     }

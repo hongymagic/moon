@@ -1613,6 +1613,17 @@ pub fn set_hidden_if(id: WindowId, hidden: bool, current: impl Fn() -> bool) -> 
     fallback_visibility_if(id, hidden, current)
 }
 
+/// Keep a tab in the native task switcher. A shell cloak would make some
+/// applications unavailable to Alt+Tab. Use the existing off-screen fallback
+/// and release any workspace cloak only after posting the guarded move.
+pub fn park_tab_if(id: WindowId, current: impl Fn() -> bool) -> Result<HideMethod> {
+    fallback_visibility_if(id, true, &current)?;
+    if current() && cloaked(id)? != 0 {
+        set_hidden_if(id, false, current)?;
+    }
+    Ok(HideMethod::Parked)
+}
+
 pub fn fallback_visibility(id: WindowId, hidden: bool) -> Result<HideMethod> {
     fallback_visibility_if(id, hidden, || true)
 }

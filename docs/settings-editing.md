@@ -157,6 +157,36 @@ Moon skips drags that resize the window, lose foreground or cannot be confirmed
 as a pointer move. Native dragging requires Moon's desktop surfaces and defaults
 to off.
 
+### Window tabs
+
+In **Overview**, open **Options** for the first window, choose another
+tile on the same workspace and select **Group with…**. The first window
+becomes the selected tab in that tile. To add another window, start from
+its own **Options** and choose the selected member as the destination.
+Wait for pending launches to finish and restore minimized windows first.
+
+Click a tab or focus the tab strip and press **Left**, **Right**, **Home**
+or **End**. The selection changes in place. **Alt + Tab** still uses the
+Windows switcher. Inactive members on the visible workspace stay open off
+screen, with their original placements in Moon's recovery journal. Search
+by title or app to open a particular member directly.
+
+**Remove from group** creates a neighboring tile. Closing or minimizing the
+selected window selects the next member. A restored minimized window gets
+its own tile. A single remaining member becomes an ordinary tile. Swapping
+or splitting the selected tile moves the group together. Moving a single
+window to another workspace, floating it or pinning it separates it from
+the group. **Undo layout** reverses grouping even after a tab change.
+
+Use `moon query desktop` for IDs. Run `moon window ID group-with OTHER_ID`,
+`moon window ID select-tab` or `moon window ID remove-from-group`. Moon
+checks the desktop revision and both window identities before grouping.
+
+Workspace launch layouts remember a complete group of uniquely matched,
+configured apps and the selected slot. They store positions in the launch
+list, so reopening the apps with different window IDs works. Older layouts
+load as individual tiles.
+
 ### Pins and the scratchpad
 
 In Overview, use a window's **Options** to pin, unpin, stash, show, hide or

@@ -689,7 +689,7 @@ try {
         if ($MixedDpiOnly) {
             Record-Pass 'exit restores all four original frames, DPI and visibility and clears the journal'
         } else {
-            Record-Pass 'workspace tools restore the pinned, stashed and tiled helpers on exit'
+            Record-Pass 'workspace tools restore the pinned, stashed and grouped helpers on exit'
         }
         return
     }
@@ -865,6 +865,17 @@ try {
     $null = Invoke-Moon workspace 1
     Assert-Placements
     Record-Pass 'window close reflows survivors'
+    $peers = @(Invoke-Moon query windows | Where-Object visible)
+    if ($peers.Count -ne 3) { throw 'Expected three survivors before the recovery test.' }
+    $first = [long]$peers[0].id
+    $second = [long]$peers[1].id
+    Assert-HelperIdentity $first
+    Assert-HelperIdentity $second
+    $null = Invoke-Moon window $first group-with $second
+    Assert-Placements
+    if ((Invoke-Moon query world).tab_groups[0].active -ne $first -or [MoonIntegrationNative]::Frame($second).Left -gt -30000) {
+        throw 'Recovery test did not start with a parked tab.'
+    }
 
     $null = Invoke-Moon workspace 2
     Assert-Placements
@@ -887,11 +898,13 @@ try {
     $backgroundResume = Invoke-Moon -TimeoutSeconds 20 start --background --resume --only testwin --no-hook --config $configFile
     $ownedDaemon = [int]$backgroundResume.process_id
     if ((State-Signature) -ne $beforeKill) { throw 'Background resume discarded the saved workspace layout' }
+    $resumed = (Invoke-Moon query world).tab_groups[0]
+    if ($resumed.active -ne $first -or $resumed.members -notcontains $second) { throw 'The original tab group did not survive resume.' }
     Assert-Placements
     $null = Invoke-Moon exit
     Wait-Until -Description 'background resumed daemon restores on exit' -Condition { Test-OriginalsRestored }
     $ownedDaemon = $null
-    Record-Pass 'background resume adopts saved state and restores on exit'
+    Record-Pass 'background resume preserves grouped windows and exit restores every surviving frame'
 
     # Recreate a recoverable interrupted restart, then make IPC startup fail.
     # Every HWND in this journal belongs to our still-running helper process.

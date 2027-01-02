@@ -385,6 +385,23 @@ fn present(
             {
                 bail!("workspace window {id} moved before it could be revealed");
             }
+            if t.placement.parked_tab {
+                platform::park_tab_if(id, || current() && t.owned())?;
+                if !wait_until(current, SETTLE, || {
+                    !t.owned()
+                        || (platform::visible_uncloaked(id)
+                            && platform::window_rect(id).is_ok_and(|r| {
+                                r.x.abs_diff(-32000) <= 1 && r.y.abs_diff(-32000) <= 1
+                            }))
+                }) && current()
+                {
+                    bail!("tab {id} did not leave the visible desktop");
+                }
+                if current() && t.eligible()? {
+                    confirmed.push(id);
+                }
+                continue;
+            }
             // Reassert the latest state even if a superseded request is still
             // reaching DWM. Requests for each HWND use the same serial worker.
             let _ = shell.request_if(id, hidden, || current() && t.owned());
@@ -453,6 +470,7 @@ mod tests {
                 id: WindowId(id),
                 rect: Rect::new(0, 0, 10, 10),
                 visible: true,
+                parked_tab: false,
                 floating: false,
                 fullscreen: false,
             },

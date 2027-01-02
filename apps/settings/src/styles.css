@@ -1509,6 +1509,43 @@ button.window-preview:active:not(:disabled) {
   font-size: 13px;
   font-weight: 600;
 }
+.window-grouping select {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 14rem;
+}
+.window-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 9px 10px 3px;
+  border-top: 1px solid var(--line);
+}
+.window-tab {
+  flex: 1 1 7rem;
+  min-width: 0;
+  min-height: 36px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 6px 10px;
+}
+.window-tab[aria-selected="true"] {
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  box-shadow: inset 0 -2px currentColor;
+}
+.window-tab-group .desktop-window {
+  border-top: 0;
+}
+@media (forced-colors: active) {
+  .window-tab[aria-selected="true"] {
+    border: 2px solid Highlight;
+    text-decoration: underline;
+  }
+}
 .workspace-windows {
   list-style: none;
   padding: 0;

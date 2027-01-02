@@ -181,6 +181,9 @@ impl Command {
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum WindowAction {
     Focus,
+    GroupWith { target: crate::protocol::WindowTarget },
+    RemoveFromGroup,
+    SelectTab,
     MoveToWorkspace { workspace: String, follow: bool },
     Float,
     Tile,
@@ -194,7 +197,9 @@ pub enum WindowAction {
 impl WindowAction {
     pub(crate) fn into_command(self) -> Option<Command> {
         Some(match self {
-            Self::Focus => return None,
+            Self::Focus | Self::GroupWith { .. } | Self::RemoveFromGroup | Self::SelectTab => {
+                return None;
+            }
             Self::MoveToWorkspace { workspace, follow } => {
                 Command::MoveToWorkspace { workspace, follow }
             }
@@ -209,7 +214,11 @@ impl WindowAction {
         })
     }
     pub fn layout_label(&self) -> Option<&'static str> {
-        self.clone().into_command()?.layout_label()
+        match self {
+            Self::GroupWith { .. } => Some("Group windows"),
+            Self::RemoveFromGroup => Some("Remove from group"),
+            _ => self.clone().into_command()?.layout_label(),
+        }
     }
 }
 
