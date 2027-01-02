@@ -134,6 +134,28 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
+### Remember a placement
+
+Arrange the terminal beside an editor and select **Options → Remember this
+placement** on the terminal. Moon saves its side and share of that split. For
+a floating window, Moon saves its visible size in pixels and centers it within
+the work area when it reopens. Choose **Update placement** after rearranging
+or **Forget placement** to remove the preference. Neither changes the current
+layout or the app's workspace history.
+
+The saved split needs a neighboring tile on the same workspace. Use a single
+window of each app. If either app is ambiguous or the neighbor is unavailable
+when the app opens, Moon uses ordinary placement. A workspace assignment
+rule chooses the workspace first. The saved split applies only if the neighbor
+is there. Other rule commands and Apps on switch reservations take priority.
+Resume Moon before saving. Protected windows, dialogs, pinned windows and
+scratchpad windows cannot supply a new placement.
+
+The file beside your config ending in `.placements-v1.json` stores app names
+and split details or floating dimensions. It omits titles, paths and command
+lines. The CLI actions are `moon window ID remember-placement` and
+`moon window ID forget-placement`.
+
 ### Swap and split
 
 Drag a tile or its row handle over another tile. Drop in the center to exchange

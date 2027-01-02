@@ -170,8 +170,9 @@ impl Request {
                 .ok_or("Window action must be an object")?;
             let fields: &[&str] = match action.get("type").and_then(|t| t.as_str()) {
                 Some(
-                    "focus" | "float" | "tile" | "pin" | "unpin" | "scratchpad-stash"
-                    | "scratchpad-show" | "scratchpad-hide" | "scratchpad-release",
+                    "focus" | "remember-placement" | "forget-placement" | "float" | "tile" | "pin"
+                    | "unpin" | "scratchpad-stash" | "scratchpad-show" | "scratchpad-hide"
+                    | "scratchpad-release",
                 ) => &["type"],
                 Some("move-to-workspace") => &["type", "workspace", "follow"],
                 _ => {

@@ -424,6 +424,13 @@ fn run_session(
         WorkspaceHistory::open(config_path(&options).with_extension("app-workspaces-v1.json"));
     world.app_workspaces = history.saved.clone();
     world.saved_layouts = history.layouts.clone();
+    world.saved_placements =
+        journal::placements::read(&config_path(&options).with_extension("placements-v1.json"))
+            .unwrap_or_else(|error| {
+                eprintln!("moon: read app placements: {error:#}");
+                Default::default()
+            })
+            .into();
     let mut gaming = crate::gaming::Tracker::default();
     gaming.resume(&world.games, record.game_overrides.clone());
     let foreground = platform::foreground();
@@ -1028,6 +1035,20 @@ impl Daemon {
         let mut effects = Plan::default();
         let mut changed = false;
         let kind = if startup { "adopt" } else { "discover" };
+        // Count the full batch before the first admission, including a second
+        // candidate later in z-order. Do no extra OS work without preferences.
+        let eligible = next.batch_placements(windows.iter().filter_map(|&id| {
+            if next.windows.contains_key(&id)
+                || !platform::is_manageable(id)
+                || platform::application_dialog(id)
+            {
+                return None;
+            }
+            let info = platform::window_info(id).ok()?;
+            (self.exclusion(&next, &info, foreground).is_none()
+                && next.ignoring_rule(&info).is_none())
+            .then_some(info.process)
+        }));
         for id in windows {
             if next.windows.contains_key(&id) {
                 // A resumed journal can contain a popup tiled by an older
@@ -1043,9 +1064,13 @@ impl Daemon {
                 continue;
             }
             let Ok(info) = platform::window_info(id) else { continue };
-            let Some(transition) = self.window_admission(&next, info, foreground)? else {
-                continue;
-            };
+            // Restrict recall only for this admission. A collision must never
+            // remove a preference from the catalog or the next session.
+            let original = std::mem::replace(&mut next.saved_placements, eligible.clone());
+            let admission = self.window_admission(&next, info, foreground)?;
+            next.saved_placements = original;
+            let Some(mut transition) = admission else { continue };
+            transition.world.saved_placements.clone_from(&next.saved_placements);
             next = transition.world;
             effects.close.extend(transition.plan.close);
             effects.launch.extend(transition.plan.launch);
@@ -1253,9 +1278,24 @@ impl Daemon {
         });
         let writer = self.journal_writer.as_ref().expect("writer exists until shutdown");
         writer.submit(record.clone())?;
-        if originals_changed || record.windows.len() != previous_originals {
+        let editing_preference = !std::sync::Arc::ptr_eq(
+            &self.world.saved_placements,
+            &transition.world.saved_placements,
+        ) && self.world.saved_placements
+            != transition.world.saved_placements;
+        if editing_preference || originals_changed || record.windows.len() != previous_originals {
             // Original placements must be durable before any native effect.
             writer.flush()?;
+        }
+        if editing_preference {
+            // Flush the fallible checkpoint first. Once the file is published,
+            // commit the preference without asking Windows to reapply frames.
+            transition.world.saved_placements = journal::placements::update(
+                &config_path(&self.options).with_extension("placements-v1.json"),
+                &self.world.saved_placements,
+                &transition.world.saved_placements,
+            )?
+            .into();
         }
         self.journal = record;
         let journal_us = journal_started.elapsed().as_micros();
@@ -1339,6 +1379,9 @@ impl Daemon {
             self.applied.remove(&id);
         }
         self.world = transition.world;
+        if editing_preference {
+            return self.notify_subscribers();
+        }
         if !self.launches.is_empty() {
             self.launches.reconcile(&self.world.pending_launches());
         }
@@ -1387,6 +1430,9 @@ impl Daemon {
             apply_us,
             windows: self.world.windows.len(),
         });
+        self.notify_subscribers()
+    }
+    fn notify_subscribers(&mut self) -> Result<()> {
         let revision = self.world.revision;
         if !self.subscribers.is_empty() {
             let state = serde_json::to_value(&self.world)?;

@@ -55,6 +55,18 @@ mod tests {
         }
     }
     #[test]
+    fn placement_preferences_come_from_the_live_window_only() {
+        for verb in ["remember-placement", "forget-placement"] {
+            let mut params = json!({"generation":"1:2","revision":"3",
+                "target":{"id":"4","process_id":"5","process_birth":"6"},
+                "action":{"type":verb}});
+            assert!(request("window-action", &params).is_ok());
+            params["action"]["neighbor"] = json!("editor");
+            assert!(request("window-action", &params).is_err());
+        }
+    }
+
+    #[test]
     fn host_cannot_override_the_protocol_or_inject_commands() {
         for params in [
             json!({"method":"lifecycle","action":"exit"}),

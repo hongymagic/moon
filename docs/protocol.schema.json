@@ -45,6 +45,32 @@
           {
             "additionalProperties": false,
             "properties": {
+              "type": {
+                "const": "remember-placement",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "forget-placement",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "follow": {
                 "type": "boolean"
               },

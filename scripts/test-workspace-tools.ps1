@@ -134,3 +134,58 @@ function Test-WorkspaceTools {
     }
     Record-Pass 'pinned and scratchpad windows follow their expected visibility on both pages'
 }
+
+# Run after verifying restoration of all four helpers. Only one instance of
+# this app can participate in a remembered placement, including across pages.
+function Test-RememberedPlacement {
+    $placementConfig = Join-Path $testDirectory 'placement-test.toml'
+    Copy-Item -LiteralPath $configFile -Destination $placementConfig
+    $helperStart.Arguments = '1'
+    $savedFrame = $null
+    foreach ($stage in @('remember','recall','forgotten')) {
+        foreach ($handle in [MoonIntegrationNative]::Windows([uint32]$helper.Id)) {
+            Assert-HelperIdentity $handle
+            if (![MoonIntegrationNative]::PostMessageW([IntPtr]$handle,0x10,0,0)) {
+                throw 'Could not close an owned test window.'
+            }
+        }
+        if (!$helper.WaitForExit(5000)) { throw 'The previous helper did not exit.' }
+        Wait-Until -Description 'previous test daemon and watchdog have exited' -Condition {
+            @(Get-Process -Name moon -ErrorAction SilentlyContinue).Count -eq 0
+        }
+        $script:helper = [Diagnostics.Process]::Start($helperStart)
+        Wait-Until -Description 'one new helper opens' -Condition {
+            @([MoonIntegrationNative]::Windows([uint32]$helper.Id)).Count -eq 1
+        }
+        $handle = [MoonIntegrationNative]::Windows([uint32]$helper.Id)[0]
+        $originals[[string]$handle] = [MoonIntegrationNative]::Frame($handle)
+        Assert-HelperIdentity $handle
+        $instance = Invoke-Moon -TimeoutSeconds 20 start --background --only testwin --no-hook --config $placementConfig
+        $script:ownedDaemon = [int]$instance.process_id
+        Wait-Until -Description 'new session admits the single helper' -Condition { (Invoke-Moon query stats).managed_windows -eq 1 }
+        Wait-WorkspaceLayout
+        $catalog = Invoke-Moon query desktop
+        $item = @($catalog.windows)[0]
+        if ([long]$item.id -ne $handle -or !$item.state.visible) { throw 'The only managed helper was not visible.' }
+        if ($stage -eq 'remember') {
+            $null = Invoke-Moon window $handle float
+            Wait-WorkspaceLayout
+            $savedFrame = [MoonIntegrationNative]::Frame($handle)
+            $null = Invoke-Moon window $handle remember-placement
+        } elseif ($stage -eq 'recall') {
+            $frame = [MoonIntegrationNative]::Frame($handle)
+            if (!$item.state.floating -or $item.placement.mode_source -ne 'remembered' -or
+                ($frame.Right - $frame.Left) -ne ($savedFrame.Right - $savedFrame.Left) -or
+                ($frame.Bottom - $frame.Top) -ne ($savedFrame.Bottom - $savedFrame.Top)) {
+                throw 'The saved floating size did not survive a new daemon and app process.'
+            }
+            $null = Invoke-Moon window $handle forget-placement
+        } elseif ($item.state.floating -or $item.placement.mode_source -ne 'tiled') {
+            throw 'The forgotten placement was used on the next launch.'
+        }
+        $null = Invoke-Moon exit
+        Wait-Until -Description 'the relaunched helper returns to its original frame' -Condition { Test-OriginalsRestored }
+        $script:ownedDaemon = $null
+    }
+    Record-Pass 'saved floating size survives app and daemon restart, forgetting restores tiling, each exit restores the original frame'
+}
