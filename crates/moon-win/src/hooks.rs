@@ -1806,28 +1806,25 @@ mod tests {
         };
         let default_routes = test_bindings.clone();
         let hook = Hooks::start(test_bindings, sender, true)?;
-        let expect =
-            |expected: &[String]| -> std::result::Result<(KeyChord,bool), Box<dyn std::error::Error>> {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                loop {
-                    if Instant::now() >= deadline {
-                        return Err(
-                            format!("expected {expected:?} trigger was not received").into()
-                        );
-                    }
-                    if let Ok(PlatformEvent::Commands { chord, commands,repeated, .. }) =
-                        receiver.recv_timeout(Duration::from_millis(10))
-                    {
-                        if commands.as_ref() != expected {
-                            return Err(format!(
-                                "modifier mismatch: expected {expected:?}, received {commands:?}"
-                            )
-                            .into());
-                        }
-                        return Ok((chord,repeated));
-                    }
+        let expect = |expected: &[String]| -> std::result::Result<_, Box<dyn std::error::Error>> {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(format!("expected {expected:?} trigger was not received").into());
                 }
-            };
+                if let Ok(PlatformEvent::Commands { chord, commands, repeated, .. }) =
+                    receiver.recv_timeout(Duration::from_millis(10))
+                {
+                    if commands.as_ref() != expected {
+                        return Err(format!(
+                            "modifier mismatch: expected {expected:?}, received {commands:?}"
+                        )
+                        .into());
+                    }
+                    return Ok((chord, repeated));
+                }
+            }
+        };
         let modified = ["modified".to_owned()];
         let plain = ["plain".to_owned()];
         let renew = || -> std::result::Result<(), Box<dyn std::error::Error>> {

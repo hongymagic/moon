@@ -1128,6 +1128,31 @@ mod tests {
         assert_eq!(history.status(&branch, false).label.as_deref(), Some("Float"));
     }
     #[test]
+    fn closing_a_window_retires_both_directions_before_the_same_process_reuses_its_handle() {
+        let mut history = LayoutUndo::default();
+        let mut world = fixture();
+        for _ in 0..2 {
+            let next = reduce(&world, Event::Command(Command::ToggleFloating)).unwrap().world;
+            assert!(history.record(&world, &next, "Float"));
+            world = next;
+        }
+        world = history.step(&world, HistoryStep::Undo).unwrap().world;
+        history.committed(HistoryStep::Undo);
+        let status = history.status(&world, false);
+        assert!(status.available && status.redo_label.is_some());
+
+        let old = world.windows[&WindowId(1)].info.clone();
+        for event in [Event::WindowRemoved(old.id), Event::WindowAdded(old)] {
+            world = reduce(&world, event).unwrap().world;
+            history.reconcile(&world);
+        }
+        assert!(history.is_empty());
+        for direction in [HistoryStep::Undo, HistoryStep::Redo] {
+            assert!(history.step(&world, direction).is_err());
+        }
+    }
+
+    #[test]
     fn history_evicts_old_edits_by_size_and_rejects_one_oversized_edit() {
         let mut history = LayoutUndo::default();
         let mut world = fixture();
