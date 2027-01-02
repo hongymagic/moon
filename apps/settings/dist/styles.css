@@ -1722,6 +1722,53 @@ button.window-preview:active:not(:disabled) {
   grid-column: 1 / -1;
   overflow-wrap: anywhere;
 }
+.window-options-dialog > h2,
+.window-options-dialog > .note {
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.action-search {
+  margin: 12px 0 18px;
+}
+.action-search > .note {
+  margin: 12px 0;
+}
+.action-results {
+  max-height: min(36dvh, 280px);
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.action-option {
+  display: grid;
+  gap: 3px;
+  padding: 10px 12px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.action-option + .action-option {
+  border-top: 1px solid var(--line);
+}
+.action-option[aria-disabled="true"] {
+  color: var(--muted);
+  cursor: default;
+}
+.action-option:not([aria-disabled]):hover {
+  background: var(--hover);
+}
+.action-option[aria-selected="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--accent-soft);
+}
+@media (forced-colors: active) {
+  .action-option[aria-selected="true"] {
+    outline-color: Highlight;
+  }
+}
 .window-tools {
   display: grid;
   gap: 10px;

@@ -2745,7 +2745,7 @@ function paintDesktop(): void {
         "aria-label",
         `Options for ${window.title || window.process}`,
       );
-      details.disabled = desktopBusy;
+      details.disabled = desktopBusy || desktopLoading;
       row.append(
         windowDragHandle(snapshot, window, disabled || hidden),
         activate,
@@ -3211,6 +3211,215 @@ function scratchpadEditor(
   validate();
   return group;
 }
+type WindowOption = {
+  control: HTMLElement;
+  alias?: string;
+  configure?: () => void;
+  description?: string;
+  unavailable?: string;
+};
+
+function windowActionSearch(
+  dialog: HTMLDialogElement,
+  close: () => void,
+  snapshot: Desktop,
+  target: DesktopWindow,
+  options: WindowOption[],
+  panel: HTMLElement,
+  createRule: HTMLButtonElement,
+): HTMLElement {
+  const search = el("div", "action-search");
+  const finder = el("div", "finder");
+  const input = el("input", "search");
+  input.type = "search";
+  input.placeholder = "Find an action";
+  input.autocomplete = "off";
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-label", input.placeholder);
+  input.setAttribute("aria-autocomplete", "list");
+  const results = el("div", "action-results");
+  results.id = "window-actions";
+  results.setAttribute("role", "listbox");
+  results.setAttribute("aria-label", "Window actions");
+  input.setAttribute("aria-controls", results.id);
+  const message = el("div", "note");
+  message.id = "action-status";
+  message.setAttribute("role", "status");
+  input.setAttribute("aria-describedby", message.id);
+  const refresh = button("Refresh windows", async () => {
+    close();
+    await refreshDesktop();
+    focusAfterRefresh(target);
+  });
+  refresh.hidden = true;
+  finder.append(icon("search"), input);
+  search.append(finder, message, results, refresh);
+
+  let matches: WindowOption[] = [];
+  let selected = -1;
+  let checking = false;
+  let version = 0;
+  const select = (index: number) => {
+    selected = index;
+    for (const [i, option] of Array.from(results.children).entries())
+      option.setAttribute("aria-selected", String(index === i));
+    const active = results.children.item(index);
+    if (active) {
+      input.setAttribute("aria-activedescendant", active.id);
+      active.scrollIntoView({ block: "nearest" });
+    } else input.removeAttribute("aria-activedescendant");
+  };
+  const disabled = ({ control, unavailable }: WindowOption) =>
+    control instanceof HTMLButtonElement ? control.disabled : !!unavailable;
+  // Escape, editing the query and closing Options all invalidate a late reply.
+  // The daemon also checks the original snapshot again at commit.
+  const choose = async (option: WindowOption) => {
+    if (checking || disabled(option) || !refresh.hidden || !dialog.open) return;
+    checking = true;
+    const check = version;
+    message.textContent = "Checking this window…";
+    let latest: Desktop | undefined;
+    try {
+      latest = await request<Desktop>("desktop");
+    } catch {
+      // Leave the original target in place until the user explicitly refreshes.
+    }
+    if (!dialog.open || check !== version) return;
+    checking = false;
+    if (
+      !latest ||
+      latest.generation !== snapshot.generation ||
+      latest.revision !== snapshot.revision ||
+      latest.paused !== snapshot.paused ||
+      latest.session_suspended !== snapshot.session_suspended ||
+      latest.windows.find((w) => w.state.focused)?.id !==
+        snapshot.windows.find((w) => w.state.focused)?.id ||
+      !latest.windows.some((item) => sameWindow(item, target)) ||
+      desktopBusy ||
+      desktopLoading ||
+      desktopError
+    ) {
+      matches = [];
+      select(-1);
+      results.replaceChildren();
+      results.hidden = true;
+      input.setAttribute("aria-expanded", "false");
+      input.readOnly = true;
+      refresh.hidden = false;
+      message.textContent = latest
+        ? "The desktop changed. Refresh windows and choose the window again."
+        : "Moon couldn’t check this window. Refresh windows to try again.";
+      refresh.focus();
+      return;
+    }
+    if (disabled(option)) return;
+    clear();
+    if (option.configure) option.configure();
+    else option.control.click();
+  };
+  const render = () => {
+    ++version;
+    checking = false;
+    const query = input.value.trim().toLocaleLowerCase();
+    const terms = query.split(/\s+/);
+    matches = query
+      ? options.filter(({ control, alias }) => {
+          const name = [control.textContent, alias]
+            .join(" ")
+            .toLocaleLowerCase();
+          return terms.every((term) => name.includes(term));
+        })
+      : [];
+    panel.hidden = createRule.hidden = !!query;
+    results.replaceChildren();
+    select(-1);
+    results.hidden = !matches.length;
+    input.setAttribute("aria-expanded", String(!results.hidden));
+    message.hidden = !query;
+    if (!query) message.textContent = "";
+    else if (!matches.length)
+      message.textContent =
+        "No actions match. Try another name or press Escape to see all actions.";
+    else if (matches.every(disabled))
+      message.textContent =
+        matches.length === 1
+          ? "This action is unavailable."
+          : "These actions are unavailable.";
+    else if (matches.length === 1)
+      message.textContent = "Press Enter to choose this action.";
+    else
+      message.textContent = `${matches.length} actions. Use the arrow keys to choose one, then press Enter.`;
+    for (const [index, option] of matches.entries()) {
+      const row = el("div", "action-option");
+      const name = option.control.textContent!;
+      row.id = `action-option-${index}`;
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", "false");
+      row.setAttribute("aria-label", name);
+      row.append(el("span", "", name));
+      let detail = option.description;
+      if (disabled(option)) {
+        row.setAttribute("aria-disabled", "true");
+        detail =
+          option.unavailable ?? "This window can’t use this action right now.";
+      }
+      if (detail) {
+        const hint = el("span", "note", detail);
+        hint.id = row.id + "-hint";
+        row.setAttribute("aria-describedby", hint.id);
+        row.append(hint);
+      }
+      row.addEventListener("mousedown", (event) => event.preventDefault());
+      row.addEventListener("click", () => void choose(option));
+      results.append(row);
+    }
+    if (matches.length === 1) select(0);
+  };
+  const clear = () => {
+    input.value = "";
+    render();
+    input.focus();
+  };
+  input.addEventListener("input", render);
+  dialog.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    if (event.key === "Escape" && input.value && refresh.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      clear();
+      return;
+    }
+    if (
+      event.target !== input ||
+      !matches.length ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.metaKey ||
+      event.shiftKey
+    )
+      return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (checking) return;
+      const last = matches.length - 1;
+      select(
+        event.key === "ArrowDown"
+          ? selected === last
+            ? 0
+            : selected + 1
+          : selected <= 0
+            ? last
+            : selected - 1,
+      );
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const option = matches[selected];
+      if (option && !event.repeat) void choose(option);
+    }
+  });
+  render();
+  return search;
+}
 function windowDetails(window: DesktopWindow): void {
   const snapshot = desktop;
   if (!snapshot) return;
@@ -3222,6 +3431,20 @@ function windowDetails(window: DesktopWindow): void {
         `${window.process} · Workspace ${window.workspace} · ${describeWindow(window)}${window.state.suspended ? "" : ` · ${frameSize(window.rect)}`}`,
       ),
     );
+    dialog.classList.add("window-options-dialog");
+    const heading = dialog.querySelector("h2")!;
+    heading.title = heading.textContent!;
+    const panel = el("div");
+    const options: WindowOption[] = [];
+    const unavailable = snapshot.paused
+      ? "Moon is paused. Resume Moon to change windows."
+      : snapshot.session_suspended
+        ? "Unlock your Windows session to change windows."
+        : window.state.suspended
+          ? "Restore this window before changing it."
+          : desktopLoading || desktopError
+            ? "Refresh the overview before changing windows."
+            : undefined;
     const choices = el("select");
     choices.setAttribute("aria-label", `Move ${window.process} to workspace`);
     for (const workspace of snapshot.workspaces) {
@@ -3248,11 +3471,7 @@ function windowDetails(window: DesktopWindow): void {
         });
       },
     );
-    move.disabled = toggle.disabled =
-      snapshot.paused ||
-      snapshot.session_suspended ||
-      window.state.suspended ||
-      !!desktopError;
+    choices.disabled = move.disabled = toggle.disabled = !!unavailable;
     const controls = el("div", "actions");
     controls.append(choices, move);
     if (!window.state.scratchpad) controls.append(toggle);
@@ -3260,10 +3479,19 @@ function windowDetails(window: DesktopWindow): void {
       !hiddenScratchpad(window) &&
       !window.state.borrowed_on &&
       window.state.tab?.selected !== false
-    )
-      dialog.append(controls);
+    ) {
+      panel.append(controls);
+      options.push({
+        control: move,
+        configure: () => choices.focus(),
+        description: "Choose a workspace, then confirm the move.",
+        unavailable,
+      });
+      if (!window.state.scratchpad)
+        options.push({ control: toggle, unavailable });
+    }
     if (window.state.tab?.selected)
-      dialog.append(
+      panel.append(
         el(
           "p",
           "note",
@@ -3273,7 +3501,7 @@ function windowDetails(window: DesktopWindow): void {
     const { pinned, scratchpad, scratchpad_shown, can_pin, can_stash } =
       window.state;
     if (pinned || scratchpad_shown)
-      dialog.append(
+      panel.append(
         el(
           "p",
           "note",
@@ -3295,11 +3523,16 @@ function windowDetails(window: DesktopWindow): void {
         return actOnWindow(snapshot, window, { type });
       });
       run.disabled = move.disabled || !available;
-      const hint = el("span", "note", detail);
+      const hint = el(
+        "span",
+        "note",
+        run.disabled && unavailable ? unavailable : detail,
+      );
       hint.id = `description-${type}`;
       run.setAttribute("aria-describedby", hint.id);
       group.append(hint, run);
       tools.append(group);
+      options.push({ control: run, description: detail, unavailable });
     };
     if (window.state.tab) {
       addTool(
@@ -3336,12 +3569,23 @@ function windowDetails(window: DesktopWindow): void {
         run.disabled = move.disabled || desktopLoading;
         const actions = el("div", "actions");
         actions.append(select, run);
+        const summary = el("summary", "", "Group with…");
         group.append(
-          el("summary", "", "Group with…"),
+          summary,
           el("p", "note", "Share one tile. Choose a tab to switch windows."),
           actions,
         );
-        dialog.append(group);
+        panel.append(group);
+        options.push({
+          control: run,
+          alias: summary.textContent!,
+          description: "Choose a window to share this tile.",
+          configure: () => {
+            group.open = true;
+            select.querySelector("select")?.focus();
+          },
+          unavailable,
+        });
       }
     }
     if (window.state.borrowed_on)
@@ -3359,9 +3603,24 @@ function windowDetails(window: DesktopWindow): void {
         !!can_pin,
       );
     else if (scratchpad) {
-      dialog.append(
-        scratchpadEditor(snapshot, window, close, move.disabled || !can_stash),
+      const nameEditor = scratchpadEditor(
+        snapshot,
+        window,
+        close,
+        move.disabled || !can_stash,
       );
+      panel.append(nameEditor);
+      const nameField = nameEditor.querySelector("input")!;
+      options.push({
+        control: nameEditor.querySelector("label")!,
+        description: "Set or clear the name used by a shortcut.",
+        configure: () => nameField.focus(),
+        unavailable:
+          unavailable ??
+          (!can_stash
+            ? "Restore this scratchpad window before naming it."
+            : undefined),
+      });
       if (scratchpad_shown)
         addTool(
           "Hide window",
@@ -3390,14 +3649,14 @@ function windowDetails(window: DesktopWindow): void {
           "borrow-here",
           true,
         );
-      if (can_pin)
+      if (can_pin || unavailable)
         addTool(
           "Pin window",
           "Keep this window visible across workspaces on its monitor.",
           "pin",
           true,
         );
-      if (can_stash)
+      if (can_stash || unavailable)
         addTool(
           "Send to scratchpad",
           "Hide this window until you summon it from Overview or a shortcut.",
@@ -3427,10 +3686,20 @@ function windowDetails(window: DesktopWindow): void {
         true,
       );
     }
-    if (tools.childElementCount) dialog.append(tools);
+    if (tools.childElementCount) panel.append(tools);
     const editor = tileEditor(snapshot, window, close);
-    if (editor) dialog.append(editor);
-    dialog.append(placementDetails(window));
+    if (editor) {
+      panel.append(editor);
+      options.push({
+        control: editor.querySelector("summary")!,
+        description: "Choose a placement and preview the layout.",
+        configure: () => {
+          editor.open = true;
+          editor.querySelector("select")?.focus();
+        },
+      });
+    }
+    panel.append(placementDetails(window));
     const rules = el("details");
     rules.append(
       el("summary", "", "Rules matching this window now"),
@@ -3461,7 +3730,7 @@ function windowDetails(window: DesktopWindow): void {
           ),
         );
     }
-    dialog.append(rules);
+    panel.append(rules);
     const actions = el("div", "actions");
     const createRule = button(
       "Create app rule",
@@ -3473,15 +3742,29 @@ function windowDetails(window: DesktopWindow): void {
     );
     createRule.disabled = !settingsAvailable;
     if (!settingsAvailable)
-      dialog.append(
+      panel.append(
         el(
           "p",
           "note",
           "Fix the saved settings before creating a rule. Live window controls remain available.",
         ),
       );
+    options.push({
+      control: createRule,
+      description: "Set how new windows from this app open.",
+      unavailable: "Fix the saved settings before creating a rule.",
+    });
+    const search = windowActionSearch(
+      dialog,
+      close,
+      snapshot,
+      window,
+      options,
+      panel,
+      createRule,
+    );
     actions.append(button("Close", close), createRule);
-    dialog.append(actions);
+    dialog.append(search, panel, actions);
   });
 }
 const asciiFold = (text: string) =>
@@ -7060,7 +7343,15 @@ function refreshVisibleHelp(): void {
   if (!readySent || search) return;
   if (active === "Update") void readUpdateStatus();
   if (active === "About" && !desktopBusy) void refreshStatus().catch(showError);
-  if (active === "Overview" && desktopPanel?.isConnected) void refreshDesktop();
+  // Refresh a visible placement preview on activation. Action search
+  // checks the original snapshot separately when the user picks a result.
+  if (
+    active === "Overview" &&
+    desktopPanel?.isConnected &&
+    (!confirmationOpen ||
+      document.querySelector("dialog div:not([hidden]) > .tile-editor[open]"))
+  )
+    void refreshDesktop();
   if (active === "Shortcuts" && shortcutPanel?.isConnected)
     void refreshShortcuts();
   if (active === "General" && overviewPanel?.isConnected)

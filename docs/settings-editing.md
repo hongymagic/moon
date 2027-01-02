@@ -222,6 +222,18 @@ saved rules. For an existing window, **Why this window is here** keeps
 its original placement. **Rules matching this window now** shows only
 the rules that currently apply.
 
+### Find a window action
+
+In **Overview**, open **Options** on a window. Type part of an action name
+in **Find an action**. Use the arrow keys and Enter, or click a result.
+For **Move window**, choose the destination workspace and then confirm.
+**Swap or split tiles** opens the existing placement preview.
+
+Press Escape to clear the action search. Press it again to return to the
+same window row and keep your Overview filter. If the desktop changes or
+Moon can no longer confirm the window’s identity, select **Refresh windows**
+and choose the window again.
+
 ### Swap and split
 
 Drag a tile or its row handle over another tile. Drop in the center to exchange
