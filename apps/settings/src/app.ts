@@ -1381,6 +1381,10 @@ async function checkApplication(): Promise<void> {
     renderApplicationState();
   }
 }
+type FrameSize = { width: number; height: number };
+function frameSize({ width, height }: FrameSize): string {
+  return `${width} × ${height} px`;
+}
 type PlacementHistory = {
   initial_workspace: number | null;
   initial_floating: boolean | null;
@@ -1396,6 +1400,7 @@ type PlacementHistory = {
   mode_rule: number | null;
   workspace_change: "manual" | "workspace-removed" | "workspace-launch" | null;
   mode_change: "manual" | "placement-refused" | "dialog" | null;
+  size_conflict?: { requested: FrameSize; observed: FrameSize };
 };
 type DesktopWindow = {
   id: string;
@@ -1416,6 +1421,7 @@ type DesktopWindow = {
     fullscreen: boolean;
     suspended: boolean;
     can_drop?: boolean;
+    tile_minimum?: FrameSize;
     pinned?: boolean;
     scratchpad?: boolean;
     scratchpad_shown?: boolean;
@@ -2434,6 +2440,9 @@ function paintDesktop(): void {
       loan.append(name, back);
       card.append(loan);
     }
+    const showSizes = snapshot.windows.some(
+      (item) => item.workspace === workspace.name && item.state.tile_minimum,
+    );
     const list = el("ul", "workspace-windows");
     for (const window of members) {
       const row = el("li", "desktop-window");
@@ -2464,7 +2473,7 @@ function paintDesktop(): void {
         el(
           "span",
           "note",
-          `${window.process}${window.state.borrowed_on || window.state.floating || window.state.pinned || window.state.scratchpad ? " · " + describeWindow(window) : ""}${window.state.fullscreen ? " · Fullscreen" : ""}${window.state.suspended ? " · Unavailable" : ""}`,
+          `${window.process}${showSizes && !window.state.floating && !window.state.suspended ? ` · ${frameSize(window.rect).replaceAll(" ", "\u00a0")}` : ""}${window.state.borrowed_on || window.state.floating || window.state.pinned || window.state.scratchpad ? " · " + describeWindow(window) : ""}${window.state.fullscreen ? " · Fullscreen" : ""}${window.state.suspended ? " · Unavailable" : ""}`,
         ),
       );
       activate.append(copy);
@@ -2658,7 +2667,26 @@ function placementDetails(window: DesktopWindow): HTMLDetailsElement {
     };
     add("Last workspace change", changes[history.workspace_change]);
   }
-  if (history?.mode_change) {
+  const minimum = window.state.tile_minimum;
+  if (minimum) {
+    const axes = [
+      minimum.width ? `${minimum.width} px wide` : "",
+      minimum.height ? `${minimum.height} px tall` : "",
+    ]
+      .filter(Boolean)
+      .join(" and ");
+    add(
+      "Minimum size",
+      `This window needs at least ${axes}. Moon kept your split proportions for when it can fit again.`,
+    );
+  }
+  if (history?.mode_change === "placement-refused" && history.size_conflict) {
+    const { requested, observed } = history.size_conflict;
+    add(
+      "Size conflict",
+      `The app used ${frameSize(observed)} for a ${frameSize(requested)} tile. Moon couldn’t fit the windows together, so it floated this one.`,
+    );
+  } else if (history?.mode_change) {
     const changes = {
       manual: `A command set the window to ${window.state.floating ? "float" : "tile"}.`,
       "placement-refused":
@@ -2928,7 +2956,7 @@ function windowDetails(window: DesktopWindow): void {
       el(
         "p",
         "note",
-        `${window.process} · Workspace ${window.workspace} · ${describeWindow(window)}`,
+        `${window.process} · Workspace ${window.workspace} · ${describeWindow(window)}${window.state.suspended ? "" : ` · ${frameSize(window.rect)}`}`,
       ),
     );
     const choices = el("select");
