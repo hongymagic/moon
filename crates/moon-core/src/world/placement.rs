@@ -65,7 +65,8 @@ impl World {
         if self.loan.is_some_and(|loan| {
             w.workspace == loan.host
                 || self.windows.get(&loan.id).is_some_and(|guest| w.workspace == guest.workspace)
-        }) || !self.can_manage(id)
+        }) || self.tab_group(id).is_some()
+            || !self.can_manage(id)
             || w.pinned
             || w.scratchpad.is_some()
             || self.reservations.contains_key(&w.workspace)
@@ -85,7 +86,10 @@ impl World {
             let (other, side, mut share) =
                 self.workspaces[w.workspace.index()].tree.placement_pair(id)?;
             let neighbor = self.placement_key(other)?;
-            if !self.can_drop(other) || self.unique_app(&neighbor) != Some(other) {
+            if self.tab_group(other).is_some()
+                || !self.can_drop(other)
+                || self.unique_app(&neighbor) != Some(other)
+            {
                 return None;
             }
             if !self.minimums.is_empty() {
@@ -144,8 +148,10 @@ impl World {
             RememberedPlacement::Float { size } => Some(Recall::Float(*size)),
             RememberedPlacement::Tile { neighbor, side, share } => {
                 let sibling = self.unique_app(neighbor)?;
-                (self.windows[&sibling].workspace == workspace && self.can_drop(sibling))
-                    .then_some(Recall::Tile(sibling, *side, *share))
+                (self.windows[&sibling].workspace == workspace
+                    && self.tab_group(sibling).is_none()
+                    && self.can_drop(sibling))
+                .then_some(Recall::Tile(sibling, *side, *share))
             }
         }
     }
@@ -306,6 +312,28 @@ mod tests {
             (share - f64::from(terminal.width) / f64::from(editor.width + terminal.width)).abs()
                 < 1e-10
         );
+    }
+    #[test]
+    fn grouped_tiles_are_not_remembered_or_selected_as_recall_neighbors() {
+        let mut w = saved_pair();
+        add(&mut w, 3, "Browser");
+        apply(&mut w, Event::GroupTabs { source: WindowId(1), target: WindowId(3) });
+        for id in [1, 2, 3] {
+            assert!(w.placement_candidate(WindowId(id)).is_none());
+            assert!(reduce(&w, edit(id, WindowAction::RememberPlacement)).is_err());
+        }
+        apply(&mut w, Event::WindowRemoved(WindowId(2)));
+        let mut normal = w.clone();
+        normal.app_placements = Arc::default();
+        for next in [&mut w, &mut normal] {
+            add(next, 20, "Terminal");
+        }
+        assert_eq!(w.plan(), normal.plan());
+        assert_eq!(w.windows[&WindowId(20)].placement.mode_source, ModeSource::Tiled);
+        assert!(reduce(&w, edit(1, WindowAction::ForgetPlacement)).is_err());
+        apply(&mut w, edit(1, WindowAction::Focus));
+        apply(&mut w, edit(1, WindowAction::Ungroup));
+        assert!(w.placement_candidate(WindowId(1)).is_some());
     }
     #[test]
     fn missing_ambiguous_and_unavailable_apps_never_select_an_arbitrary_window() {

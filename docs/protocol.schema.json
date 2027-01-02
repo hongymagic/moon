@@ -97,6 +97,19 @@
           {
             "additionalProperties": false,
             "properties": {
+              "type": {
+                "const": "ungroup",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "follow": {
                 "type": "boolean"
               },
@@ -349,6 +362,34 @@
           "revision",
           "target",
           "action"
+        ],
+        "type": "object"
+      },
+      {
+        "properties": {
+          "generation": {
+            "type": "string"
+          },
+          "method": {
+            "const": "group-tabs",
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/$defs/WindowTarget"
+          },
+          "target": {
+            "$ref": "#/$defs/WindowTarget"
+          }
+        },
+        "required": [
+          "method",
+          "generation",
+          "revision",
+          "source",
+          "target"
         ],
         "type": "object"
       },

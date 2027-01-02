@@ -145,6 +145,8 @@ and `moon window ID forget-placement`.
 
 If Moon adjusted a split to fit a window's minimum size, it remembers the
 displayed share rather than the underlying unadjusted proportion.
+Ungroup a tile before remembering it or using it as a neighbour. Select an
+inactive tab before forgetting its saved placement.
 
 This applies when you open an app independently after Moon starts. Rules and
 configured launch layouts take priority. If the app is already open or its
@@ -183,6 +185,28 @@ split. Use `moon query desktop` for the ID. If the windows cannot fit
 together or the adjusted frame is refused, Moon floats the refusing
 window. Open **Options → Why this window is here** to compare the
 requested tile and the size the app used.
+
+### Tabs in one tile
+
+To switch between a browser and a terminal beside an editor, open the terminal's
+**Options → Group with…** in Overview. Choose the browser under **Window to
+group with** and select **Group windows**. Use two available tiles on the same
+workspace after Apps on switch has finished. You can add another window by
+choosing the selected member of the group.
+
+Click a tab or use Left, Right, Home or End to focus a tab, then Enter or Space
+to select it. Windows Alt+Tab can still select each app. Bind **Next tab** and
+**Previous tab** in Shortcuts to cycle without opening Overview. Minimized
+members are skipped until restored.
+
+Drag the selected tile to move, swap or split the whole group. To separate one
+window, select its tab and use **Options → Remove from group**. The last window
+becomes a regular tile. Grouping and removing a member support Undo. Session
+recovery keeps the group. Apps on switch can also restore a saved group when
+each member matches one configured app.
+
+From a terminal, use `moon window ID group-with OTHER_ID`, `moon tab next`,
+`moon tab previous` or `moon window ID ungroup`.
 
 ### Swap and split
 

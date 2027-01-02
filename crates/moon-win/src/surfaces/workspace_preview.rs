@@ -215,6 +215,7 @@ impl Layout {
         tiles.retain(|p| {
             let window = &world.windows[&p.id];
             world.displayed_workspace(window) == workspace.id
+                && !world.inactive_tab(p.id)
                 && !window.pinned
                 && window.scratchpad.is_none()
         });
