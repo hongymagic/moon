@@ -1123,6 +1123,7 @@ impl Daemon {
         let started = Instant::now();
         let invalidates_undo = moon_core::desktop::LayoutUndo::invalidates(&event);
         let label = match &event {
+            Event::GroupTabs { .. } => Some("Group windows"),
             Event::LaunchWorkspace(_) => Some("Recall workspace layout"),
             Event::Command(command) => command.layout_label(),
             Event::WindowAction { action, .. } => action.layout_label(),
@@ -1627,10 +1628,12 @@ impl Daemon {
         }
         for placement in outgoing {
             if self.owns_native_window(placement.id) {
-                let result = platform::set_hidden_if(placement.id, true, || {
-                    self.desktop_active() && self.owns_native_window(placement.id)
-                })
-                .map(|_| ());
+                let current = || self.desktop_active() && self.owns_native_window(placement.id);
+                let result = if placement.parked_tab {
+                    platform::park_tab_if(placement.id, current)
+                } else {
+                    platform::set_hidden_if(placement.id, true, current).map(|_| ())
+                };
                 self.record_placement(placement, result.map_err(Into::into));
             }
         }
@@ -3013,6 +3016,19 @@ impl Daemon {
                     self.check_interactive_action()?;
                     let id = self.check_target(&target)?;
                     self.commit(Event::WindowAction { id, action }, "command")?;
+                    Ok(Value::Null)
+                }
+                moon_core::protocol::RequestAction::GroupTabs {
+                    generation,
+                    revision,
+                    source,
+                    target,
+                } => {
+                    self.check_desktop_guard(&generation, &revision)?;
+                    self.check_interactive_action()?;
+                    let source = self.check_target(&source)?;
+                    let target = self.check_target(&target)?;
+                    self.commit(Event::GroupTabs { source, target }, "command")?;
                     Ok(Value::Null)
                 }
                 moon_core::protocol::RequestAction::TileDrop {

@@ -66,7 +66,17 @@ pub struct CatalogWindow {
     pub rules: Vec<RuleExplanation>,
 }
 #[derive(Debug, Serialize)]
+pub struct TabStatus {
+    pub group: String,
+    pub index: usize,
+    pub selected: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct WindowStatus {
+    pub can_group: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<TabStatus>,
     pub can_drop: bool,
     pub can_pin: bool,
     pub can_stash: bool,
@@ -265,6 +275,16 @@ pub fn catalog(
             monitor_id: workspace.monitor.0.to_string(),
             rect,
             state: WindowStatus {
+                can_group: !session_suspended && world.can_group(id),
+                tab: world.tab_group(id).map(|group| TabStatus {
+                    group: group.members[0].0.to_string(),
+                    index: group
+                        .members
+                        .iter()
+                        .position(|&member| member == id)
+                        .expect("group member"),
+                    selected: group.active == id,
+                }),
                 can_drop: !session_suspended && world.can_drop(id),
                 can_pin: !session_suspended && world.can_pin(id),
                 can_stash: !session_suspended && world.can_stash(id),
@@ -338,7 +358,11 @@ impl Layout {
     /// Navigation is restored as part of a layout edit, but changing just
     /// focus or the active workspace must not replace an existing checkpoint.
     fn changed(before: &World, after: &World) -> bool {
-        before.workspaces.iter().map(|ws| &ws.tree).ne(after.workspaces.iter().map(|ws| &ws.tree))
+        before
+            .workspaces
+            .iter()
+            .map(|ws| (&ws.tree, &ws.tabs))
+            .ne(after.workspaces.iter().map(|ws| (&ws.tree, &ws.tabs)))
             || before.windows.len() != after.windows.len()
             || before.windows.iter().any(|(id, window)| {
                 after
@@ -371,6 +395,7 @@ struct Checkpoint {
     identities: BTreeMap<WindowId, (u32, bool, bool)>,
     native_fullscreen: Option<(WindowId, MonitorId)>,
     fullscreen_presenters: BTreeMap<MonitorId, WindowId>,
+    games: crate::gaming::Games,
 }
 /// One nonpersistent checkpoint. Metadata/focus navigation does not erase a
 /// deliberate edit; liveness, configuration and display changes do.
@@ -396,6 +421,7 @@ impl LayoutUndo {
                 | Event::MonitorsChanged(_)
                 | Event::PlacementRejected(_)
                 | Event::NativeFullscreen { .. }
+                | Event::GamesChanged(_)
                 | Event::Command(
                     Command::Close
                         | Command::Exec(_)
@@ -423,6 +449,7 @@ impl LayoutUndo {
                     .collect(),
                 native_fullscreen: after.native_fullscreen,
                 fullscreen_presenters: after.fullscreen_presenters.clone(),
+                games: after.games.clone(),
             });
             return true;
         }
@@ -434,6 +461,7 @@ impl LayoutUndo {
                 && saved.monitors == world.monitors
                 && saved.native_fullscreen == world.native_fullscreen
                 && saved.fullscreen_presenters == world.fullscreen_presenters
+                && saved.games == world.games
                 && saved.identities.len() == world.windows.len()
                 && world.windows.iter().all(|(id, w)| {
                     saved.identities.get(id)

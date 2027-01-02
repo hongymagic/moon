@@ -325,6 +325,19 @@ impl Tree {
         true
     }
 
+    /// Keep the split hint on the shared tile when switching its occupant.
+    pub(crate) fn replace_tab(&mut self, old: WindowId, new: WindowId) -> bool {
+        let Some(&leaf) = self.leaves.get(&old) else { return false };
+        if self.contains(new) {
+            return false;
+        }
+        let Kind::Leaf { window, .. } = &mut self.node_mut(leaf).kind else { return false };
+        *window = new;
+        self.leaves.remove(&old);
+        self.leaves.insert(new, leaf);
+        true
+    }
+
     /// Replace the occupant during a swap between two workspace trees.
     pub(crate) fn replace_window(&mut self, old: WindowId, new: WindowId) -> bool {
         if self.contains(new) {

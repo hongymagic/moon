@@ -214,7 +214,10 @@ impl Layout {
         let mut tiles = world.plan().placements;
         tiles.retain(|p| {
             let window = &world.windows[&p.id];
-            window.workspace == workspace.id && !window.pinned && window.scratchpad.is_none()
+            window.workspace == workspace.id
+                && !world.inactive_tab(p.id)
+                && !window.pinned
+                && window.scratchpad.is_none()
         });
         tiles.sort_by_key(|p| (p.fullscreen, p.floating, Some(p.id) == workspace.focused));
         // Crop the reserved bar and taskbar margins, preserving empty tiling
