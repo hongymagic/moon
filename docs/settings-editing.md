@@ -134,6 +134,28 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
+### Remember one app's placement
+
+Use **Overview → Options → Remember this placement** on a floating window or a
+tile beside a single identifiable app. Moon saves the floating size or the
+neighbouring app, side and share of the pair. Choose **Update remembered
+placement** to replace it or **Forget placement** to clear it. Neither changes
+the app's usual workspace. You can also use `moon window ID remember-placement`
+and `moon window ID forget-placement`.
+
+If Moon adjusted a split to fit a window's minimum size, it remembers the
+displayed share rather than the underlying unadjusted proportion.
+Ungroup a tile before remembering it or using it as a neighbour. Select an
+inactive tab before forgetting its saved placement.
+
+This applies when you open an app independently after Moon starts. Rules and
+configured launch layouts take priority. If the app is already open or its
+neighbour is missing, ambiguous, unavailable or on another workspace, Moon
+uses ordinary placement. A floating size is centred and limited to the work
+area. The preference file beside your config (for example,
+`config.app-placements-v1.json`) contains executable stems and layout data.
+Moon omits window titles, document paths, command lines and window handles.
+
 ### Jump by label
 
 In **Overview**, type to filter the windows or leave the search blank. Press
@@ -234,8 +256,9 @@ their proportions. Closing a neighbor leaves the remaining windows in place.
 Only one tile can be borrowed at once. Minimized windows, floats, games,
 dialogs, fullscreen windows, pins and the scratchpad are excluded. Wait
 for pending app launches on either workspace to finish. Return a borrowed
-tile before rearranging it or undoing a layout change. A reload or display
-disconnect ends the loan. The app's remembered workspace stays the same.
+tile before rearranging it, undoing a layout change, or remembering a
+placement on either affected workspace. A reload or display disconnect ends
+the loan. The app's remembered workspace stays the same.
 
 Use `moon query desktop` to find IDs for `moon window ID borrow-here` and
 `moon window ID return-borrowed`.

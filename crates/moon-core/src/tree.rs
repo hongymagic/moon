@@ -390,6 +390,61 @@ impl Tree {
         true
     }
 
+    /// A placement records one adjacent app, never a container or path.
+    pub(crate) fn placement_pair(&self, id: WindowId) -> Option<(WindowId, Direction, f64)> {
+        let leaf = *self.leaves.get(&id)?;
+        let axis = self.axis(self.parent_of(leaf));
+        [false, true].into_iter().find_map(|forward| {
+            let neighbor = self.sibling(leaf, forward)?;
+            let Kind::Leaf { window, .. } = self.node(neighbor).kind else { return None };
+            let leaf_share = self.node(leaf).share;
+            let neighbor_share = self.node(neighbor).share;
+            let share = leaf_share / (leaf_share + neighbor_share);
+            if !(MIN_SHARE..=1.0 - MIN_SHARE).contains(&share) {
+                return None;
+            }
+            let direction = match (axis, forward) {
+                (Axis::Horizontal, false) => Direction::Right,
+                (Axis::Horizontal, true) => Direction::Left,
+                (Axis::Vertical, false) => Direction::Down,
+                (Axis::Vertical, true) => Direction::Up,
+            };
+            Some((window, direction, share))
+        })
+    }
+
+    /// Divide only the chosen app's slot, leaving unrelated shares alone.
+    pub(crate) fn insert_pair(
+        &mut self,
+        neighbor: WindowId,
+        new: WindowId,
+        side: Direction,
+        fraction: f64,
+    ) -> bool {
+        if !fraction.is_finite() || !(MIN_SHARE..=1.0 - MIN_SHARE).contains(&fraction) {
+            return false;
+        }
+        let Some(&anchor) = self.leaves.get(&neighbor) else { return false };
+        let available = if self.axis(self.parent_of(anchor)) == side.axis() {
+            self.node(anchor).share
+        } else {
+            1.0
+        };
+        if available * fraction.min(1.0 - fraction) < MIN_SHARE - f64::EPSILON {
+            return false;
+        }
+        if !self.split_at(neighbor, new, side) {
+            return false;
+        }
+        let neighbor_id = self.leaves[&neighbor];
+        let new_id = self.leaves[&new];
+        let combined = self.node(neighbor_id).share + self.node(new_id).share;
+        let new_share = combined * fraction;
+        self.node_mut(new_id).share = new_share;
+        self.node_mut(neighbor_id).share = combined - new_share;
+        true
+    }
+
     /// Equalize siblings at every depth without changing order, axes or insertion hints.
     pub fn balance(&mut self) {
         // The arena contains every split, including the root. Visiting each edge
@@ -1196,6 +1251,35 @@ mod tests {
 
     fn rect_of(tree: &Tree, id: u64) -> Rect {
         tree.layout(AREA, 0).into_iter().find(|(candidate, _)| *candidate == window(id)).unwrap().1
+    }
+
+    #[test]
+    fn adjacent_placement_round_trips_each_side_and_fraction() {
+        for side in Direction::ALL {
+            let mut tree = tree_with(1);
+            assert!(tree.insert_pair(window(1), window(2), side, 0.375));
+            assert_eq!(tree.placement_pair(window(2)), Some((window(1), side, 0.375)));
+            assert_eq!(tree.placement_pair(window(1)), Some((window(2), side.opposite(), 0.625)));
+            let unrelated = tree_with(2);
+            let mut placed = unrelated.clone();
+            assert!(placed.insert_pair(window(1), window(3), side, 0.375));
+            assert_eq!(rect_of(&unrelated, 2), rect_of(&placed, 2));
+            placed.check().unwrap();
+        }
+    }
+
+    #[test]
+    fn adjacent_placement_skips_containers_and_never_mutates_on_an_invalid_share() {
+        let mut tree = tree_with(3);
+        assert!(tree.split_at(window(1), window(4), Direction::Down));
+        assert_eq!(tree.placement_pair(window(2)), Some((window(3), Direction::Left, 0.5)));
+        let before = tree.clone();
+        for bad in [0.0, -0.01, 0.06, 1.0, f64::NAN, f64::INFINITY] {
+            assert!(!tree.insert_pair(window(2), window(5), Direction::Right, bad));
+            assert_eq!(tree, before);
+        }
+        assert!(!tree.insert_pair(window(2), window(1), Direction::Right, 0.5));
+        assert_eq!(tree, before);
     }
 
     #[test]

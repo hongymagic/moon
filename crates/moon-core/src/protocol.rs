@@ -183,7 +183,7 @@ impl Request {
                 Some(
                     "focus" | "ungroup" | "borrow-here" | "return-borrowed" | "float" | "tile"
                     | "pin" | "unpin" | "scratchpad-stash" | "scratchpad-show" | "scratchpad-hide"
-                    | "scratchpad-release",
+                    | "scratchpad-release" | "remember-placement" | "forget-placement",
                 ) => &["type"],
                 Some("move-to-workspace") => &["type", "workspace", "follow"],
                 _ => {

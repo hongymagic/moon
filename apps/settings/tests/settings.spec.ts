@@ -4824,6 +4824,106 @@ test("bundled icon bytes preload on General before opening the first picker", as
   );
 });
 
+test("Remembering and forgetting a placement preserves the Settings draft and window identity", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await change(page, "Inner gap", "31");
+  const tile = host.desktop.windows[0]!;
+  Object.assign(tile.state, { can_remember_placement: true });
+  await navigate(page, "Overview");
+  const options = page.getByRole("button", {
+    name: "Options for Project notes",
+  });
+  const dialog = page.getByRole("dialog");
+  await page
+    .getByRole("button", { name: "Options for Research browser" })
+    .click();
+  await expect(
+    dialog.getByRole("button", { name: "Remember this placement" }),
+  ).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await options.click();
+  const remember = dialog.getByRole("button", {
+    name: "Remember this placement",
+  });
+  await expect(remember).toHaveAccessibleDescription(
+    /neighbouring app, side and split share/,
+  );
+  expect((await remember.boundingBox())!.height).toBeGreaterThanOrEqual(24);
+  Object.assign(tile.state, {
+    remembered_placement: {
+      kind: "tile",
+      neighbor: "editor",
+      side: "right",
+      share: 0.375,
+    },
+  });
+  await remember.press("Enter");
+  await expect(options).toBeFocused();
+  await options.click();
+  const forget = dialog.getByRole("button", { name: "Forget placement" });
+  await expect(forget).toHaveAccessibleDescription(
+    "37.5% of the pair, right of editor. Keep the usual workspace.",
+  );
+  await page.screenshot({
+    path: "../../target/settings-polish/remembered.png",
+    animations: "disabled",
+  });
+  Object.assign(tile.state, { remembered_placement: undefined });
+  await forget.click();
+  await expect(options).toBeFocused();
+  await options.click();
+  await expect(forget).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  const calls = host.calls.filter((c) => c.method === "window-action");
+  expect(calls.map((c) => c.params.action)).toEqual([
+    { type: "remember-placement" },
+    { type: "forget-placement" },
+  ]);
+  for (const call of calls) {
+    expect(call.params.target).toEqual({
+      id: tile.id,
+      process_id: tile.process_id,
+      process_birth: tile.process_birth,
+    });
+    expect(JSON.stringify(call.params)).not.toContain(tile.title);
+  }
+  await navigate(page, "General");
+  await expect(
+    page.getByRole("spinbutton", { name: "Inner gap", exact: true }),
+  ).toHaveValue("31");
+  expect(saveCalls(host)).toHaveLength(0);
+});
+
+test("A saved floating size is visible and can be forgotten even if the app is ambiguous", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const item = host.desktop.windows[0]!;
+  Object.assign(item.state, {
+    floating: true,
+    can_remember_placement: false,
+    remembered_placement: { kind: "float", size: { width: 812, height: 573 } },
+  });
+  Object.assign(item, {
+    placement: { initial_floating: true, mode_source: "saved-placement" },
+  });
+  await navigate(page, "Overview");
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByRole("button", { name: "Update remembered placement" }),
+  ).toHaveCount(0);
+  await expect(
+    dialog.getByRole("button", { name: "Forget placement" }),
+  ).toHaveAccessibleDescription(/812 × 573 px/);
+  await dialog.getByText("Why this window is here").click();
+  await expect(dialog).toContainText(
+    "used the placement you saved for this app",
+  );
+});
+
 test("Jump labels select identical titles in visual order and preserve guarded identities", async ({
   page,
 }) => {

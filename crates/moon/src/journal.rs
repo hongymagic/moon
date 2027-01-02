@@ -1,5 +1,6 @@
 //! Write-ahead recovery record. Persisted before the first effect on any window.
 mod layouts;
+pub(crate) mod placements;
 use anyhow::{Context, Result, bail};
 use layouts::Layouts;
 use moon_core::{geometry::Rect, ids::WindowId};

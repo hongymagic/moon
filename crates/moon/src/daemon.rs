@@ -33,7 +33,10 @@ use std::{
     io::Write,
     path::PathBuf,
     process::{self, Stdio},
-    sync::mpsc::{self, Receiver, Sender, SyncSender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender, SyncSender},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -552,6 +555,13 @@ fn run_session(
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
         daemon.sync_native_fullscreen()?;
         daemon.adopt_existing(Some(start))?;
+        // Do not place existing windows by enumeration order. After startup
+        // we know whether each candidate neighbour is unique.
+        let prefs = config_path(&daemon.options).with_extension("app-placements-v1.json");
+        match journal::placements::read(&prefs) {
+            Ok(placements) => daemon.world.app_placements = Arc::new(placements),
+            Err(error) => daemon.report(error.context("read app placements")),
+        }
         daemon.refresh_surfaces()?;
         if start == Start::Ordinary && daemon.desktop_active() {
             daemon.run_commands(daemon.world.config.hooks.startup.clone(), CommandSource::Hook)?;
@@ -3143,7 +3153,30 @@ impl Daemon {
                     self.check_desktop_guard(&generation, &revision)?;
                     self.check_interactive_action()?;
                     let id = self.check_target(&target)?;
-                    self.commit(Event::WindowAction { id, action }, "command")?;
+                    use moon_core::command::WindowAction;
+                    if matches!(
+                        action,
+                        WindowAction::RememberPlacement | WindowAction::ForgetPlacement
+                    ) {
+                        let started = Instant::now();
+                        let key = self.world.placement_key(id).context("Missing app identity")?;
+                        let mut transition =
+                            world::reduce(&self.world, Event::WindowAction { id, action })
+                                .map_err(anyhow::Error::msg)?;
+                        let path =
+                            config_path(&self.options).with_extension("app-placements-v1.json");
+                        let merged = journal::placements::update(
+                            &path,
+                            &key,
+                            self.world.app_placements.get(&key),
+                            transition.world.app_placements.get(&key),
+                        )
+                        .context("save app placement")?;
+                        transition.world.app_placements = Arc::new(merged);
+                        self.commit_transition(transition, "app-placement", started)?;
+                    } else {
+                        self.commit(Event::WindowAction { id, action }, "command")?;
+                    }
                     Ok(Value::Null)
                 }
                 moon_core::protocol::RequestAction::GroupTabs {
