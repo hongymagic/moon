@@ -5308,3 +5308,57 @@ test("Borrow here is absent on visible tiles and a stale loan is never retried",
     1,
   );
 });
+
+test("Overview shows both adjusted sizes and explains a size conflict", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [first, second, third] = host.desktop.windows;
+  first!.rect = { x: 0, y: 0, width: 720, height: 900 };
+  second!.rect = { x: 720, y: 0, width: 480, height: 900 };
+  host.desktop.workspaces[0]!.bounds = { x: 0, y: 0, width: 1200, height: 900 };
+  Object.assign(first!.state, { tile_minimum: { width: 720, height: 0 } });
+  third!.state.floating = true;
+  Object.assign(third!, {
+    placement: {
+      initial_workspace: 2,
+      workspace_source: "active-workspace",
+      initial_floating: false,
+      mode_source: "tiled",
+      mode_change: "placement-refused",
+      size_conflict: {
+        requested: { width: 480, height: 900 },
+        observed: { width: 720, height: 900 },
+      },
+    },
+  });
+  await navigate(page, "Overview");
+  await expect(
+    page.getByText("Code · 720 × 900 px", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Arc · 480 × 900 px", { exact: true }),
+  ).toBeVisible();
+  const dialog = page.getByRole("dialog");
+  const show = async (title: string) => {
+    await page
+      .getByRole("button", { name: `Options for ${title}` })
+      .press("Enter");
+    await dialog
+      .getByText("Why this window is here", { exact: true })
+      .press("Enter");
+  };
+  await show("Project notes");
+  await expect(dialog.getByText(/needs at least 720 px wide/)).toBeVisible();
+  await expect(dialog.getByText("Size conflict")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await show("Second project");
+  await expect(dialog.getByText("Size conflict")).toBeVisible();
+  await expect(
+    dialog.getByText(/720 × 900 px for a 480 × 900 px tile/),
+  ).toBeVisible();
+  await page.screenshot({
+    path: "../../target/settings-polish/size-conflict.png",
+    animations: "disabled",
+  });
+});
