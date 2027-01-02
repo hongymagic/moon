@@ -6,6 +6,8 @@ pub use minimum::SizeConflict;
 mod overlays;
 mod tabs;
 pub use tabs::TabGroup;
+mod preferences;
+pub use preferences::SavedPlacement;
 
 pub(crate) use launch::LaunchOrder;
 use launch::Reservations;
@@ -79,6 +81,7 @@ pub enum ModeSource {
     #[default]
     Unknown,
     Tiled,
+    Remembered,
     Dialog,
     Rule,
 }
@@ -217,6 +220,8 @@ pub struct World {
     /// Portable layouts and live launches have separate lifetimes from recovery.
     #[serde(skip)]
     pub saved_layouts: Arc<BTreeMap<String, SavedLayout>>,
+    #[serde(skip)]
+    pub saved_placements: Arc<BTreeMap<String, SavedPlacement>>,
     #[serde(skip)]
     reservations: BTreeMap<WorkspaceId, Reservations>,
     // Preserve automatic assignments across a temporarily disconnected display.
@@ -450,6 +455,9 @@ impl World {
             revision: 0,
             app_workspaces: previous.map(|world| world.app_workspaces.clone()).unwrap_or_default(),
             saved_layouts: previous.map(|world| world.saved_layouts.clone()).unwrap_or_default(),
+            saved_placements: previous
+                .map(|world| world.saved_placements.clone())
+                .unwrap_or_default(),
             reservations: BTreeMap::new(),
             disconnected_workspaces: previous
                 .map(|world| world.disconnected_workspaces.clone())
@@ -532,12 +540,26 @@ impl World {
             .as_ref()
             .and_then(|app| self.app_workspaces.get(app))
             .and_then(|name| self.workspace_named(name).ok());
-        let workspace = launch.or(remembered).unwrap_or(self.active[&monitor]);
+        let ordinary = launch.or(remembered).unwrap_or(self.active[&monitor]);
+        let (workspace, preference) = if !app_dialog
+            && pending.is_none()
+            && !self.saved_placements.is_empty()
+            && let Some(target) = self.preference_workspace(ordinary, &commands)
+            && let Some(preference) = self.reopen_placement(&info, target)
+        {
+            (target, Some(preference))
+        } else {
+            (ordinary, None)
+        };
         info.monitor = self.workspaces[workspace.index()].monitor;
         let area = self.monitor(info.monitor).unwrap().work_area;
         let id = info.id;
         let rect = info.rect;
-        let floating = app_dialog && rule_floating(&commands).is_none();
+        let saved_size = match preference {
+            Some(preferences::Reopen::Float(size)) => Some(size),
+            _ => None,
+        };
+        let floating = saved_size.is_some() || (app_dialog && rule_floating(&commands).is_none());
         let mut placement = PlacementReason {
             workspace_source: if app_dialog {
                 WorkspaceSource::InvokingDialog
@@ -548,7 +570,13 @@ impl World {
             } else {
                 WorkspaceSource::ActiveWorkspace
             },
-            mode_source: if floating { ModeSource::Dialog } else { ModeSource::Tiled },
+            mode_source: if saved_size.is_some() {
+                ModeSource::Remembered
+            } else if floating {
+                ModeSource::Dialog
+            } else {
+                ModeSource::Tiled
+            },
             ..Default::default()
         };
         let dialog_geometry_rule = app_dialog
@@ -578,7 +606,14 @@ impl World {
             // A reservation has its own slot. Keep any direction hint on the
             // focused window for the next ordinary admission.
             let anchor = self.workspaces[workspace.index()].focused.filter(|_| launch.is_none());
-            self.workspaces[workspace.index()].tree.insert(id, anchor);
+            let tree = &mut self.workspaces[workspace.index()].tree;
+            if let Some(preferences::Reopen::Tile(target, side, share)) = preference
+                && tree.reopen_at(id, target, side, share)
+            {
+                placement.mode_source = ModeSource::Remembered;
+            } else {
+                tree.insert(id, anchor);
+            }
         }
         // Resolve the display before pinning. Both orders of 'pin' and a
         // workspace assignment must keep the window on the requested display.
@@ -632,7 +667,7 @@ impl World {
             let bounds = if app_dialog {
                 dialog_rect(rect, area)
             } else {
-                area.centered(Size { width: rect.width, height: rect.height })
+                area.centered(saved_size.unwrap_or(Size { width: rect.width, height: rect.height }))
             };
             self.windows.get_mut(&id).unwrap().floating_rect = bounds;
         }
@@ -1750,6 +1785,8 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                         focus_requested = true;
                     }
                 }
+                WindowAction::RememberPlacement => next.remember_placement(id)?,
+                WindowAction::ForgetPlacement => next.forget_placement(id)?,
                 WindowAction::BorrowHere => next.borrow_here(id)?,
                 WindowAction::ReturnBorrowed => {
                     if next.borrowed_window() != Some(id) {

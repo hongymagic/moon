@@ -696,6 +696,7 @@ try {
             Record-Pass 'exit restores all four original frames, DPI and visibility and clears the journal'
         } else {
             Record-Pass 'workspace tools restore the pinned, stashed and tiled helpers on exit'
+            if (!$ProtectedCompanion) { Test-RememberedPlacement }
         }
         return
     }

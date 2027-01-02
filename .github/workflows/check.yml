@@ -194,6 +194,11 @@ jobs:
           ./scripts/validate-startup.ps1 -ReportPath "$PWD/target/startup-preference-checks.json"
           ./scripts/validate-install-shell.ps1 -ReportPath "$PWD/target/install-shell-checks.json"
           ./scripts/setup.ps1 -CompileOnly
+      - name: Prepare Arm64 for window and app restart tests
+        if: matrix.arch == 'arm64'
+        env:
+          MOON_TEST_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/ci/prepare-arm-desktop.ps1 -BeforeInput
       - name: Real window integration
         shell: pwsh
         run: ./scripts/integration.ps1 -BuildDirectory "$PWD/target/$env:WINDOWS_TARGET/release"
@@ -214,6 +219,11 @@ jobs:
         if: ${{ !cancelled() && steps.release_apps.outcome == 'success' }}
         shell: powershell
         run: ./scripts/integration.ps1 -BuildDirectory "$PWD/target/$env:WINDOWS_TARGET/release" -StartupAssignmentOnly -ReportPath "$PWD/target/startup-assignment-results.json"
+      - name: Prepare Arm64 for workspace and keyboard tests
+        if: matrix.arch == 'arm64'
+        env:
+          MOON_TEST_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/ci/prepare-arm-desktop.ps1 -BeforeInput
       - name: Workspace carousel integration
         if: ${{ !cancelled() && steps.release_apps.outcome == 'success' }}
         shell: powershell
