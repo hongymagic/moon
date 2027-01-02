@@ -175,7 +175,7 @@ mod tests {
     use super::*;
     use crate::{
         command::WindowAction,
-        desktop::LayoutUndo,
+        desktop::{HistoryStep, LayoutUndo},
         world::{
             DropZone, Event, reduce,
             tests::{apply, monitor, window},
@@ -239,6 +239,13 @@ mod tests {
         assert!(restored.tab_groups.is_empty());
         assert_eq!(restored.workspaces, before.workspaces);
         assert!(restored.plan().placements.iter().all(|p| p.visible && !p.parked_tab));
+        undo.committed(HistoryStep::Undo);
+        let redone = undo.step(&restored, HistoryStep::Redo).unwrap().world;
+        assert_eq!(redone.tab_groups.len(), 1);
+        assert_eq!(redone.tab_groups[0].members, vec![WindowId(2), WindowId(3)]);
+        assert_eq!(redone.tab_groups[0].active, WindowId(3));
+        assert_eq!(frame(&redone, 1), editor);
+        assert_eq!(frame(&redone, 3), slot);
     }
 
     #[test]

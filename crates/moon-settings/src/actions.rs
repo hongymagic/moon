@@ -9,6 +9,7 @@ pub fn request(method: &str, params: &Value) -> Result<Value, String> {
             ("tile-drop", &["generation", "revision", "source", "target", "zone", "preview"])
         }
         "layout-undo" => ("undo", &["generation", "revision"]),
+        "layout-redo" => ("redo", &["generation", "revision"]),
         "desktop-action" => ("control", &["generation", "revision", "action"]),
         _ => return Err("This desktop action is not supported.".into()),
     };
@@ -25,6 +26,15 @@ pub fn request(method: &str, params: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redo_is_guarded_and_cannot_carry_commands() {
+        let mut params = json!({"generation":"7:42","revision":"6"});
+        assert_eq!(request("layout-redo", &params).unwrap()["method"], "redo");
+        params["commands"] = json!(["close"]);
+        assert!(request("layout-redo", &params).is_err());
+        assert!(request("layout-redo", &json!({"generation":"7:42"})).is_err());
+    }
 
     #[test]
     fn shortcut_guide_uses_the_guarded_control_without_command_text() {

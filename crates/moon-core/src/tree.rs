@@ -73,6 +73,20 @@ pub struct Tree {
 }
 
 impl Tree {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<Option<Node>>()
+            + self.free.capacity() * size_of::<NodeId>()
+            + self
+                .nodes
+                .iter()
+                .flatten()
+                .map(|node| match &node.kind {
+                    Kind::Split { children, .. } => children.capacity() * size_of::<NodeId>(),
+                    Kind::Leaf { .. } => 0,
+                })
+                .sum::<usize>()
+            + (self.leaves.len() * 3 + 11) * (size_of::<(WindowId, NodeId)>() + size_of::<usize>())
+    }
     pub fn new(axis: Axis) -> Self {
         let root =
             Node { parent: None, share: 1.0, kind: Kind::Split { axis, children: Vec::new() } };
