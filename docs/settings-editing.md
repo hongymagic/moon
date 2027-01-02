@@ -134,6 +134,23 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
+### Remember one app's placement
+
+Use **Overview → Options → Remember this placement** on a floating window or a
+tile beside a single identifiable app. Moon saves the floating size or the
+neighbouring app, side and share of the pair. Choose **Update remembered
+placement** to replace it or **Forget placement** to clear it. Neither changes
+the app's usual workspace. You can also use `moon window ID remember-placement`
+and `moon window ID forget-placement`.
+
+This applies when you open an app independently after Moon starts. Rules and
+configured launch layouts take priority. If the app is already open or its
+neighbour is missing, ambiguous, unavailable or on another workspace, Moon
+uses ordinary placement. A floating size is centred and limited to the work
+area. The preference file beside your config (for example,
+`config.app-placements-v1.json`) contains executable stems and layout data.
+Moon omits window titles, document paths, command lines and window handles.
+
 ### Swap and split
 
 Drag a tile or its row handle over another tile. Drop in the center to exchange

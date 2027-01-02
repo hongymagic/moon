@@ -1,6 +1,9 @@
 //! Single-writer state machine. Every OS effect is described by a Plan.
 mod launch;
 mod overlays;
+mod placement;
+use placement::Recall;
+pub use placement::RememberedPlacement;
 
 pub(crate) use launch::LaunchOrder;
 use launch::Reservations;
@@ -72,6 +75,7 @@ pub enum ModeSource {
     #[default]
     Unknown,
     Tiled,
+    SavedPlacement,
     Dialog,
     Rule,
 }
@@ -193,6 +197,8 @@ pub struct World {
     // App placement history outlives the recovery journal and is stored separately.
     #[serde(skip)]
     pub app_workspaces: Arc<BTreeMap<String, String>>,
+    #[serde(skip)]
+    pub app_placements: Arc<BTreeMap<String, RememberedPlacement>>,
     /// Portable layouts and live launches have separate lifetimes from recovery.
     #[serde(skip)]
     pub saved_layouts: Arc<BTreeMap<String, SavedLayout>>,
@@ -412,6 +418,7 @@ impl World {
             mode: "default".into(),
             revision: 0,
             app_workspaces: previous.map(|world| world.app_workspaces.clone()).unwrap_or_default(),
+            app_placements: previous.map(|world| world.app_placements.clone()).unwrap_or_default(),
             saved_layouts: previous.map(|world| world.saved_layouts.clone()).unwrap_or_default(),
             reservations: BTreeMap::new(),
             disconnected_workspaces: previous
@@ -498,7 +505,13 @@ impl World {
         let area = self.monitor(info.monitor).unwrap().work_area;
         let id = info.id;
         let rect = info.rect;
-        let floating = app_dialog && rule_floating(&commands).is_none();
+        let recall = if !app_dialog && commands.is_empty() && pending.is_none() {
+            self.recall_placement(&info, workspace)
+        } else {
+            None
+        };
+        let floating = matches!(recall, Some(Recall::Float(_)))
+            || (app_dialog && rule_floating(&commands).is_none());
         let mut placement = PlacementReason {
             workspace_source: if app_dialog {
                 WorkspaceSource::InvokingDialog
@@ -509,7 +522,13 @@ impl World {
             } else {
                 WorkspaceSource::ActiveWorkspace
             },
-            mode_source: if floating { ModeSource::Dialog } else { ModeSource::Tiled },
+            mode_source: if matches!(recall, Some(Recall::Float(_))) {
+                ModeSource::SavedPlacement
+            } else if floating {
+                ModeSource::Dialog
+            } else {
+                ModeSource::Tiled
+            },
             ..Default::default()
         };
         let dialog_geometry_rule = app_dialog
@@ -539,7 +558,14 @@ impl World {
             // A reservation has its own slot. Keep any direction hint on the
             // focused window for the next ordinary admission.
             let anchor = self.workspaces[workspace.index()].focused.filter(|_| launch.is_none());
-            self.workspaces[workspace.index()].tree.insert(id, anchor);
+            let tree = &mut self.workspaces[workspace.index()].tree;
+            if let Some(Recall::Tile(neighbor, side, share)) = recall
+                && tree.insert_pair(neighbor, id, side, share)
+            {
+                placement.mode_source = ModeSource::SavedPlacement;
+            } else {
+                tree.insert(id, anchor);
+            }
         }
         // Resolve the display before pinning. Both orders of 'pin' and a
         // workspace assignment must keep the window on the requested display.
@@ -590,7 +616,9 @@ impl World {
             let area =
                 self.monitor(self.workspaces[window.workspace.index()].monitor).unwrap().work_area;
             // Rules may route the dialog back to the display where the application positioned it.
-            let bounds = if app_dialog {
+            let bounds = if let Some(Recall::Float(size)) = recall {
+                area.centered(size)
+            } else if app_dialog {
                 dialog_rect(rect, area)
             } else {
                 area.centered(Size { width: rect.width, height: rect.height })
@@ -1593,7 +1621,9 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             {
                 return Err("Show this scratchpad window before changing it".into());
             }
-            if let Some(command) = action.into_command() {
+            if matches!(action, WindowAction::RememberPlacement | WindowAction::ForgetPlacement) {
+                next.edit_placement(id, action == WindowAction::RememberPlacement)?;
+            } else if let Some(command) = action.into_command() {
                 next.command(command, &mut effects, Some(id))?;
             } else {
                 next.focus_window(id);

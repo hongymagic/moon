@@ -128,6 +128,35 @@ fn centered_tile_reflows_and_balance_can_be_undone_after_cycling() -> Result<()>
     })
 }
 
+#[test]
+fn remembered_pair_restores_the_same_native_width_with_a_new_handle() -> Result<()> {
+    use moon_core::command::WindowAction;
+    on_private_desktop(|f| {
+        let [editor, original, relaunched] = f.ids;
+        // The fixture windows share a test process. Give them distinct stems
+        // while retaining their actual coordinates, process IDs and handles.
+        let admit = |id, name: &str| -> Result<Event> {
+            let mut info = window_info(id)?;
+            info.process = name.into();
+            Ok(Event::WindowAdded(info))
+        };
+        f.event(admit(editor, "editor")?)?;
+        f.event(admit(original, "terminal")?)?;
+        f.command("resize width -12%")?;
+        let before = (window_rect(editor)?, window_rect(original)?);
+        assert!(before.1.width < before.0.width);
+        f.event(Event::WindowAction { id: original, action: WindowAction::RememberPlacement })?;
+        f.event(Event::WindowRemoved(original))?;
+        fallback_visibility(original, true)?;
+        f.event(admit(relaunched, "TERMINAL")?)?;
+        assert_eq!((window_rect(editor)?, window_rect(relaunched)?), before);
+        f.event(Event::WindowAction { id: relaunched, action: WindowAction::ForgetPlacement })?;
+        assert!(f.world.app_placements.is_empty());
+        assert!(f.world.app_workspaces.contains_key("terminal"));
+        Ok(())
+    })
+}
+
 fn set_app_cloak(id: WindowId, enabled: bool) -> Result<()> {
     let cloak = windows::core::BOOL::from(enabled);
     unsafe {

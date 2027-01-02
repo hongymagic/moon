@@ -75,6 +75,19 @@ function Test-WorkspaceTools {
     if ($sizes.Maximum - $sizes.Minimum -gt 2) { throw 'Balance left unequal tiles.' }
     Record-Pass 'workspace-local cycling and balance match the native layout'
 
+    # All four helpers share the same process. No particular one may be
+    # picked as this app's future placement.
+    if (@((Invoke-Moon query desktop).windows | Where-Object { $_.state.can_remember_placement }).Count) {
+        throw 'An ambiguous app could be remembered.'
+    }
+    try {
+        $null = Invoke-Moon window $b remember-placement
+        throw 'An ambiguous placement was accepted.'
+    } catch {
+        if ($_.Exception.Message -notmatch 'single floating app') { throw }
+    }
+    Record-Pass 'ambiguous native app placements are refused'
+
     $report = Invoke-Moon query report
     if ($report.windows.Count -ne 4 -or $report.mismatches -ne 0 -or $report.unavailable -ne 0 -or $report.switch_pending) {
         throw 'Diagnostic report did not confirm the four settled windows.'

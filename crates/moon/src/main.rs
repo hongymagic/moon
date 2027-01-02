@@ -322,6 +322,8 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
         .context("Use moon window ID ACTION. See moon help for supported actions")?;
     let action = match action {
         [action] if action == "focus" => WindowAction::Focus,
+        [action] if action == "remember-placement" => WindowAction::RememberPlacement,
+        [action] if action == "forget-placement" => WindowAction::ForgetPlacement,
         [action] if action == "float" => WindowAction::Float,
         [action] if action == "tile" => WindowAction::Tile,
         [action] if action == "pin" => WindowAction::Pin,
@@ -381,6 +383,7 @@ moon settings                Open Moon Settings\n\
 moon overview                Search and arrange managed windows\n\
 moon undo                    Undo the last deliberate layout change\n\
 moon window ID focus|float|tile|move-to-workspace NAME [--follow]\n\
+moon window ID remember-placement|forget-placement\n\
 moon window ID pin|unpin|scratchpad-stash|scratchpad-show|scratchpad-hide|scratchpad-release\n\
 moon pin|unpin|toggle-pin     Keep a float visible across workspaces on its monitor\n\
 moon scratchpad stash|show|hide|release|toggle\n\

@@ -1390,7 +1390,7 @@ type PlacementHistory = {
     | "rule"
     | "workspace-launch";
   workspace_rule: number | null;
-  mode_source: "unknown" | "tiled" | "dialog" | "rule";
+  mode_source: "unknown" | "tiled" | "dialog" | "rule" | "saved-placement";
   mode_rule: number | null;
   workspace_change: "manual" | "workspace-removed" | "workspace-launch" | null;
   mode_change: "manual" | "placement-refused" | "dialog" | null;
@@ -1413,6 +1413,15 @@ type DesktopWindow = {
     floating: boolean;
     fullscreen: boolean;
     suspended: boolean;
+    can_remember_placement?: boolean;
+    remembered_placement?:
+      | { kind: "float"; size: { width: number; height: number } }
+      | {
+          kind: "tile";
+          neighbor: string;
+          side: "left" | "right" | "up" | "down";
+          share: number;
+        };
     can_drop?: boolean;
     pinned?: boolean;
     scratchpad?: boolean;
@@ -1464,6 +1473,8 @@ const dropZones = [
 type DropZone = (typeof dropZones)[number][0];
 type TileDrop = { type: "tile-drop"; target: DesktopWindow; zone: DropZone };
 type WindowTool =
+  | "remember-placement"
+  | "forget-placement"
   | "pin"
   | "unpin"
   | "scratchpad-stash"
@@ -1988,6 +1999,10 @@ function describeWindowAction(
       return `${window.process} is now floating.`;
     case "tile":
       return `${window.process} is now tiled.`;
+    case "remember-placement":
+      return `Remembered the placement for ${window.process}.`;
+    case "forget-placement":
+      return `Forgot the placement for ${window.process}. Workspace routing stays the same.`;
     case "pin":
       return `Pinned ${window.process} across workspaces on this monitor.`;
     case "unpin":
@@ -2466,6 +2481,7 @@ function placementDetails(window: DesktopWindow): HTMLDetailsElement {
   if (history?.initial_floating != null) {
     const source = {
       tiled: "Moon used the default layout.",
+      "saved-placement": "Moon used the placement you saved for this app.",
       dialog: "Moon recognized an application dialog.",
       rule: history.mode_rule
         ? `Rule ${history.mode_rule} set this behavior.`
@@ -2681,6 +2697,35 @@ function windowDetails(window: DesktopWindow): void {
       group.append(hint, run);
       tools.append(group);
     };
+    const saved = window.state.remembered_placement;
+    if (window.state.can_remember_placement) {
+      addTool(
+        saved ? "Update remembered placement" : "Remember this placement",
+        window.state.floating
+          ? "Save this size on this PC for the next time the app opens."
+          : "Save the neighbouring app, side and split share on this PC. Titles and paths stay out of the saved placement.",
+        "remember-placement",
+        true,
+      );
+    }
+    if (saved && !hiddenScratchpad(window)) {
+      const side = {
+        left: "left of",
+        right: "right of",
+        up: "above",
+        down: "below",
+      };
+      const detail =
+        saved.kind === "float"
+          ? `Floating at ${saved.size.width} × ${saved.size.height} px`
+          : `${Math.round(saved.share * 1000) / 10}% of the pair, ${side[saved.side]} ${saved.neighbor}`;
+      addTool(
+        "Forget placement",
+        `${detail}. Keep the usual workspace.`,
+        "forget-placement",
+        true,
+      );
+    }
     if (pinned)
       addTool(
         "Unpin window",
@@ -5890,7 +5935,7 @@ const searchIndex: [
   [
     "Overview",
     "Find and arrange windows",
-    "apps titles search window move floating undo layout pin pinned unpin scratchpad stash hide release",
+    "apps titles search window move floating undo layout remember forget placement pin pinned unpin scratchpad stash hide release",
   ],
   [
     "Workspaces",

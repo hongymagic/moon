@@ -67,6 +67,9 @@ pub struct CatalogWindow {
 }
 #[derive(Debug, Serialize)]
 pub struct WindowStatus {
+    pub can_remember_placement: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remembered_placement: Option<crate::world::RememberedPlacement>,
     pub can_drop: bool,
     pub can_pin: bool,
     pub can_stash: bool,
@@ -265,6 +268,11 @@ pub fn catalog(
             monitor_id: workspace.monitor.0.to_string(),
             rect,
             state: WindowStatus {
+                can_remember_placement: !session_suspended
+                    && world.placement_candidate(id).is_some(),
+                remembered_placement: world
+                    .placement_key(id)
+                    .and_then(|key| world.app_placements.get(&key).cloned()),
                 can_drop: !session_suspended && world.can_drop(id),
                 can_pin: !session_suspended && world.can_pin(id),
                 can_stash: !session_suspended && world.can_stash(id),
