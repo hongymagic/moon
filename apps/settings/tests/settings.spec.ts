@@ -5115,3 +5115,129 @@ for (const opener of ["Options for Project notes", "Arrange Project notes"]) {
     expect(drops(host, false)).toHaveLength(0);
   });
 }
+
+test("Borrow here labels the home tile and returns with the same guarded identity", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const guest = host.desktop.windows[2]!;
+  Object.assign(guest.state, { can_borrow: true });
+  await navigate(page, "Overview");
+  const options = page.getByRole("button", {
+    name: "Options for Second project",
+  });
+  const dialog = page.getByRole("dialog");
+  await options.click();
+  const borrow = dialog.getByRole("button", { name: "Borrow here" });
+  await expect(borrow).toHaveAccessibleDescription(/workspace 1 .*place on 2/);
+  const home = { ...guest.rect };
+  Object.assign(guest.state, {
+    can_borrow: false,
+    borrowed_on: "1",
+    home_rect: home,
+    visible: true,
+    focused: true,
+    can_drop: false,
+    can_pin: false,
+    can_stash: false,
+  });
+  guest.rect = { ...home, x: 640, width: 640 };
+  host.desktop.windows[0]!.state.focused = false;
+  host.desktop.windows[0]!.rect.width = 640;
+  host.desktop.windows[1]!.rect = { ...home, x: 1280, width: 640 };
+  host.desktop.undo.available = false;
+  host.desktop.undo.reason =
+    "Return the borrowed window before changing layout history";
+  await borrow.press("Enter");
+  await expect(
+    page.getByRole("button", { name: "Undo layout" }),
+  ).toBeDisabled();
+  await expect(options).toBeFocused();
+  const card = page.locator('.workspace-card[data-workspace="1"]');
+  const back = card.getByRole("button", { name: "Return to 2" });
+  await expect(back).toHaveAccessibleDescription(/Second project/);
+  const frame = (await card.boundingBox())!;
+  const control = (await back.boundingBox())!;
+  expect(
+    frame.x + frame.width - (control.x + control.width),
+  ).toBeGreaterThanOrEqual(12);
+  await expect(card.locator(".window-preview")).toHaveCount(3);
+  await expect(page.locator(".borrowed-home")).toContainText("Borrowed");
+  await expect(
+    page.getByText("Code · Borrowed on 1", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Move Second project", exact: true }),
+  ).toBeDisabled();
+  await page.screenshot({
+    path: "../../target/settings-polish/borrow-here.png",
+    animations: "disabled",
+  });
+  await options.click();
+  await expect(
+    dialog.getByRole("button", { name: "Float window" }),
+  ).toHaveCount(0);
+  await expect(
+    dialog.getByRole("button", { name: "Return to 2" }),
+  ).toBeEnabled();
+  await page.keyboard.press("Escape");
+  Object.assign(guest.state, {
+    borrowed_on: null,
+    home_rect: null,
+    visible: false,
+    focused: false,
+    can_borrow: true,
+  });
+  guest.rect = home;
+  host.desktop.undo.available = true;
+  host.desktop.undo.reason = null;
+  await back.press("Enter");
+  await expect(options).toBeFocused();
+  await expect(back).toHaveCount(0);
+  expect(
+    host.calls.filter((c) => c.method === "window-action").map((c) => c.params),
+  ).toEqual(
+    ["borrow-here", "return-borrowed"].map((type) => ({
+      generation: host.desktop.generation,
+      revision: host.desktop.revision,
+      target: {
+        id: guest.id,
+        process_id: guest.process_id,
+        process_birth: guest.process_birth,
+      },
+      action: { type },
+    })),
+  );
+});
+
+test("Borrow here is absent on visible tiles and a stale loan is never retried", async ({
+  page,
+}) => {
+  const host = await open(page);
+  Object.assign(host.desktop.windows[2]!.state, { can_borrow: true });
+  await navigate(page, "Overview");
+  await page
+    .getByRole("button", { name: "Options for Research browser" })
+    .click();
+  await expect(page.getByRole("button", { name: "Borrow here" })).toHaveCount(
+    0,
+  );
+  await page.keyboard.press("Escape");
+  await page
+    .getByRole("button", { name: "Options for Second project" })
+    .click();
+  host.methodErrors["window-action"] = {
+    code: "stale",
+    message: "This window closed.",
+    help: "Choose another window.",
+  };
+  host.desktop.windows.pop();
+  await page.getByRole("button", { name: "Borrow here" }).click();
+  await expect(page.getByRole("alert")).toContainText("This window closed.");
+  await expect(
+    page.getByRole("button", { name: "Options for Second project" }),
+  ).toHaveCount(0);
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    1,
+  );
+});

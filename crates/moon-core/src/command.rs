@@ -186,6 +186,8 @@ impl Command {
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum WindowAction {
     Focus,
+    BorrowHere,
+    ReturnBorrowed,
     MoveToWorkspace { workspace: String, follow: bool },
     Float,
     Tile,
@@ -200,7 +202,9 @@ pub enum WindowAction {
 impl WindowAction {
     pub(crate) fn into_command(self) -> Option<Command> {
         Some(match self {
-            Self::Focus | Self::ScratchpadName { .. } => return None,
+            Self::Focus | Self::ScratchpadName { .. } | Self::BorrowHere | Self::ReturnBorrowed => {
+                return None;
+            }
             Self::MoveToWorkspace { workspace, follow } => {
                 Command::MoveToWorkspace { workspace, follow }
             }
