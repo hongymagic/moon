@@ -3,6 +3,7 @@ mod update;
 
 use crate::{
     Options, config_path,
+    frame_limits::{self, Refusal, Response as FrameResponse},
     handoff::{Applied, Handoff, Target, frames_match},
     journal::{self, Journal, OriginalWindow, UpdateHandoff, WorkspaceHistory},
     load_config,
@@ -84,7 +85,8 @@ struct Daemon {
     quit: bool,
     restart: bool,
     provider_config: Sender<moon_core::config::Config>,
-    refusals: BTreeMap<WindowId, u8>,
+    refusals: BTreeMap<WindowId, Refusal>,
+    minimum_checks: BTreeMap<WindowId, Instant>,
     placement_started: BTreeMap<WindowId, Instant>,
     pending_input: VecDeque<Instant>,
     workspace_shortcuts: WorkspaceShortcuts,
@@ -533,6 +535,7 @@ fn run_session(
         restart: false,
         provider_config,
         refusals: BTreeMap::new(),
+        minimum_checks: BTreeMap::new(),
         placement_started: BTreeMap::new(),
         pending_input: VecDeque::new(),
         workspace_shortcuts: WorkspaceShortcuts::default(),
@@ -2047,6 +2050,7 @@ impl Daemon {
             self.dialog_resizes.retain(|id, _| live.contains(id));
             self.placement_started.retain(|id, _| live.contains(id));
             self.refusals.retain(|id, _| live.contains(id));
+            self.minimum_checks.retain(|id, _| self.world.tile_minimum(*id).is_some());
             if self.handoff.is_running()
                 && (workspace_changed || self.handoff.pending.is_some() || self.handoff_retry)
             {
@@ -2712,6 +2716,7 @@ impl Daemon {
             }
             for placement in self.world.plan().placements {
                 if self.drag.source() == Some(placement.id) {
+                    self.refusals.remove(&placement.id);
                     continue;
                 }
                 if !placement.visible {
@@ -2738,41 +2743,106 @@ impl Daemon {
                     self.reconcile_dialog_frame(&placement);
                     continue;
                 }
-                if let Ok(actual) = platform::window_rect(placement.id) {
-                    let target = placement.rect;
-                    if !frames_match(actual, target) {
-                        // SetWindowPos posts to another thread. Maintenance may
-                        // run in the same turn; an unsettled move is not a refusal.
-                        if self
-                            .placement_started
-                            .get(&placement.id)
-                            .is_some_and(|started| started.elapsed() < Duration::from_millis(100))
-                        {
-                            continue;
-                        }
-                        let attempts = self.refusals.entry(placement.id).or_default();
-                        *attempts += 1;
-                        if *attempts >= 3 {
-                            self.diagnostics.failed(
-                                self.world.revision,
-                                Some(placement.id),
-                                "frame-refused",
-                            );
-                            self.commit(
-                                Event::PlacementRejected(placement.id),
-                                "placement-refused",
-                            )?;
-                            self.refusals.remove(&placement.id);
-                        } else {
-                            platform::place_if(placement.id, target, || {
-                                self.desktop_active() && self.owns_native_window(placement.id)
-                            })?;
-                            self.placement_started.insert(placement.id, Instant::now());
-                        }
-                    } else {
-                        self.refusals.remove(&placement.id);
-                        self.placement_started.remove(&placement.id);
+                let revision = self.world.revision;
+                self.check_tile_frame(&placement)?;
+                // A successful adjustment or fallback has replaced this whole plan.
+                if self.world.revision != revision {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_tile_frame(&mut self, placement: &Placement) -> Result<()> {
+        use moon_core::geometry::Size;
+        let id = placement.id;
+        let target = placement.rect;
+        if placement.fullscreen
+            || self.world.windows[&id].app_dialog
+            || self.world.presenting_on(
+                self.world.workspaces[self.world.windows[&id].workspace.index()].monitor,
+            )
+            || self
+                .placement_started
+                .get(&id)
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(100))
+        {
+            return Ok(());
+        }
+        let Ok(actual) = platform::window_rect(id) else {
+            self.refusals.remove(&id);
+            return Ok(());
+        };
+        let matched = frames_match(actual, target);
+        let limit = self.world.tile_minimum(id);
+        if actual.is_empty() || ((!matched || limit.is_some()) && platform::moving_or_sizing(id)) {
+            self.refusals.remove(&id);
+            return Ok(());
+        }
+
+        // A smaller window during the first placement could be a stale
+        // native frame. Only a previously accepted tile can relax this way.
+        let shrank = limit.is_some_and(|limit| {
+            !self.placement_started.contains_key(&id)
+                && frame_limits::relaxed(limit, Size { width: actual.width, height: actual.height })
+        });
+        if let Some(limit) = limit {
+            let released = self.minimum_checks.get_mut(&id).is_some_and(|last| {
+                if last.elapsed() < Duration::from_secs(2) {
+                    return false;
+                }
+                *last = Instant::now();
+                platform::minimum_frame_size(id)
+                    .is_some_and(|size| frame_limits::relaxed(limit, size))
+            });
+            if released {
+                self.refusals.remove(&id);
+                return self.commit(Event::MinimumReleased(id), "minimum-released");
+            }
+        }
+        if matched {
+            self.refusals.remove(&id);
+            self.placement_started.remove(&id);
+            return Ok(());
+        }
+
+        match self.refusals.entry(id).or_default().observe(target, actual) {
+            FrameResponse::Wait => {}
+            FrameResponse::Reposition if shrank => {}
+            FrameResponse::Reposition => {
+                platform::place_if(id, target, || {
+                    self.desktop_active() && self.owns_native_window(id)
+                })?;
+                self.placement_started.insert(id, Instant::now());
+            }
+            response => {
+                self.refusals.remove(&id);
+                if shrank {
+                    return self.commit(Event::MinimumReleased(id), "minimum-released");
+                }
+                let (event, kind) = match response {
+                    FrameResponse::Adjust(actual) => {
+                        (Event::SizeRefused { id, target, actual }, "size-refused")
                     }
+                    _ if limit.is_some()
+                        && (actual.width.abs_diff(target.width) > 1
+                            || actual.height.abs_diff(target.height) > 1) =>
+                    {
+                        let size = Size { width: actual.width, height: actual.height };
+                        (Event::SizeRefused { id, target, actual: size }, "size-refused")
+                    }
+                    _ => (Event::PlacementRejected(id), "placement-refused"),
+                };
+                self.commit(event, kind)?;
+                if self.world.windows[&id].floating {
+                    self.diagnostics.failed(self.world.revision, Some(id), "frame-refused");
+                } else if let Some(limit) = self.world.tile_minimum(id)
+                    && self.owns_native_window(id)
+                    && platform::minimum_frame_size(id)
+                        .is_some_and(|reply| frame_limits::confirms(limit, reply))
+                {
+                    self.minimum_checks.insert(id, Instant::now());
                 }
             }
         }
