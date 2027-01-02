@@ -53,6 +53,7 @@ pub enum PlatformEvent {
     Commands {
         /// The matched configuration entry. Never forward the raw input event.
         chord: KeyChord,
+        repeated: bool,
         commands: Arc<[String]>,
         received: std::time::Instant,
         foreground: Option<WindowId>,
@@ -788,6 +789,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                         && sender
                             .send(PlatformEvent::Commands {
                                 chord,
+                                repeated: was_swallowed,
                                 commands,
                                 received,
                                 foreground,
@@ -1804,28 +1806,25 @@ mod tests {
         };
         let default_routes = test_bindings.clone();
         let hook = Hooks::start(test_bindings, sender, true)?;
-        let expect =
-            |expected: &[String]| -> std::result::Result<KeyChord, Box<dyn std::error::Error>> {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                loop {
-                    if Instant::now() >= deadline {
-                        return Err(
-                            format!("expected {expected:?} trigger was not received").into()
-                        );
-                    }
-                    if let Ok(PlatformEvent::Commands { chord, commands, .. }) =
-                        receiver.recv_timeout(Duration::from_millis(10))
-                    {
-                        if commands.as_ref() != expected {
-                            return Err(format!(
-                                "modifier mismatch: expected {expected:?}, received {commands:?}"
-                            )
-                            .into());
-                        }
-                        return Ok(chord);
-                    }
+        let expect = |expected: &[String]| -> std::result::Result<_, Box<dyn std::error::Error>> {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(format!("expected {expected:?} trigger was not received").into());
                 }
-            };
+                if let Ok(PlatformEvent::Commands { chord, commands, repeated, .. }) =
+                    receiver.recv_timeout(Duration::from_millis(10))
+                {
+                    if commands.as_ref() != expected {
+                        return Err(format!(
+                            "modifier mismatch: expected {expected:?}, received {commands:?}"
+                        )
+                        .into());
+                    }
+                    return Ok((chord, repeated));
+                }
+            }
+        };
         let modified = ["modified".to_owned()];
         let plain = ["plain".to_owned()];
         let renew = || -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -1871,10 +1870,10 @@ mod tests {
             // A consumed down stays consumed across renewal and modifier release,
             // while repetition of the same chord continues to execute normally.
             assert!(inject(&[(VK_LMENU, false), (VK_LSHIFT, false), (VK_OEM_MINUS, false)]));
-            expect(&modified)?;
+            assert!(!expect(&modified)?.1);
             renew()?;
             assert!(inject(&[(VK_OEM_MINUS, false)]));
-            expect(&modified)?;
+            assert!(expect(&modified)?.1);
             assert!(inject(&[
                 (VK_LSHIFT, true),
                 (VK_LMENU, true),
@@ -1913,7 +1912,7 @@ mod tests {
                 (VK_LSHIFT, true),
                 (VK_LMENU, true)
             ]));
-            expect(&modified)?;
+            assert!(!expect(&modified)?.1);
             thread::sleep(Duration::from_millis(20));
             assert_eq!(unsafe { GetKeyboardLayout(helper_thread) }, next_layout);
             assert!(
@@ -1989,7 +1988,7 @@ mod tests {
                     chord.push((key, true));
                 }
                 assert!(inject(&chord));
-                let matched = expect(&binding.commands)?;
+                let matched = expect(&binding.commands)?.0;
                 assert_eq!(matched, moon_core::config::parse_chord(&binding.chord)?);
                 thread::sleep(Duration::from_millis(20));
                 assert_eq!(

@@ -22,6 +22,8 @@ impl Fixture {
             if p.visible {
                 place(p.id, p.rect)?;
                 assert_eq!(window_rect(p.id)?, p.rect);
+            } else if p.parked_tab {
+                park_tab_if(p.id, || true)?;
             } else {
                 fallback_visibility(p.id, true)?;
             }
@@ -83,6 +85,40 @@ fn on_private_desktop(test: fn(&mut Fixture) -> Result<()>) -> Result<()> {
     })
     .join()
     .expect("private desktop workspace tools test")
+}
+
+#[test]
+fn borrowed_tile_returns_without_disturbing_its_neighbor_or_an_unmanaged_peer() -> Result<()> {
+    use moon_core::command::WindowAction;
+    on_private_desktop(|f| {
+        let [a, b, c] = f.ids;
+        for id in f.ids {
+            f.add(id)?;
+        }
+        for id in [b, c] {
+            f.event(Event::WindowAction {
+                id,
+                action: WindowAction::MoveToWorkspace { workspace: "2".into(), follow: false },
+            })?;
+        }
+        let single = window_rect(a)?;
+        f.command("workspace 2")?;
+        let home = (window_rect(b)?, window_rect(c)?);
+        f.command("workspace 1")?;
+        let borrow = Event::WindowAction { id: b, action: WindowAction::BorrowHere };
+        f.event(borrow.clone())?;
+        f.event(Event::WindowFocused(b))?;
+        assert_eq!(f.world.current_workspace(), f.world.workspace_named("1").unwrap());
+        assert!(!window_rect(a)?.intersects(&window_rect(b)?));
+        f.event(Event::WindowAction { id: b, action: WindowAction::ReturnBorrowed })?;
+        assert_eq!(window_rect(a)?, single);
+        f.event(borrow)?;
+        f.command("workspace 2")?;
+        assert_eq!((window_rect(b)?, window_rect(c)?), home);
+        // Restore the original native placements while a loan is still active.
+        f.command("workspace 1")?;
+        f.event(Event::WindowAction { id: b, action: WindowAction::BorrowHere })
+    })
 }
 
 #[test]
@@ -483,6 +519,137 @@ fn launch_slots_follow_arrivals_and_release_the_last_reservation_on_timeout() ->
         assert!(window_rect(a)?.width > slots[0].width);
         assert!(window_rect(c)?.width > slots[2].width);
         assert_eq!(unsafe { GetActiveWindow() }, active);
+        Ok(())
+    })
+}
+
+#[test]
+fn remembered_split_reopens_on_a_fresh_handle_beside_the_same_neighbor() -> Result<()> {
+    use moon_core::command::WindowAction;
+    on_private_desktop(|f| {
+        let [editor, terminal, reopened] = f.ids;
+        // These private HWNDs share a test process. Supply distinct process
+        // names while using real visible frames, work area and monitor data.
+        let app = |id, name: &str| -> Result<Event> {
+            let mut info = window_info(id)?;
+            info.process = name.to_owned();
+            Ok(Event::WindowAdded(info))
+        };
+        f.event(app(editor, "editor")?)?;
+        f.event(app(terminal, "terminal")?)?;
+        f.command("resize width -10%")?;
+        f.event(Event::WindowAction { id: terminal, action: WindowAction::RememberPlacement })?;
+        let expected = (window_rect(editor)?, window_rect(terminal)?);
+        assert!(expected.0.width > expected.1.width);
+        f.event(Event::WindowRemoved(terminal))?;
+        fallback_visibility(terminal, true)?;
+        f.event(app(reopened, "terminal")?)?;
+        assert_eq!((window_rect(editor)?, window_rect(reopened)?), expected);
+        assert!(!visible_on_screen(terminal, &f.world.monitors));
+        Ok(())
+    })
+}
+
+#[test]
+fn both_swap_previews_survive_a_loan_and_a_history_round_trip() -> Result<()> {
+    use moon_core::{command::WindowAction, desktop::HistoryStep, world::DropZone};
+
+    on_private_desktop(|f| {
+        let [a, b, c] = f.ids;
+        for id in f.ids {
+            f.add(id)?;
+        }
+        f.command("move-to-workspace 2")?;
+        f.event(Event::WindowFocused(a))?;
+        f.command("cycle-share width")?;
+        let original = (window_rect(a)?, window_rect(b)?);
+        assert!(original.0.width > original.1.width);
+        let before = f.world.clone();
+        let swap = Event::TileDrop { id: a, target: b, zone: DropZone::Center };
+        let preview = reduce(&before, swap.clone())
+            .unwrap()
+            .plan
+            .drop_frames(a, b, DropZone::Center)
+            .unwrap();
+        let predicted = (preview.rect, preview.return_rect.unwrap());
+        assert_eq!(predicted, (original.1, original.0));
+        f.event(swap)?;
+        assert_eq!((window_rect(a)?, window_rect(b)?), predicted);
+
+        let mut history = LayoutUndo::default();
+        assert!(history.record(&before, &f.world, "Swap"));
+        f.event(Event::WindowAction { id: c, action: WindowAction::BorrowHere })?;
+        assert!(visible_on_screen(c, &f.world.monitors));
+        assert!(!history.status(&f.world, false).available);
+        assert!(history.step(&f.world, HistoryStep::Undo).is_err());
+        f.event(Event::WindowAction { id: c, action: WindowAction::ReturnBorrowed })?;
+        assert_eq!((window_rect(a)?, window_rect(b)?), predicted);
+        for (step, expected) in [(HistoryStep::Undo, original), (HistoryStep::Redo, predicted)] {
+            f.apply(history.step(&f.world, step).unwrap())?;
+            history.committed(step);
+            assert_eq!((window_rect(a)?, window_rect(b)?), expected);
+            assert!(!visible_on_screen(c, &f.world.monitors));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn releasing_the_parked_tabs_minimum_returns_space_without_switching_tabs() -> Result<()> {
+    use moon_core::geometry::Size;
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+
+    unsafe extern "system" fn minimum(
+        handle: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        width: usize,
+    ) -> LRESULT {
+        let result = unsafe { DefSubclassProc(handle, message, wparam, lparam) };
+        if message == WM_GETMINMAXINFO && lparam.0 != 0 {
+            // Windows supplies this writable structure for the message.
+            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            info.ptMinTrackSize.x = width as i32;
+        }
+        result
+    }
+
+    on_private_desktop(|f| {
+        let [a, b, c] = f.ids;
+        for id in f.ids {
+            f.add(id)?;
+        }
+        f.event(Event::GroupTabs { source: a, target: b })?;
+        let target = window_rect(a)?;
+        let other = window_rect(c)?;
+        let mut outer = RECT::default();
+        // This fixture owns the window and its message thread.
+        unsafe {
+            GetWindowRect(hwnd(a), &mut outer)?;
+            let width = (outer.right - outer.left + 32) as usize;
+            SetWindowSubclass(hwnd(a), Some(minimum), 1, width).ok()?;
+        }
+        let measured = minimum_frame_size(a).expect("active minimum");
+        assert_eq!(measured.width, target.width + 32);
+        let actual = Size { width: measured.width, height: target.height };
+        f.event(Event::SizeRefused { id: a, target, actual })?;
+        let adjusted = window_rect(a)?;
+        assert_eq!(adjusted.width, actual.width);
+        f.command("tab next")?;
+        assert_eq!(window_rect(b)?, adjusted);
+        assert_eq!(window_rect(c)?.width, other.width - 32);
+        assert!(parked_offscreen(a));
+        assert_eq!(minimum_frame_size(a).expect("parked minimum").width, actual.width);
+        unsafe {
+            RemoveWindowSubclass(hwnd(a), Some(minimum), 1).ok()?;
+        }
+        assert!(minimum_frame_size(a).expect("relaxed minimum").width + 1 < actual.width);
+        f.event(Event::MinimumReleased(a))?;
+        assert!(parked_offscreen(a));
+        assert_eq!(f.world.focused, Some(b));
+        assert_eq!((window_rect(b)?, window_rect(c)?), (target, other));
         Ok(())
     })
 }
