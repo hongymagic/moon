@@ -5242,6 +5242,108 @@ test("Borrow here is absent on visible tiles and a stale loan is never retried",
   );
 });
 
+test("Remember this placement previews the app, side and share and can be forgotten without moving", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const current = host.desktop.windows[0]!;
+  current.process = "Notepad";
+  Object.assign(current.rect, { x: 1200, width: 720 });
+  Object.assign(host.desktop.windows[1]!.rect, { x: 0, width: 1200 });
+  const pref = {
+    type: "tile",
+    neighbor: "arc",
+    side: "right",
+    share: 0.375,
+  };
+  Object.assign(current.state, {
+    placement_candidate: pref,
+    can_pin: true,
+    can_stash: true,
+  });
+  await navigate(page, "Overview");
+  const options = page.getByRole("button", {
+    name: "Options for Project notes",
+  });
+  await options.press("Enter");
+  const remember = page.getByRole("button", {
+    name: "Remember this placement",
+  });
+  await expect(remember).toHaveAccessibleDescription(
+    /Reopen Notepad to the right of Arc at 37.5% of the split/,
+  );
+  await remember.focus();
+  expect((await remember.boundingBox())!.height).toBeGreaterThanOrEqual(32);
+  await page.screenshot({
+    path: "../../target/settings-polish/remember-placement.png",
+    animations: "disabled",
+  });
+  Object.assign(current.state, { remembered_placement: pref });
+  await remember.press("Enter");
+  await expect(options).toBeFocused();
+  await options.press("Enter");
+  await expect(remember).toHaveCount(0);
+  const forget = page.getByRole("button", { name: "Forget placement" });
+  await expect(forget).toHaveAccessibleDescription(
+    /Workspace history stays the same/,
+  );
+  Object.assign(current.state, { remembered_placement: undefined });
+  await forget.click();
+  await expect(options).toBeFocused();
+  const calls = host.calls.filter((c) => c.method === "window-action");
+  expect(calls.map((c) => c.params.action)).toEqual([
+    { type: "remember-placement" },
+    { type: "forget-placement" },
+  ]);
+  expect(calls[0]!.params).toEqual({
+    generation: host.desktop.generation,
+    revision: host.desktop.revision,
+    target: {
+      id: current.id,
+      process_id: current.process_id,
+      process_birth: current.process_birth,
+    },
+    action: { type: "remember-placement" },
+  });
+});
+
+test("Remember this placement handles unavailable neighbors and failed updates to a floating size", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const current = host.desktop.windows[0]!;
+  Object.assign(current.state, {
+    remembered_placement: { type: "float", width: 640, height: 400 },
+    placement_candidate: { type: "float", width: 900, height: 780 },
+    floating: true,
+  });
+  await navigate(page, "Overview");
+  const options = page.getByRole("button", {
+    name: "Options for Project notes",
+  });
+  await options.click();
+  const update = page.getByRole("button", { name: "Update placement" });
+  await expect(update).toHaveAccessibleDescription(/900 × 780 pixels/);
+  const forget = page.getByRole("button", { name: "Forget placement" });
+  await expect(forget).toHaveAccessibleDescription(/640 × 400 pixels/);
+  host.methodErrors["window-action"] = {
+    code: "stale",
+    message: "Another session changed this placement.",
+    help: "Restart Moon to load it.",
+  };
+  Object.assign(current.state, { placement_candidate: undefined });
+  await update.click();
+  await expect(page.getByRole("alert")).toContainText(
+    "Another session changed this placement.",
+  );
+  await options.click();
+  await expect(update).toHaveCount(0);
+  await expect(forget).toBeEnabled();
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    1,
+  );
+});
+
 test("Overview shows both adjusted sizes and explains a size conflict", async ({
   page,
 }) => {

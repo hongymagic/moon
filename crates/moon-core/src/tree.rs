@@ -390,6 +390,67 @@ impl Tree {
         true
     }
 
+    /// Only a directly adjacent leaf is an unambiguous anchor. A subtree
+    /// would require choosing a window on the user's behalf.
+    pub(crate) fn relative_slot(&self, window: WindowId) -> Option<(WindowId, Direction, f64)> {
+        let &leaf = self.leaves.get(&window)?;
+        let axis = self.axis(self.parent_of(leaf));
+        for after in [true, false] {
+            if let Some(other) = self.sibling(leaf, !after)
+                && self.is_leaf(other)
+            {
+                let side = match (axis, after) {
+                    (Axis::Horizontal, true) => Direction::Right,
+                    (Axis::Horizontal, false) => Direction::Left,
+                    (Axis::Vertical, true) => Direction::Down,
+                    (Axis::Vertical, false) => Direction::Up,
+                };
+                return Some((self.window_of(other), side, self.node(leaf).share));
+            }
+        }
+        None
+    }
+
+    /// Removing a leaf scales its siblings proportionally. Invert that change
+    /// without consuming a direction hint on the currently focused window.
+    pub(crate) fn reopen_at(
+        &mut self,
+        new: WindowId,
+        target: WindowId,
+        side: Direction,
+        share: f64,
+    ) -> bool {
+        let Some(&anchor) = self.leaves.get(&target) else { return false };
+        if self.contains(new) || !(MIN_SHARE..=1.0 - MIN_SHARE).contains(&share) {
+            return false;
+        }
+        let parent = self.parent_of(anchor);
+        if self.axis(parent) != side.axis() {
+            if !self.split_at(target, new, side) {
+                return false;
+            }
+            self.node_mut(self.leaves[&target]).share = 1.0 - share;
+            self.node_mut(self.leaves[&new]).share = share;
+            return true;
+        }
+        let siblings = self.children(parent).to_vec();
+        if siblings
+            .iter()
+            .any(|&id| self.node(id).share * (1.0 - share) + SHARE_EPSILON < MIN_SHARE)
+        {
+            return false;
+        }
+        for sibling in siblings {
+            self.node_mut(sibling).share *= 1.0 - share;
+        }
+        let index = self.index_in_parent(anchor) + usize::from(side.is_forward());
+        let leaf = self.new_leaf(new);
+        self.node_mut(leaf).parent = Some(parent);
+        self.node_mut(leaf).share = share;
+        self.children_mut(parent).insert(index, leaf);
+        true
+    }
+
     /// Equalize siblings at every depth without changing order, axes or insertion hints.
     pub fn balance(&mut self) {
         // The arena contains every split, including the root. Visiting each edge

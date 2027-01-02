@@ -193,6 +193,8 @@ pub enum WindowAction {
     BorrowHere,
     ReturnBorrowed,
     Ungroup,
+    RememberPlacement,
+    ForgetPlacement,
     MoveToWorkspace { workspace: String, follow: bool },
     Float,
     Tile,
@@ -211,9 +213,9 @@ impl WindowAction {
             | Self::ScratchpadName { .. }
             | Self::BorrowHere
             | Self::ReturnBorrowed
-            | Self::Ungroup => {
-                return None;
-            }
+            | Self::Ungroup
+            | Self::RememberPlacement
+            | Self::ForgetPlacement => return None,
             Self::MoveToWorkspace { workspace, follow } => {
                 Command::MoveToWorkspace { workspace, follow }
             }
