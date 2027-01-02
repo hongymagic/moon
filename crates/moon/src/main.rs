@@ -509,6 +509,8 @@ mod tests {
             "scratchpad-show",
             "scratchpad-hide",
             "scratchpad-release",
+            "remember-placement",
+            "forget-placement",
         ] {
             let request = window_request(&["42", action].map(str::to_owned), &catalog).unwrap();
             assert_eq!(request["action"], serde_json::json!({"type":action}));

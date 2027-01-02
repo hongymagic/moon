@@ -171,7 +171,8 @@ impl Request {
             let fields: &[&str] = match action.get("type").and_then(|t| t.as_str()) {
                 Some(
                     "focus" | "float" | "tile" | "pin" | "unpin" | "scratchpad-stash"
-                    | "scratchpad-show" | "scratchpad-hide" | "scratchpad-release",
+                    | "scratchpad-show" | "scratchpad-hide" | "scratchpad-release"
+                    | "remember-placement" | "forget-placement",
                 ) => &["type"],
                 Some("move-to-workspace") => &["type", "workspace", "follow"],
                 _ => {
