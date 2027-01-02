@@ -503,6 +503,8 @@ mod tests {
             serde_json::json!({"type":"move-to-workspace","workspace":"Web Browsing","follow":true})
         );
         for action in [
+            "borrow-here",
+            "return-borrowed",
             "pin",
             "unpin",
             "scratchpad-stash",
@@ -512,6 +514,7 @@ mod tests {
         ] {
             let request = window_request(&["42", action].map(str::to_owned), &catalog).unwrap();
             assert_eq!(request["action"], serde_json::json!({"type":action}));
+            moon_core::protocol::Request::parse(&request.to_string()).unwrap();
         }
         assert!(window_request(&["43", "focus"].map(str::to_owned), &catalog).is_err());
         assert!(window_request(&["42", "exec", "example"].map(str::to_owned), &catalog).is_err());
