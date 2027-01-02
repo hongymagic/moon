@@ -45,6 +45,10 @@ pub enum RequestAction {
         generation: String,
         revision: String,
     },
+    Redo {
+        generation: String,
+        revision: String,
+    },
     Control {
         generation: String,
         revision: String,
@@ -151,10 +155,10 @@ impl Request {
                     &["version", "id", "method", "generation", "revision", "target", "action"]
                 }
                 Some("tile-drop") => &["version", "id", "method", "generation", "revision", "source", "target", "zone", "preview"],
-                Some("undo") => &["version", "id", "method", "generation", "revision"],
+                Some("undo" | "redo") => &["version", "id", "method", "generation", "revision"],
                 Some("control") => &["version", "id", "method", "generation", "revision", "action"],
                 _ => return Err(
-                    "method must be query, command, subscribe, lifecycle, window, tile-drop, undo or control"
+                    "method must be query, command, subscribe, lifecycle, window, tile-drop, undo, redo or control"
                         .into(),
                 ),
             };
@@ -211,6 +215,7 @@ impl Request {
                 }
             }
             RequestAction::Undo { generation, revision }
+            | RequestAction::Redo { generation, revision }
             | RequestAction::Control { generation, revision, .. } => {
                 validate_guard(generation, revision)?
             }

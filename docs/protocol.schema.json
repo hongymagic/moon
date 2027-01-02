@@ -358,6 +358,26 @@
       },
       {
         "properties": {
+          "generation": {
+            "type": "string"
+          },
+          "method": {
+            "const": "redo",
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "generation",
+          "revision"
+        ],
+        "type": "object"
+      },
+      {
+        "properties": {
           "action": {
             "$ref": "#/$defs/DesktopControl"
           },

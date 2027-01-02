@@ -939,6 +939,8 @@ function readableChord(chord: string): string {
     .join(" + ");
 }
 const layoutActions = [
+  ["undo", "Undo layout change"],
+  ["redo", "Redo layout change"],
   ["balance", "Balance splits on this workspace"],
   ["focus next", "Focus the next window on this workspace"],
   ["focus previous", "Focus the previous window on this workspace"],
@@ -1441,6 +1443,7 @@ type Desktop = {
   paused: boolean;
   session_suspended: boolean;
   undo: { available: boolean; label: string | null; reason: string | null };
+  redo?: { available: boolean; label: string | null; reason: string | null };
   active_workspace: string | null;
   total_windows: number;
   truncated: boolean;
@@ -2053,9 +2056,9 @@ function focusDesktopWindow(id: string): void {
     document.querySelector<HTMLInputElement>("#window-search")
   )?.focus();
 }
-async function undoLayout(): Promise<void> {
+async function restoreLayout(action: "undo" | "redo"): Promise<void> {
   if (
-    !desktop?.undo.available ||
+    !desktop?.[action]?.available ||
     desktopBusy ||
     busy ||
     desktop.paused ||
@@ -2069,12 +2072,16 @@ async function undoLayout(): Promise<void> {
   clearPreviews();
   paintDesktop();
   try {
-    await request("layout-undo", {
+    await request(`layout-${action}`, {
       generation: snapshot.generation,
       revision: snapshot.revision,
     });
     succeeded = true;
-    toast("Undid the last desktop layout change.");
+    toast(
+      action === "undo"
+        ? "Undid the last desktop layout change."
+        : "Redid the desktop layout change.",
+    );
   } catch (error) {
     showError(error);
   } finally {
@@ -2083,7 +2090,7 @@ async function undoLayout(): Promise<void> {
     if (succeeded)
       (
         desktopPanel?.querySelector<HTMLButtonElement>(
-          ".layout-undo:not(:disabled)",
+          `.layout-${action}:not(:disabled)`,
         ) ?? document.querySelector<HTMLInputElement>("#window-search")
       )?.focus();
   }
@@ -2162,17 +2169,25 @@ function paintDesktop(): void {
     "quiet",
   );
   refresh.disabled = desktopLoading || desktopBusy;
-  const undo = button("Undo layout", undoLayout, "layout-undo");
-  undo.disabled =
-    !desktop?.undo.available ||
-    desktopBusy ||
-    desktopLoading ||
-    !!desktopError ||
-    !!desktop?.paused ||
-    !!desktop?.session_suspended;
-  undo.title =
-    desktop?.undo.label ?? desktop?.undo.reason ?? "No layout change to undo";
-  actions.append(undo, refresh);
+  for (const action of ["undo", "redo"] as const) {
+    const status = desktop?.[action];
+    const control = button(
+      action === "undo" ? "Undo layout" : "Redo layout",
+      () => restoreLayout(action),
+      `layout-${action}`,
+    );
+    control.disabled =
+      !status?.available ||
+      desktopBusy ||
+      desktopLoading ||
+      !!desktopError ||
+      !!desktop?.paused ||
+      !!desktop?.session_suspended;
+    control.title =
+      status?.reason ?? status?.label ?? `No layout change to ${action}`;
+    actions.append(control);
+  }
+  actions.append(refresh);
   toolbar.append(actions);
   desktopPanel.append(toolbar);
   if (!desktop) {
@@ -5890,7 +5905,7 @@ const searchIndex: [
   [
     "Overview",
     "Find and arrange windows",
-    "apps titles search window move floating undo layout pin pinned unpin scratchpad stash hide release",
+    "apps titles search window move floating undo redo layout pin pinned unpin scratchpad stash hide release",
   ],
   [
     "Workspaces",

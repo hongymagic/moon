@@ -316,6 +316,7 @@ pub enum Control {
     Settings,
     Overview,
     Undo,
+    Redo,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
@@ -1398,6 +1399,7 @@ impl World {
             Command::Settings => effects.control = Some(Control::Settings),
             Command::Overview => effects.control = Some(Control::Overview),
             Command::Undo => effects.control = Some(Control::Undo),
+            Command::Redo => effects.control = Some(Control::Redo),
         }
         Ok(())
     }
