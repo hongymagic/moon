@@ -175,7 +175,7 @@ destination and placement, review the outline and select **Apply layout**.
 Both preview and commit use the same layout calculation. Moon rechecks the
 desktop revision and the identities of both windows before applying. A change
 to either window can require refreshing Overview. A successful edit supports
-one-step Undo. Restore minimized windows and leave fullscreen before arranging
+Undo and Redo. Restore minimized windows and leave fullscreen before arranging
 them. Floating windows, games and application dialogs cannot be drop targets.
 
 Enable `tile-drag = true` under General to use a title-bar drag on the desktop.
@@ -184,6 +184,20 @@ those on a second display. Keep the pointer away from the Windows Snap edges.
 Moon skips drags that resize the window, lose foreground or cannot be confirmed
 as a pointer move. Native dragging requires Moon's desktop surfaces and defaults
 to off.
+
+### Layout history
+
+In Overview, choose **Undo layout** or **Redo layout**. The commands are
+`moon undo` and `moon redo`. **Ctrl + Alt + Z** still undoes a layout change.
+To assign Redo, choose **Shortcuts → Add shortcut → Redo a layout change**.
+These controls leave Settings draft edits alone.
+
+Moon keeps up to 20 edits in memory and evicts the oldest first to stay within
+an 8 MiB snapshot budget. One drag or held resize key counts as one edit.
+Moving focus leaves history intact. Editing after Undo discards the redo
+branch. A change to the managed window set, configuration, displays or
+native fullscreen state clears incompatible history. Layout history never
+launches or closes apps, and expires when Moon exits.
 
 ### Pins and the scratchpad
 

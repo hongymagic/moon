@@ -939,6 +939,8 @@ function readableChord(chord: string): string {
     .join(" + ");
 }
 const layoutActions = [
+  ["undo", "Undo a layout change"],
+  ["redo", "Redo a layout change"],
   ["balance", "Balance splits on this workspace"],
   ["focus next", "Focus the next window on this workspace"],
   ["focus previous", "Focus the previous window on this workspace"],
@@ -1442,7 +1444,12 @@ type Desktop = {
   revision: string;
   paused: boolean;
   session_suspended: boolean;
-  undo: { available: boolean; label: string | null; reason: string | null };
+  undo: {
+    available: boolean;
+    label: string | null;
+    reason: string | null;
+    redo_label?: string | null;
+  };
   active_workspace: string | null;
   total_windows: number;
   truncated: boolean;
@@ -2099,9 +2106,13 @@ function focusAfterRefresh(
   }
   focusDesktopWindow(target.id);
 }
-async function undoLayout(): Promise<void> {
+async function changeLayoutHistory(direction: "undo" | "redo"): Promise<void> {
   if (
-    !desktop?.undo.available ||
+    !desktop ||
+    !(direction === "undo"
+      ? desktop.undo.available
+      : desktop.undo.redo_label) ||
+    desktopLoading ||
     desktopBusy ||
     busy ||
     desktop.paused ||
@@ -2115,12 +2126,16 @@ async function undoLayout(): Promise<void> {
   clearPreviews();
   paintDesktop();
   try {
-    await request("layout-undo", {
+    await request(`layout-${direction}`, {
       generation: snapshot.generation,
       revision: snapshot.revision,
     });
     succeeded = true;
-    toast("Undid the last desktop layout change.");
+    toast(
+      direction === "undo"
+        ? "Undid the last desktop layout change."
+        : "Redid the desktop layout change.",
+    );
   } catch (error) {
     showError(error);
   } finally {
@@ -2129,8 +2144,12 @@ async function undoLayout(): Promise<void> {
     if (succeeded)
       (
         desktopPanel?.querySelector<HTMLButtonElement>(
-          ".layout-undo:not(:disabled)",
-        ) ?? document.querySelector<HTMLInputElement>("#window-search")
+          `.layout-${direction}:not(:disabled)`,
+        ) ??
+        desktopPanel?.querySelector<HTMLButtonElement>(
+          ".layout-undo:not(:disabled), .layout-redo:not(:disabled)",
+        ) ??
+        document.querySelector<HTMLInputElement>("#window-search")
       )?.focus();
   }
 }
@@ -2198,7 +2217,7 @@ function paintDesktop(): void {
       "p",
       "note",
       desktop
-        ? `${desktop.total_windows} managed ${desktop.total_windows === 1 ? "window" : "windows"} · Actions here change your desktop immediately.`
+        ? `${desktop.total_windows} managed ${desktop.total_windows === 1 ? "window" : "windows"}`
         : "Find your windows across workspaces.",
     ),
   );
@@ -2209,17 +2228,28 @@ function paintDesktop(): void {
     "quiet",
   );
   refresh.disabled = desktopLoading || desktopBusy;
-  const undo = button("Undo layout", undoLayout, "layout-undo");
-  undo.disabled =
-    !desktop?.undo.available ||
+  const undo = button(
+    "Undo layout",
+    () => changeLayoutHistory("undo"),
+    "layout-undo",
+  );
+  const redo = button(
+    "Redo layout",
+    () => changeLayoutHistory("redo"),
+    "layout-redo",
+  );
+  const blocked =
     desktopBusy ||
     desktopLoading ||
     !!desktopError ||
     !!desktop?.paused ||
     !!desktop?.session_suspended;
+  undo.disabled = blocked || !desktop?.undo.available;
   undo.title =
     desktop?.undo.label ?? desktop?.undo.reason ?? "No layout change to undo";
-  actions.append(undo, refresh);
+  redo.disabled = blocked || !desktop?.undo.redo_label;
+  redo.title = desktop?.undo.redo_label ?? "No layout change to redo";
+  actions.append(undo, redo, refresh);
   toolbar.append(actions);
   desktopPanel.append(toolbar);
   if (!desktop) {
@@ -6038,7 +6068,7 @@ const searchIndex: [
   [
     "Overview",
     "Find and arrange windows",
-    "apps titles search window move floating undo layout pin pinned unpin scratchpad stash hide release",
+    "apps titles search window move floating undo redo layout pin pinned unpin scratchpad stash hide release",
   ],
   [
     "Workspaces",
