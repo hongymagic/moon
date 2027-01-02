@@ -65,6 +65,18 @@ mod tests {
         }
     }
     #[test]
+    fn borrow_and_return_use_only_guarded_window_identities() {
+        for action in ["borrow-here", "return-borrowed"] {
+            let mut params = json!({"generation":"7:42","revision":"5",
+                "target":{"id":"17","process_id":"3","process_birth":"999"},
+                "action":{"type":action}});
+            assert_eq!(request("window-action", &params).unwrap()["action"], params["action"]);
+            params["action"]["workspace"] = json!("2");
+            assert!(request("window-action", &params).is_err());
+        }
+    }
+
+    #[test]
     fn host_cannot_override_the_protocol_or_inject_commands() {
         for params in [
             json!({"method":"lifecycle","action":"exit"}),
