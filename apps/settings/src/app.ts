@@ -942,6 +942,8 @@ const layoutActions = [
   ["undo", "Undo a layout change"],
   ["redo", "Redo a layout change"],
   ["balance", "Balance splits on this workspace"],
+  ["cycle-share width", "Cycle tile width through thirds and half"],
+  ["cycle-share height", "Cycle tile height through thirds and half"],
   ["focus next", "Focus the next window on this workspace"],
   ["focus previous", "Focus the previous window on this workspace"],
   ["tab next", "Select the next tab in this tile"],
@@ -6557,7 +6559,7 @@ const searchIndex: [
   [
     "Shortcuts",
     "Keyboard shortcuts",
-    "keys bindings commands hotkey balance splits focus next previous cycle pin scratchpad stash hide release overlay screen recordings helper guide",
+    "keys bindings commands hotkey balance splits width height thirds half focus next previous cycle pin scratchpad stash hide release overlay screen recordings helper guide",
     "Available now",
   ],
   [
