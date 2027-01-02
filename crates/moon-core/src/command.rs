@@ -286,7 +286,13 @@ mod tests {
     fn cycle_share_requires_one_axis() {
         assert_eq!("cycle-share width".parse(), Ok(Command::CycleShare(Axis::Horizontal)));
         assert_eq!("cycle-share height".parse(), Ok(Command::CycleShare(Axis::Vertical)));
-        for command in ["cycle-share", "cycle-share bigger", "cycle-share width 50%"] {
+        for command in [
+            "cycle-share",
+            "cycle-share bigger",
+            "cycle-share area",
+            "cycle-share width 50%",
+            "cycle-share width 25%",
+        ] {
             assert!(command.parse::<Command>().is_err());
         }
     }

@@ -54,7 +54,8 @@ same vertically. Each press picks the next larger size, wrapping after two
 thirds. Moon keeps the proportions of neighboring tiles and skips sizes
 that would shrink one below its minimum. If Apps on switch is still opening
 apps here, wait for the outlines to clear. With no eligible split, nothing
-changes and **Ctrl + Alt + Z** still undoes your previous edit.
+changes and **Ctrl + Alt + Z** still undoes your previous edit. Bind these
+actions under **Settings → Shortcuts**.
 
 On a wide display, set **General → Maximum width for a single tile** to a value
 from 320 to 16,384 logical pixels. Moon centers a lone tile, including when

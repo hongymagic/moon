@@ -1548,6 +1548,76 @@ mod tests {
     }
 
     #[test]
+    fn cycle_share_walks_through_thirds_and_halves() {
+        let mut tree = tree_with(2);
+        assert_eq!(rect_of(&tree, 1).width, 500);
+
+        assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
+        assert!(rect_of(&tree, 1).width > rect_of(&tree, 2).width);
+
+        assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
+        assert!(rect_of(&tree, 1).width < rect_of(&tree, 2).width);
+
+        assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
+        assert_eq!(rect_of(&tree, 1).width, 500);
+
+        assert!(!tree.cycle_share(window(1), Axis::Vertical, &|_| true, |_| true));
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn cycle_share_leaves_layout_alone_when_no_preset_fits() {
+        let mut tree = tree_with(20);
+        let before = tree.clone();
+
+        assert!(!tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
+
+        assert_eq!(tree, before);
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn nested_cycle_scales_siblings_together_and_preserves_gaps_and_order() {
+        let mut tree = tree_with(3);
+        assert!(tree.resize(window(1), Axis::Horizontal, 0.05, Some(Side::After)));
+        assert!(tree.split_at(window(3), window(4), Direction::Down));
+        let area = Rect::new(0, 0, 1220, 620);
+        let layout = |tree: &Tree| tree.layout(area, 10);
+        let before = layout(&tree);
+        assert_eq!((before[0].1.width, before[1].1.width), (460, 340));
+        assert!(tree.cycle_share(window(4), Axis::Horizontal, &|_| true, |_| true));
+        let after = layout(&tree);
+        assert_eq!(
+            after,
+            vec![
+                (window(1), Rect::new(0, 0, 345, 620)),
+                (window(2), Rect::new(355, 0, 255, 620)),
+                (window(3), Rect::new(620, 0, 600, 305)),
+                (window(4), Rect::new(620, 315, 600, 305))
+            ]
+        );
+        for expected in [407, 203, 305] {
+            assert!(tree.cycle_share(window(4), Axis::Vertical, &|_| true, |_| true));
+            let next = layout(&tree);
+            assert_eq!(next[..2], after[..2]);
+            assert_eq!(next[3].1.height, expected);
+            assert_eq!(next[3].1.width, 600);
+            assert_eq!(next[3].1.y, next[2].1.height + 10);
+            tree.check().unwrap();
+        }
+    }
+
+    #[test]
+    fn cycle_skips_two_thirds_if_seven_siblings_cannot_share_the_rest() {
+        let mut tree = tree_with(8);
+        for expected in [333, 500, 333] {
+            assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
+            assert_eq!(rect_of(&tree, 1).width, expected);
+            tree.check().unwrap();
+        }
+    }
+
+    #[test]
     fn keyboard_resize_takes_from_every_sibling() {
         let mut tree = tree_with(4);
         assert!(tree.resize(window(1), Axis::Horizontal, 0.15, None));

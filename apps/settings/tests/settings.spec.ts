@@ -1385,7 +1385,13 @@ test("shortcut actions offer workspace cycling and balance without replacing man
   await change(page, "Key chord", "alt+ctrl+b");
   const action = page.getByLabel("Shortcut action", { exact: true });
   const commands = page.getByLabel("Commands", { exact: true });
-  for (const value of ["focus next", "focus previous", "balance"]) {
+  for (const value of [
+    "focus next",
+    "focus previous",
+    "balance",
+    "cycle-share width",
+    "cycle-share height",
+  ]) {
     await action.selectOption(value);
     await expect(commands).toHaveValue(value);
   }

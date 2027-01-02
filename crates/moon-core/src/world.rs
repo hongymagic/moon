@@ -3290,6 +3290,32 @@ matches=[{class={equals='Reader tools'}}]
         assert_eq!(unchanged.world.workspaces, w.workspaces);
     }
     #[test]
+    fn cycling_undo_restores_the_last_share_even_after_an_unmatched_axis() {
+        let mut w = world();
+        apply(&mut w, Event::WindowAdded(window(1)));
+        apply(&mut w, Event::WindowAdded(window(2)));
+        let command = Command::CycleShare(Axis::Horizontal);
+        let label = command.layout_label().unwrap();
+        let edit = reduce(&w, Event::Command(command)).unwrap();
+        let mut undo = crate::desktop::LayoutUndo::default();
+        assert!(undo.record(&w, &edit.world, label));
+        assert_eq!(edit.world.focused, w.focused);
+        assert_eq!(edit.world.windows, w.windows);
+        assert!(edit.plan.placements[1].rect.width > edit.plan.placements[0].rect.width);
+        let again =
+            reduce(&edit.world, Event::Command(Command::CycleShare(Axis::Vertical))).unwrap();
+        assert!(!undo.record(&edit.world, &again.world, label));
+        assert_eq!(again.world.workspaces, edit.world.workspaces);
+        assert_eq!(undo.transition(&again.world).unwrap().plan, w.plan());
+        for state in [Command::Pause, Command::ToggleFullscreen, Command::SetFloating] {
+            let before = reduce(&w, Event::Command(state)).unwrap().world;
+            let after =
+                reduce(&before, Event::Command(Command::CycleShare(Axis::Horizontal))).unwrap();
+            assert_eq!(after.world.workspaces, before.workspaces);
+            assert_eq!(after.world.windows, before.windows);
+        }
+    }
+    #[test]
     fn balance_only_edits_the_current_workspace_and_undo_restores_weights() {
         let mut w = world();
         for (ws, start) in [("2", 1), ("1", 3)] {

@@ -6695,7 +6695,7 @@ const searchIndex: [
   [
     "Shortcuts",
     "Keyboard shortcuts",
-    "keys bindings commands hotkey balance splits width height thirds half focus next previous cycle pin scratchpad stash hide release overlay screen recordings helper guide",
+    "keys bindings commands hotkey balance splits width height share thirds halves half focus next previous cycle pin scratchpad stash hide release overlay screen recordings helper guide",
     "Available now",
   ],
   [

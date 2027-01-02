@@ -189,6 +189,24 @@ function Test-WorkspaceTools {
     if ((Invoke-Moon query undo).redo_label) { throw 'Redo stayed available past the newest edit.' }
     Record-Pass 'two Undo and two Redo operations restore the four native frames in order'
 
+    $beforeCycle = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+    $null = Invoke-Moon window $b focus
+    $null = Invoke-Moon cycle-share width
+    Wait-WorkspaceLayout
+    $cycled = @(Invoke-Moon query windows | Sort-Object { $_.rect.x })
+    $available = ($cycled | ForEach-Object { $_.rect.width } | Measure-Object -Sum).Sum
+    $siblings = $cycled | Where-Object { $_.id -ne $b } | ForEach-Object { $_.rect.width } | Measure-Object -Minimum -Maximum
+    if ($cycled.Count -ne 4 -or ($cycled.id -join ',') -ne ($tiles.id -join ',') -or
+        [Math]::Abs($cycled[1].rect.width - $available / 3) -gt 1 -or $siblings.Maximum - $siblings.Minimum -gt 2) {
+        throw 'Cycling the second tile did not produce a third of the usable width with proportional siblings.'
+    }
+    $null = Invoke-Moon undo
+    Wait-WorkspaceLayout
+    if ((@(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress) -ne $beforeCycle) {
+        throw 'Undo after cycling did not restore the balanced frames.'
+    }
+    Record-Pass 'cycle-share uses a third of the native width after gaps and Undo restores every frame'
+
     $report = Invoke-Moon query report
     if ($report.windows.Count -ne 4 -or $report.mismatches -ne 0 -or $report.unavailable -ne 0 -or $report.switch_pending) {
         throw 'Diagnostic report did not confirm the four settled windows.'
