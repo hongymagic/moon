@@ -1904,6 +1904,9 @@ async function updatePreviews(): Promise<void> {
 }
 async function refreshDesktop(): Promise<void> {
   if (desktopLoading) return;
+  const restoreJump = document.activeElement?.matches(
+    ".desktop-search .window-jump",
+  );
   desktopLoading = true;
   paintDesktop();
   try {
@@ -1924,6 +1927,14 @@ async function refreshDesktop(): Promise<void> {
     document
       .querySelector("dialog .tile-editor")
       ?.dispatchEvent(new Event("desktop-refreshed"));
+    // A refresh cancels a partial label. Keep keyboard focus on the new
+    // trigger unless the user has already moved to another control.
+    if (restoreJump && document.activeElement === document.body)
+      (
+        document.querySelector<HTMLButtonElement>(
+          ".desktop-search .window-jump:enabled, .desktop-panel .start-moon",
+        ) ?? document.querySelector<HTMLInputElement>("#window-search")
+      )?.focus();
   }
   if (!desktopError) await syncRuntime(!!desktop);
 }
@@ -2044,7 +2055,7 @@ async function actOnWindow(
     desktopBusy = false;
     if (!dismissed) {
       await refreshDesktop();
-      if (succeeded && action.type !== "focus") focusDesktopWindow(window.id);
+      if (succeeded && action.type !== "focus") focusAfterRefresh(window);
     }
   }
 }
@@ -2056,6 +2067,35 @@ function focusDesktopWindow(id: string): void {
     row?.querySelector<HTMLButtonElement>(".window-options") ??
     document.querySelector<HTMLInputElement>("#window-search")
   )?.focus();
+}
+function sameWindow(a: DesktopWindow, b: DesktopWindow): boolean {
+  return (
+    a.id === b.id &&
+    a.process_id === b.process_id &&
+    a.process_birth === b.process_birth
+  );
+}
+function focusAfterRefresh(
+  target: DesktopWindow,
+  previous?: HTMLElement | null,
+): void {
+  if (desktop === null) {
+    desktopPanel?.querySelector<HTMLButtonElement>(".start-moon")?.focus();
+    return;
+  }
+  if (!desktop?.windows.some((item) => sameWindow(item, target))) {
+    document.querySelector<HTMLInputElement>("#window-search")?.focus();
+    return;
+  }
+  if (previous?.matches(".window-preview")) {
+    const tile = Array.from(
+      desktopPanel?.querySelectorAll<HTMLButtonElement>(
+        "button.window-preview:enabled",
+      ) ?? [],
+    ).find((node) => node.dataset.windowId === target.id);
+    if (tile) return tile.focus();
+  }
+  focusDesktopWindow(target.id);
 }
 async function undoLayout(): Promise<void> {
   if (
@@ -2436,6 +2476,9 @@ function editorDialog(
   clearPreviews();
   confirmationOpen = true;
   const previous = document.activeElement as HTMLElement | null;
+  const rowId =
+    previous?.closest<HTMLElement>("[data-window-id]")?.dataset.windowId;
+  const origin = rowId && desktop?.windows.find((item) => item.id === rowId);
   const dialog = el("dialog", "editor-dialog");
   const heading = el("h2", "", title);
   heading.id = "editor-title";
@@ -2446,6 +2489,7 @@ function editorDialog(
     dialog.remove();
     confirmationOpen = false;
     if (previous?.isConnected) previous.focus();
+    else if (origin) focusAfterRefresh(origin, previous);
     schedulePreviews();
   };
   dialog.append(heading);
@@ -2667,12 +2711,13 @@ function tileEditor(
       (!desktopError &&
         desktop?.generation === snapshot.generation &&
         desktop.revision === snapshot.revision &&
+        desktop.windows.some((item) => sameWindow(item, source)) &&
+        desktop.windows.some((item) => sameWindow(item, drop.target)) &&
         !desktop.session_suspended &&
         !desktop.paused)
     )
       return;
     close();
-    focusDesktopWindow(source.id);
     toast("The desktop changed. Choose a destination again.");
   });
   editor.addEventListener("toggle", preview);

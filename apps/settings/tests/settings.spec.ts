@@ -4882,6 +4882,7 @@ test("Two-letter Jump stays stable, cancels without losing focus and ignores a c
     (window as unknown as { moonActivated: () => void }).moonActivated(),
   );
   await expect(keys).toHaveCount(0);
+  await expect(jump).toBeFocused();
   await page.keyboard.press("a");
   expect(calls()).toHaveLength(1);
   await jump.press("Enter");
@@ -4949,3 +4950,40 @@ test("Jump distinguishes matching destinations by position and discards a stale 
   ).toBeFocused();
   expect(drops(host, false)).toHaveLength(0);
 });
+
+for (const opener of ["Options for Project notes", "Arrange Project notes"]) {
+  test(`Jump returns to ${opener} after refresh and rejects a reused handle`, async ({
+    page,
+  }) => {
+    const host = await open(page, {}, { startPage: "Overview" });
+    const start = page.getByRole("button", { name: opener, exact: true });
+    const reads = () => host.calls.filter((c) => c.method === "desktop").length;
+    for (const replaced of [false, true]) {
+      await start.press("Enter");
+      const dialog = page.getByRole("dialog");
+      await dialog.getByText("Swap or split tiles", { exact: true }).click();
+      const jump = dialog.getByRole("button", { name: "Jump to destination" });
+      await jump.press("Enter");
+      const before = reads();
+      if (replaced) {
+        if (opener.startsWith("Options")) host.desktop.revision = "519";
+        host.desktop.windows[0]!.process_birth = "134391583249052815";
+      }
+      await page.evaluate(() =>
+        (window as unknown as { moonActivated(): void }).moonActivated(),
+      );
+      await expect.poll(reads).toBeGreaterThan(before);
+      if (replaced) {
+        await expect(dialog).toHaveCount(0);
+        await expect(page.getByLabel("Find an app or window")).toBeFocused();
+      } else {
+        await expect(page.locator(".window-options").first()).toBeEnabled();
+        await page.keyboard.press("Escape");
+        await expect(jump).toBeFocused();
+        await page.keyboard.press("Escape");
+        await expect(start).toBeFocused();
+      }
+    }
+    expect(drops(host, false)).toHaveLength(0);
+  });
+}
