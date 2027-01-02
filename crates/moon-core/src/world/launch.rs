@@ -390,6 +390,17 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_tile_never_takes_a_reserved_launch_slot() {
+        let mut w = fixture(&["Alpha"]);
+        apply(&mut w, Event::WindowAdded(app(1, "other")));
+        apply(&mut w, launch());
+        assert!(!w.pending_launches().is_empty());
+        assert!(!w.can_borrow(WindowId(1)));
+        apply(&mut w, Event::LaunchFailed("alpha".into()));
+        assert!(w.can_borrow(WindowId(1)));
+    }
+
+    #[test]
     fn launch_is_explicit_reuses_a_unique_tile_and_never_commits_placeholders() {
         let mut w = fixture(&["Alpha", "Beta"]);
         let beta = WindowId(u64::MAX);

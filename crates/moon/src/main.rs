@@ -330,6 +330,8 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
         [action] if action == "scratchpad-show" => WindowAction::ScratchpadShow,
         [action] if action == "scratchpad-hide" => WindowAction::ScratchpadHide,
         [action] if action == "scratchpad-release" => WindowAction::ScratchpadRelease,
+        [action] if action == "borrow" => WindowAction::Borrow,
+        [action] if action == "return-borrowed" => WindowAction::ReturnBorrowed,
         [action, names @ ..] if action == "move-to-workspace" && !names.is_empty() => {
             let follow = names.last().is_some_and(|name| name == "--follow");
             let names = if follow { &names[..names.len() - 1] } else { names };
@@ -382,6 +384,7 @@ moon overview                Search and arrange managed windows\n\
 moon undo                    Undo the last deliberate layout change\n\
 moon window ID focus|float|tile|move-to-workspace NAME [--follow]\n\
 moon window ID pin|unpin|scratchpad-stash|scratchpad-show|scratchpad-hide|scratchpad-release\n\
+moon window ID borrow|return-borrowed\n\
 moon pin|unpin|toggle-pin     Keep a float visible across workspaces on its monitor\n\
 moon scratchpad stash|show|hide|release|toggle\n\
 moon query [world|stats|windows|monitors|transactions|config|restart-config|shortcuts|overview|desktop|undo]\n\

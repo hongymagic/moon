@@ -45,6 +45,32 @@
           {
             "additionalProperties": false,
             "properties": {
+              "type": {
+                "const": "borrow",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "return-borrowed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "follow": {
                 "type": "boolean"
               },

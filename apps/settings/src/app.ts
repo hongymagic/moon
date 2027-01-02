@@ -1414,6 +1414,9 @@ type DesktopWindow = {
     fullscreen: boolean;
     suspended: boolean;
     can_drop?: boolean;
+    can_borrow?: boolean;
+    borrowed_to?: string;
+    home_rect?: { x: number; y: number; width: number; height: number };
     pinned?: boolean;
     scratchpad?: boolean;
     scratchpad_shown?: boolean;
@@ -1464,6 +1467,8 @@ const dropZones = [
 type DropZone = (typeof dropZones)[number][0];
 type TileDrop = { type: "tile-drop"; target: DesktopWindow; zone: DropZone };
 type WindowTool =
+  | "borrow"
+  | "return-borrowed"
   | "pin"
   | "unpin"
   | "scratchpad-stash"
@@ -1507,6 +1512,7 @@ function hiddenScratchpad({ state }: DesktopWindow): boolean {
   return !!state.scratchpad && !state.scratchpad_shown;
 }
 function describeWindow({ state }: DesktopWindow): string {
+  if (state.borrowed_to) return `Borrowed on ${state.borrowed_to}`;
   if (state.pinned) return "Pinned";
   if (state.scratchpad)
     return state.scratchpad_shown
@@ -1988,6 +1994,10 @@ function describeWindowAction(
       return `${window.process} is now floating.`;
     case "tile":
       return `${window.process} is now tiled.`;
+    case "borrow":
+      return `Borrowed ${window.process} from workspace ${window.workspace}.`;
+    case "return-borrowed":
+      return `Returned ${window.process} to workspace ${window.workspace}.`;
     case "pin":
       return `Pinned ${window.process} across workspaces on this monitor.`;
     case "unpin":
@@ -2246,9 +2256,12 @@ function paintDesktop(): void {
     const members = matches.filter(
       (window) => window.workspace === workspace.name,
     );
-    if (desktopFilter.trim() && !members.length) continue;
+    const guests = matches.filter(
+      (item) => item.state.borrowed_to === workspace.name,
+    );
+    if (desktopFilter.trim() && !members.length && !guests.length) continue;
     const card = el("section", "workspace-card");
-    const empty = workspace.windows === 0;
+    const empty = workspace.windows === 0 && !guests.length;
     card.classList.toggle("workspace-empty", empty);
     card.dataset.workspace = workspace.name;
     if (workspace.active) card.classList.add("workspace-active");
@@ -2264,7 +2277,10 @@ function paintDesktop(): void {
       ),
     );
     card.append(heading);
-    const previews = members.filter((item) => !hiddenScratchpad(item));
+    const previews = [
+      ...members.filter((item) => !hiddenScratchpad(item)),
+      ...guests,
+    ];
     if (previews.length) {
       const canvas = el("div", "workspace-canvas");
       canvas.setAttribute(
@@ -2278,7 +2294,10 @@ function paintDesktop(): void {
           !disabled && canDrop(window)
             ? el("button", "window-preview")
             : el("div", "window-preview");
-        slot.dataset.windowId = window.id;
+        const atHome =
+          !!window.state.borrowed_to && window.workspace === workspace.name;
+        if (!atHome) slot.dataset.windowId = window.id;
+        slot.classList.toggle("borrowed-home", atHome);
         if (slot instanceof HTMLButtonElement) {
           slot.setAttribute(
             "aria-label",
@@ -2286,12 +2305,40 @@ function paintDesktop(): void {
           );
           bindWindowDrag(slot, snapshot, window);
         } else slot.setAttribute("aria-hidden", "true");
-        positionTile(slot, window.rect, bounds);
-        slot.classList.toggle("preview-focused", window.state.focused);
-        slot.append(appIcon(window), el("span", "preview-app", window.process));
+        positionTile(
+          slot,
+          atHome && window.state.home_rect
+            ? window.state.home_rect
+            : window.rect,
+          bounds,
+        );
+        slot.classList.toggle(
+          "preview-focused",
+          !atHome && window.state.focused,
+        );
+        slot.append(
+          appIcon(window),
+          el("span", "preview-app", atHome ? "Borrowed" : window.process),
+        );
         canvas.append(slot);
       }
       card.append(canvas);
+    }
+    for (const guest of guests) {
+      const returnRow = el("div", "borrowed-actions");
+      const giveBack = button(`Return to ${guest.workspace}`, () =>
+        actOnWindow(snapshot, guest, { type: "return-borrowed" }),
+      );
+      giveBack.disabled = disabled;
+      const detail = el(
+        "span",
+        "note",
+        `${guest.title || guest.process} · Borrowed from ${guest.workspace}`,
+      );
+      detail.id = "borrowed-detail";
+      giveBack.setAttribute("aria-describedby", detail.id);
+      returnRow.append(detail, giveBack);
+      card.append(returnRow);
     }
     const list = el("ul", "workspace-windows");
     for (const window of members) {
@@ -2323,7 +2370,7 @@ function paintDesktop(): void {
         el(
           "span",
           "note",
-          `${window.process}${window.state.floating || window.state.pinned || window.state.scratchpad ? " · " + describeWindow(window) : ""}${window.state.fullscreen ? " · Fullscreen" : ""}${window.state.suspended ? " · Unavailable" : ""}`,
+          `${window.process}${window.state.floating || window.state.pinned || window.state.scratchpad || window.state.borrowed_to ? " · " + describeWindow(window) : ""}${window.state.fullscreen ? " · Fullscreen" : ""}${window.state.suspended ? " · Unavailable" : ""}`,
         ),
       );
       activate.append(copy);
@@ -2338,13 +2385,17 @@ function paintDesktop(): void {
       );
       details.disabled = desktopBusy;
       row.append(
-        windowDragHandle(snapshot, window, disabled || hidden),
+        windowDragHandle(
+          snapshot,
+          window,
+          disabled || hidden || !!window.state.borrowed_to,
+        ),
         activate,
         details,
       );
       list.append(row);
     }
-    if (!members.length)
+    if (!members.length && !guests.length)
       list.append(el("li", "empty", "Drop a window here to move it."));
     card.append(list);
     grid.append(card);
@@ -2649,7 +2700,8 @@ function windowDetails(window: DesktopWindow): void {
     const controls = el("div", "actions");
     controls.append(choices, move);
     if (!window.state.scratchpad) controls.append(toggle);
-    if (!hiddenScratchpad(window)) dialog.append(controls);
+    if (!hiddenScratchpad(window) && !window.state.borrowed_to)
+      dialog.append(controls);
     const { pinned, scratchpad, scratchpad_shown, can_pin, can_stash } =
       window.state;
     if (pinned || scratchpad_shown)
@@ -2681,7 +2733,21 @@ function windowDetails(window: DesktopWindow): void {
       group.append(hint, run);
       tools.append(group);
     };
-    if (pinned)
+    if (window.state.can_borrow)
+      addTool(
+        "Borrow here",
+        `Make temporary room on workspace ${snapshot.active_workspace}. Leaving it returns this tile to ${window.workspace}.`,
+        "borrow",
+        true,
+      );
+    if (window.state.borrowed_to)
+      addTool(
+        `Return to ${window.workspace}`,
+        `Close the temporary split on workspace ${window.state.borrowed_to}.`,
+        "return-borrowed",
+        true,
+      );
+    else if (pinned)
       addTool(
         "Unpin window",
         "Leave this window floating on the monitor’s current workspace.",
@@ -5890,7 +5956,7 @@ const searchIndex: [
   [
     "Overview",
     "Find and arrange windows",
-    "apps titles search window move floating undo layout pin pinned unpin scratchpad stash hide release",
+    "apps titles search window move borrow return floating undo layout pin pinned unpin scratchpad stash hide release",
   ],
   [
     "Workspaces",

@@ -1456,6 +1456,24 @@ textarea[aria-invalid="true"] {
   gap: 3px;
   padding: 4px;
 }
+.window-preview.borrowed-home {
+  background: transparent;
+  border: 2px dashed var(--muted);
+}
+.borrowed-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 0 12px 12px;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.borrowed-actions button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .window-preview.preview-focused {
   border-color: var(--accent);
 }

@@ -157,6 +157,21 @@ Moon skips drags that resize the window, lose foreground or cannot be confirmed
 as a pointer move. Native dragging requires Moon's desktop surfaces and defaults
 to off.
 
+### Borrow a tile
+
+In Overview, open **Options → Borrow here** for a tile on a hidden workspace.
+The borrowed app shares space with the current tile. Its home slot stays
+marked **Borrowed** and its usual app destination stays the same. Select
+**Return to 4** (for a tile from workspace 4) or leave the current workspace
+to give it back. The CLI equivalents are `moon window ID borrow` and
+`moon window ID return-borrowed`.
+
+Moon borrows one tile at a time. It leaves visible displays, games, dialogs,
+floating, minimized and fullscreen windows, pins, scratchpad windows and
+pending launch slots alone. Return the tile before editing its layout.
+Closing a neighbor does not undo the close. Display and configuration changes,
+restart, and closing the borrowed app clear the temporary split.
+
 ### Pins and the scratchpad
 
 In Overview, use a window's **Options** to pin, unpin, stash, show, hide or

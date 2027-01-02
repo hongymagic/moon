@@ -68,6 +68,11 @@ pub struct CatalogWindow {
 #[derive(Debug, Serialize)]
 pub struct WindowStatus {
     pub can_drop: bool,
+    pub can_borrow: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub borrowed_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_rect: Option<Rect>,
     pub can_pin: bool,
     pub can_stash: bool,
     pub pinned: bool,
@@ -180,6 +185,7 @@ pub fn catalog(
         let workspace = &world.workspaces[window.workspace.index()];
         let monitor = world.monitor(workspace.monitor).expect("validated workspace monitor");
         let placement = placements.get(&id);
+        let guest = world.borrowed.filter(|b| b.id == id);
         let rect = placement.map(|p| p.rect).unwrap_or_else(|| {
             if window.fullscreen {
                 monitor.bounds
@@ -266,6 +272,9 @@ pub fn catalog(
             rect,
             state: WindowStatus {
                 can_drop: !session_suspended && world.can_drop(id),
+                can_borrow: !session_suspended && world.can_borrow(id),
+                borrowed_to: guest.map(|g| world.workspaces[g.host.index()].name.clone()),
+                home_rect: guest.and_then(|g| world.home_tile(g.id)),
                 can_pin: !session_suspended && world.can_pin(id),
                 can_stash: !session_suspended && world.can_stash(id),
                 pinned: window.pinned,
@@ -370,6 +379,7 @@ struct Checkpoint {
     monitors: Vec<crate::world::Monitor>,
     identities: BTreeMap<WindowId, (u32, bool, bool)>,
     native_fullscreen: Option<(WindowId, MonitorId)>,
+    borrowed: Option<crate::world::Borrowed>,
     fullscreen_presenters: BTreeMap<MonitorId, WindowId>,
 }
 /// One nonpersistent checkpoint. Metadata/focus navigation does not erase a
@@ -422,6 +432,7 @@ impl LayoutUndo {
                     .map(|(&id, w)| (id, (w.info.process_id, w.suspended, w.app_dialog)))
                     .collect(),
                 native_fullscreen: after.native_fullscreen,
+                borrowed: after.borrowed,
                 fullscreen_presenters: after.fullscreen_presenters.clone(),
             });
             return true;
@@ -433,6 +444,7 @@ impl LayoutUndo {
             saved.config == world.config
                 && saved.monitors == world.monitors
                 && saved.native_fullscreen == world.native_fullscreen
+                && saved.borrowed == world.borrowed
                 && saved.fullscreen_presenters == world.fullscreen_presenters
                 && saved.identities.len() == world.windows.len()
                 && world.windows.iter().all(|(id, w)| {
