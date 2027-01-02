@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for info in platform::enumerate_windows()? {
         let mut commands = Vec::new();
         for rule in &config.rules {
-            if rule.matches.iter().any(|m| m.matches(&info.process, &info.class, &info.title)) {
+            if rule.applies_to(&info.process, &info.class, &info.title) {
                 for command in &rule.commands {
                     commands.extend(config.commands(command)?);
                 }

@@ -258,6 +258,36 @@ function Test-EffectFrame($Actual,$Expected) {
     foreach ($edge in @('Left','Top','Right','Bottom')) { if ([Math]::Abs($Actual.$edge-$Expected.$edge) -gt 1) { return $false } }
     return $true
 }
+function Test-PersonalRuleToggle([long]$Window) {
+    Assert-HelperIdentity $Window
+    $original = [IO.File]::ReadAllText($configFile)
+    $route = 'commands = ["move-to-workspace 1"]'
+    $disabled = $original.Replace($route, "enabled = false`n$route")
+    if ($disabled -eq $original) { throw 'Could not locate the middle assignment.' }
+    $before = Invoke-Moon query desktop | Select-Object -ExpandProperty windows | Where-Object { [long]$_.id -eq $Window }
+    $reason = $before.placement | ConvertTo-Json -Depth 5 -Compress
+    if ($before.rules.Count -ne 1 -or !$before.placement.workspace_rule) { throw 'Expected an initial workspace rule.' }
+    try {
+        [IO.File]::WriteAllText($configFile, $disabled, $utf8)
+        $null = Invoke-Moon reload
+        Wait-Until -Description 'disabled personal rule leaves current matches' -Condition {
+            $row = Invoke-Moon query desktop | Select-Object -ExpandProperty windows | Where-Object { [long]$_.id -eq $Window }
+            $row.rules.Count -eq 0 -and ($row.placement | ConvertTo-Json -Depth 5 -Compress) -eq $reason
+        }
+        Assert-Placements
+    } finally {
+        [IO.File]::WriteAllText($configFile, $original, $utf8)
+        $null = Invoke-Moon reload
+    }
+    Wait-Until -Description 'personal rule returns to its original position' -Condition {
+        $row = Invoke-Moon query desktop | Select-Object -ExpandProperty windows | Where-Object { [long]$_.id -eq $Window }
+        $row.rules.Count -eq 1 -and $row.rules[0].index -eq $before.rules[0].index -and
+            ($row.placement | ConvertTo-Json -Depth 5 -Compress) -eq $reason
+    }
+    Assert-Placements
+    Record-Pass 'disabling and re-enabling a personal rule preserves admission history and native frames'
+}
+
 function Test-AssignedReopen([hashtable]$HandlesByTitle, [hashtable]$Assignments) {
     $app = $HandlesByTitle['moon test window 1']
     $source = $HandlesByTitle['moon test window 3']
@@ -635,6 +665,7 @@ try {
             }
         }
         Record-Pass 'assigned workspaces reveal exact native tiles and hide inactive tiles'
+        Test-PersonalRuleToggle $seen['moon test window 3']
         Test-AssignedReopen $seen $expected
         $null = Invoke-Moon exit
         Wait-Until -Description 'startup assignment fixture restores all original windows' -Condition { Test-OriginalsRestored }

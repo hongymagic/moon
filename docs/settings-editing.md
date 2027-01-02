@@ -134,6 +134,20 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
+### Temporarily disable an app rule
+
+In **App rules**, clear **Enabled** beside a personal rule and choose
+**Save changes**. Moon skips that rule’s commands and game override.
+Later matching rules still apply. The row stays editable and is checked
+when you save, so you can turn it back on in place. **Discard** leaves
+the running rules alone. Built-in rules remain available separately.
+
+In a `[[rules]]` table, `enabled = false` disables that row. Omitting
+`enabled` or setting it to `true` enables the rule. New windows use the
+saved rules. For an existing window, **Why this window is here** keeps
+its original placement. **Rules matching this window now** shows only
+the rules that currently apply.
+
 ### Swap and split
 
 Drag a tile or its row handle over another tile. Drop in the center to exchange
