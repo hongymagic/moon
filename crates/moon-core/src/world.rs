@@ -1,5 +1,7 @@
 //! Single-writer state machine. Every OS effect is described by a Plan.
 mod launch;
+mod minimum;
+pub use minimum::TileMinimum;
 mod overlays;
 
 pub(crate) use launch::LaunchOrder;
@@ -89,6 +91,7 @@ pub enum WorkspaceChange {
 pub enum ModeChange {
     Manual,
     PlacementRefused,
+    SizeConflict,
     Dialog,
 }
 
@@ -108,6 +111,9 @@ pub struct WindowState {
     pub info: WindowInfo,
     #[serde(default)]
     pub placement: PlacementReason,
+    /// Transient size evidence is specific to the current native window.
+    #[serde(skip)]
+    pub minimum: Option<TileMinimum>,
     pub workspace: WorkspaceId,
     pub floating: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -282,6 +288,11 @@ pub enum Event {
     /// Normalized process stem of a failed or expired reservation.
     LaunchFailed(String),
     PlacementRejected(WindowId),
+    TileSizeRefused {
+        id: WindowId,
+        minimum: TileMinimum,
+    },
+    MinimumReleased(WindowId),
     TileDrop {
         id: WindowId,
         target: WindowId,
@@ -521,6 +532,7 @@ impl World {
             WindowState {
                 info,
                 placement,
+                minimum: None,
                 workspace,
                 floating,
                 pinned: false,
@@ -827,6 +839,7 @@ impl World {
         } else {
             area
         };
+        self.fit_tiles(workspace.id, &mut tree, area, gap);
         let mut layout: BTreeMap<_, _> = tree.layout(area, gap).into_iter().collect();
         let outlines = pending.into_iter().filter_map(|id| layout.remove(&id)).collect();
         (layout, outlines)
@@ -1143,6 +1156,7 @@ impl World {
             self.workspaces[workspace.index()].tree.remove(id);
             let window = self.windows.get_mut(&id).unwrap();
             window.floating = true;
+            window.minimum = None;
             window.floating_rect = rect;
         } else {
             self.windows.get_mut(&id).unwrap().floating = false;
@@ -1289,6 +1303,9 @@ impl World {
                 let ws = self.current_workspace();
                 if !self.paused && !self.games.covers(self.active_monitor) {
                     self.workspaces[ws.index()].tree.balance();
+                    for window in self.windows.values_mut().filter(|w| w.workspace == ws) {
+                        window.minimum = None;
+                    }
                 }
             }
             Command::ToggleDirection => {
@@ -1565,11 +1582,21 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             next.fullscreen_presenters = presenters;
             next.games = games;
         }
+        Event::TileSizeRefused { id, minimum } => next.try_minimum(id, minimum),
+        Event::MinimumReleased(id) => {
+            if let Some(window) = next.windows.get_mut(&id) {
+                window.minimum = None;
+            }
+        }
         Event::PlacementRejected(id) => {
             if let Some(window) = next.windows.get_mut(&id)
                 && !window.floating
             {
-                window.placement.mode_change = Some(ModeChange::PlacementRefused);
+                window.placement.mode_change = Some(if window.minimum.is_some() {
+                    ModeChange::SizeConflict
+                } else {
+                    ModeChange::PlacementRefused
+                });
                 next.set_floating(id, true);
             }
         }

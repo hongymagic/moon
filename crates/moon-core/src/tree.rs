@@ -379,6 +379,43 @@ impl Tree {
         }
     }
 
+    /// Try the adjacent branch of the nearest matching split. A failed
+    /// trial must leave even the projected tree untouched.
+    pub(crate) fn fit_minimum(
+        &mut self,
+        id: WindowId,
+        axis: Axis,
+        pixels: i32,
+        area: Rect,
+        gap: i32,
+    ) -> bool {
+        let Some((target, parent)) = self.resize_target(id, axis, None) else {
+            return false;
+        };
+        let rects = self.node_rects(area, gap);
+        let Some(target_rect) = rects[target.0 as usize] else {
+            return false;
+        };
+        let current = target_rect.length(axis);
+        if current >= pixels {
+            return false;
+        }
+        for side in [Side::After, Side::Before] {
+            if self.resize_target(id, axis, Some(side)) != Some((target, parent)) {
+                continue;
+            }
+            let mut trial = self.clone();
+            if trial.resize_pixels(id, axis, pixels - current, Some(side), area, gap)
+                && trial.node_rects(area, gap)[target.0 as usize]
+                    .is_some_and(|r| r.length(axis) >= pixels)
+            {
+                *self = trial;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Grows or shrinks a window along `axis` by `delta`, a fraction of the
     /// container being divided. With no `side` the difference is spread over
     /// every sibling; with a side it is traded with the neighbour on that edge.
@@ -1099,6 +1136,36 @@ mod tests {
 
     fn rect_of(tree: &Tree, id: u64) -> Rect {
         tree.layout(AREA, 0).into_iter().find(|(candidate, _)| *candidate == window(id)).unwrap().1
+    }
+
+    #[test]
+    fn fit_minimum_adjusts_600_600_to_720_480_and_rejects_impossible_sizes() {
+        let area = Rect::new(0, 0, 1210, 600);
+        let mut tree = tree_with(2);
+        assert!(tree.fit_minimum(window(1), Axis::Horizontal, 720, area, 10));
+        let frames = tree.layout(area, 10);
+        assert_eq!(frames[0].1.width, 720);
+        assert_eq!(frames[1].1.width, 480);
+        assert_eq!(frames[1].1.x, 730);
+        let before = tree.clone();
+        assert!(!tree.fit_minimum(window(1), Axis::Horizontal, 1200, area, 10));
+        assert!(!tree.fit_minimum(window(1), Axis::Vertical, 720, area, 10));
+        assert_eq!(tree, before);
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn minimum_never_spills_into_an_outer_split_on_the_same_axis() {
+        let mut tree = tree_with(2);
+        assert!(tree.split_at(window(1), window(3), Direction::Down));
+        assert!(tree.split_at(window(3), window(4), Direction::Right));
+        let before = tree.clone();
+        assert!(!tree.fit_minimum(window(4), Axis::Horizontal, 500, AREA, 0));
+        assert_eq!(tree, before);
+        assert!(tree.fit_minimum(window(4), Axis::Horizontal, 360, AREA, 0));
+        assert!(tree.fit_minimum(window(4), Axis::Vertical, 380, AREA, 0));
+        assert_eq!(rect_of(&tree, 4), Rect::new(140, 220, 360, 380));
+        assert_eq!(rect_of(&tree, 2), rect_of(&before, 2));
     }
 
     #[test]

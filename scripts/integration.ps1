@@ -113,6 +113,8 @@ public static class MoonIntegrationNative {
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int command);
     [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW")] public static extern IntPtr GetWindowStyle(IntPtr hwnd, int index);
     [DllImport("user32.dll",EntryPoint="SetWindowLongPtrW")] public static extern IntPtr SetWindowStyle(IntPtr hwnd, int index, IntPtr value);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] public static extern bool SetPropW(IntPtr hwnd, string key, IntPtr value);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] public static extern IntPtr RemovePropW(IntPtr hwnd, string key);
     [DllImport("user32.dll",SetLastError=true)] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, uint attribute, out Rect rect, uint size);
     [DllImport("dwmapi.dll", EntryPoint="DwmGetWindowAttribute")] static extern int DwmGetCloaked(IntPtr hwnd, uint attribute, out uint value, uint size);
