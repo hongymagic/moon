@@ -44,6 +44,7 @@ type Host = {
   desktopGate?: Promise<void>;
   windowActionGate?: Promise<void>;
   tilePreviewGate?: Promise<void>;
+  legacyDrop?: boolean;
   calls: Message[];
   error?: { code: string; message: string; help: string };
   loadError?: { code: string; message: string; help: string };
@@ -407,11 +408,17 @@ async function open(
       const target = host.desktop.windows.find(
         (w) => w.id === (message.params.target as { id: string }).id,
       )!.rect;
+      const source = host.desktop.windows.find(
+        (w) => w.id === (message.params.source as { id: string }).id,
+      )!.rect;
       // A split can redistribute space after the source leaves its slot.
       return {
         id: message.id,
         ok: true,
         result: {
+          ...(message.params.zone === "center" && !host.legacyDrop
+            ? { return_rect: source }
+            : {}),
           rect:
             message.params.zone === "center"
               ? target
@@ -3959,6 +3966,9 @@ test("Overview previews each changed zone once and commits only the final swap",
     await move(x, y);
     await expect.poll(() => drops(host, true).at(-1)?.params.zone).toBe(zone);
     await expect(page.locator(".tile-landing")).toBeVisible();
+    await expect(page.locator(".tile-return")).toHaveCount(
+      zone === "center" ? 1 : 0,
+    );
     if (zone === "left") {
       const bounds = await page.locator(".tile-landing").evaluate((node) => {
         const s = (node as HTMLElement).style;
@@ -3973,6 +3983,13 @@ test("Overview previews each changed zone once and commits only the final swap",
       .getByRole("button", { name: "Arrange Research browser" })
       .boundingBox(),
   );
+  expect(await page.locator(".tile-return").boundingBox()).toEqual(
+    await page
+      .getByRole("button", { name: "Arrange Project notes" })
+      .boundingBox(),
+  );
+  await expect(page.locator(".tile-return")).toContainText("Arc");
+  await expect(page.locator(".swap-incoming")).toContainText("Code");
   expect(drops(host, true)).toHaveLength(5);
   expect(drops(host, false)).toHaveLength(0);
   await expect(page.locator(".window-drag-ghost")).toHaveText("Swap with Arc");
@@ -5688,4 +5705,154 @@ test("A minimized tab hands keyboard focus to its selected sibling after a stale
   expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
     0,
   );
+});
+
+test("Swap preview matches both pointer and keyboard maps on different displays and Escape clears both", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const target = host.desktop.windows[2]!;
+  Object.assign(target.rect, { x: -1080, y: 150, width: 800, height: 750 });
+  host.desktop.workspaces[1]!.bounds = {
+    x: -1280,
+    y: 0,
+    width: 1280,
+    height: 1000,
+  };
+  await navigate(page, "Overview");
+  const move = await beginTileDrag(page, "Second project");
+  await move(0.5, 0.5);
+  const fill = page.locator(".swap-incoming");
+  const back = page.locator(".tile-return");
+  await expect(back).toBeVisible();
+  const pair = async () =>
+    page.locator(".tile-return,.swap-incoming").evaluateAll((markers) =>
+      markers
+        .map((marker) => {
+          const node = marker as HTMLElement,
+            style = node.style;
+          return [
+            node.closest<HTMLElement>("[data-workspace]")?.dataset.workspace,
+            style.left,
+            style.top,
+            style.width,
+            style.height,
+            node.classList.contains("tile-return")
+              ? getComputedStyle(node).borderLeftStyle
+              : getComputedStyle(node).outlineStyle,
+          ];
+        })
+        .sort(),
+    );
+  const pointer = await pair();
+  expect(pointer).toEqual([
+    ["1", "0%", "0%", "50%", "100%", "dashed"],
+    ["2", "15.625%", "15%", "62.5%", "75%", "solid"],
+  ]);
+  await expect(back).toContainText("Second project");
+  await expect(fill).toContainText("Project notes");
+  await expect(page.locator(".window-drag-ghost")).toHaveText(
+    "Swap with Second project",
+  );
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await expect(
+    page.locator(".tile-landing,.tile-return,.swap-covered"),
+  ).toHaveCount(0);
+  expect(drops(host, false)).toHaveLength(0);
+  await page
+    .getByRole("button", { name: "Options for Project notes" })
+    .press("Enter");
+  await page.getByText("Swap or split tiles", { exact: true }).press("Enter");
+  await page.getByLabel("Destination tile").selectOption(target.id);
+  await expect(page.getByRole("dialog").getByRole("status")).toHaveText(
+    "Project notes moves to the filled tile on workspace 2 (800 × 750). Second project moves to the outlined tile on workspace 1 (960 × 1080).",
+  );
+  expect(await pair()).toEqual(pointer);
+  const apply = page.getByRole("button", { name: "Apply layout" });
+  await apply.focus();
+  await page.screenshot({
+    path: "../../target/settings-polish/swap-displays.png",
+    animations: "disabled",
+  });
+  await apply.press("Enter");
+  await expect.poll(() => drops(host, false).length).toBe(1);
+  expect(drops(host, false)[0]!.params).toEqual({
+    ...drops(host, true).at(-1)!.params,
+    preview: false,
+  });
+  await expect(page.locator(".tile-return,.swap-covered")).toHaveCount(0);
+});
+
+test("Swap preview blocks an incomplete pair and refuses a stale target without replay", async ({
+  page,
+}) => {
+  const host = await open(page);
+  host.legacyDrop = true;
+  await navigate(page, "Overview");
+  const options = page.getByRole("button", {
+    name: "Options for Project notes",
+  });
+  const placement = page.getByText("Swap or split tiles", { exact: true });
+  const apply = page.getByRole("button", { name: "Apply layout" });
+  await options.click();
+  await placement.click();
+  await expect(page.getByRole("dialog").getByRole("status")).toContainText(
+    "could not preview both tiles",
+  );
+  await expect(apply).toBeDisabled();
+  await page.keyboard.press("Escape");
+  host.legacyDrop = false;
+  await options.click();
+  await placement.click();
+  await expect(page.locator(".tile-return")).toBeVisible();
+  await expect(page.getByRole("dialog").getByRole("status")).toHaveText(
+    "On workspace 1, Project notes takes the right tile (960 × 1080, filled). Research browser takes the left tile (960 × 1080, outlined).",
+  );
+  await expect(apply).toBeEnabled();
+  host.methodErrors["tile-drop"] = {
+    code: "stale",
+    message: "The destination closed.",
+    help: "Select another tile.",
+  };
+  host.desktop.windows.splice(1, 1);
+  host.desktop.windows[0]!.rect.width = 1920;
+  await apply.click();
+  await expect(page.getByRole("alert")).toContainText(
+    "The destination closed.",
+  );
+  await expect(
+    page.locator(".tile-landing,.tile-return,.swap-covered"),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Arrange Research browser" }),
+  ).toHaveCount(0);
+  expect(drops(host, false)).toHaveLength(1);
+});
+
+test("Swap preview never commits an unseen destination on a quick release", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Overview" });
+  let release!: () => void;
+  host.tilePreviewGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const move = await beginTileDrag(page, "Research browser");
+  await move(0.5, 0.5);
+  await expect(page.locator(".window-drag-ghost")).toHaveText("Checking swap…");
+  await page.mouse.up();
+  await expect(page.getByText(/Swap canceled/)).toBeVisible();
+  expect(drops(host, false)).toHaveLength(0);
+  host.legacyDrop = true;
+  release();
+  await expect(
+    page.locator(".tile-landing,.tile-return,.swap-covered"),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  await page.getByText("Swap or split tiles", { exact: true }).click();
+  await expect(page.getByRole("dialog").getByRole("status")).toContainText(
+    "could not preview both tiles",
+  );
+  expect(drops(host, false)).toHaveLength(0);
 });
