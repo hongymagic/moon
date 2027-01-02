@@ -1,5 +1,7 @@
 //! Single-writer state machine. Every OS effect is described by a Plan.
 mod launch;
+mod minimum;
+pub use minimum::SizeConflict;
 mod overlays;
 
 pub(crate) use launch::LaunchOrder;
@@ -52,6 +54,8 @@ pub struct PlacementReason {
     pub mode_rule: Option<usize>,
     pub workspace_change: Option<WorkspaceChange>,
     pub mode_change: Option<ModeChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_conflict: Option<SizeConflict>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +183,9 @@ pub struct World {
     pub active: BTreeMap<MonitorId, WorkspaceId>,
     pub focused: Option<WindowId>,
     pub active_monitor: MonitorId,
+    // A measured minimum belongs to a live window, never a saved split.
+    #[serde(skip)]
+    minimums: BTreeMap<WindowId, Size>,
     pub paused: bool,
     #[serde(default)]
     pub native_fullscreen: Option<(WindowId, MonitorId)>,
@@ -282,6 +289,12 @@ pub enum Event {
     /// Normalized process stem of a failed or expired reservation.
     LaunchFailed(String),
     PlacementRejected(WindowId),
+    SizeRefused {
+        id: WindowId,
+        target: Rect,
+        actual: Size,
+    },
+    MinimumReleased(WindowId),
     TileDrop {
         id: WindowId,
         target: WindowId,
@@ -405,6 +418,7 @@ impl World {
             active,
             focused: None,
             active_monitor,
+            minimums: BTreeMap::new(),
             paused: false,
             native_fullscreen: None,
             fullscreen_presenters: BTreeMap::new(),
@@ -827,7 +841,11 @@ impl World {
         } else {
             area
         };
-        let mut layout: BTreeMap<_, _> = tree.layout(area, gap).into_iter().collect();
+        let mut layout: BTreeMap<_, _> = tree
+            .constrained_layout(area, gap, &self.minimums)
+            .unwrap_or_else(|| tree.layout(area, gap))
+            .into_iter()
+            .collect();
         let outlines = pending.into_iter().filter_map(|id| layout.remove(&id)).collect();
         (layout, outlines)
     }
@@ -1565,13 +1583,10 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             next.fullscreen_presenters = presenters;
             next.games = games;
         }
-        Event::PlacementRejected(id) => {
-            if let Some(window) = next.windows.get_mut(&id)
-                && !window.floating
-            {
-                window.placement.mode_change = Some(ModeChange::PlacementRefused);
-                next.set_floating(id, true);
-            }
+        Event::PlacementRejected(id) => next.float_refused(id, None),
+        Event::SizeRefused { id, target, actual } => next.fit_minimum(id, target, actual),
+        Event::MinimumReleased(id) => {
+            next.minimums.remove(&id);
         }
         Event::Command(command) => next.command(command, &mut effects, None)?,
         Event::TileDrop { id, target, zone } => {
@@ -1673,6 +1688,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             next.update_monitors(world, monitors)?;
         }
     }
+    next.reconcile_minimums(world);
     if edit {
         next.remember_edits(world);
     }

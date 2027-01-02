@@ -6,6 +6,8 @@ use std::{fs, path::PathBuf};
 mod daemon;
 #[cfg(any(windows, test))]
 mod diagnostics;
+#[cfg(any(windows, test))]
+mod frame_limits;
 #[cfg(windows)]
 mod gaming;
 #[cfg(windows)]

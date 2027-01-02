@@ -134,6 +134,22 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
+### When a window needs more space
+
+A window can refuse a tile because it needs more width or height. After
+three matching size refusals, Moon tries one adjustment. A 720-pixel
+minimum in a pair of 600-pixel tiles leaves 480 pixels for the neighbor.
+Overview shows the resulting sizes. The original split proportions stay
+in the layout. A live drag or a position change alone sets no minimum.
+
+Moon restores the proportions when the app accepts a smaller frame or
+lowers a minimum that Windows could confirm. For an app that does not
+report its minimum, run `moon window ID tile` to retry the original
+split. Use `moon query desktop` for the ID. If the windows cannot fit
+together or the adjusted frame is refused, Moon floats the refusing
+window. Open **Options → Why this window is here** to compare the
+requested tile and the size the app used.
+
 ### Swap and split
 
 Drag a tile or its row handle over another tile. Drop in the center to exchange
