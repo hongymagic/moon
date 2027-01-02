@@ -152,6 +152,13 @@ mod tests {
             let restored = reduce(&w, Event::PlacementRejected(refused)).unwrap().world;
             assert_eq!(restored.borrowed_window(), None);
             assert_eq!(restored.plan(), original.plan());
+            let target = visible.iter().find(|p| p.id == refused).unwrap().rect;
+            let actual = Size { width: target.width + 40, height: target.height };
+            let restored =
+                reduce(&w, Event::SizeRefused { id: refused, target, actual }).unwrap().world;
+            assert!(restored.borrowed_window().is_none());
+            assert_eq!(restored.plan(), original.plan());
+            assert_eq!(restored.tile_minimum(refused), None);
         }
         assert!(reduce(&w, action(WindowAction::Float)).is_err());
         assert!(reduce(&w, Event::Command(Command::Move(Direction::Left))).is_err());

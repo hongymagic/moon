@@ -67,6 +67,11 @@ impl Sample {
     }
 }
 
+pub fn moving_or_sizing(id: WindowId) -> bool {
+    let thread = unsafe { GetWindowThreadProcessId(hwnd(id), None) };
+    thread != 0 && in_move_loop(thread, id)
+}
+
 fn in_move_loop(thread: u32, id: WindowId) -> bool {
     let mut info =
         GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };

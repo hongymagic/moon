@@ -105,6 +105,31 @@ function Test-WorkspaceTools {
         throw 'Live explanation is missing the workspace placement source.'
     }
     Record-Pass 'redacted report and live placement explanation for all owned windows'
+    $beforeLimit = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+    $baseline = @(Invoke-Moon query windows | Sort-Object { $_.rect.x })
+    $minimum = [uint32]($baseline[0].rect.width + 32)
+    Assert-HelperIdentity $a
+    if (![MoonTestForeground]::Request($a, $helper.Id, 0x8066, $minimum)) { throw 'Could not increase the fixture minimum.' }
+    try {
+        Wait-Until -Description 'first tile expands for the visible minimum width' -Condition {
+            $entry = (Invoke-Moon query desktop).windows | Where-Object { [long]$_.id -eq $a }
+            !$entry.state.floating -and $entry.rect.width -eq $minimum -and $entry.state.tile_minimum.width -eq $minimum
+        }
+        Wait-WorkspaceLayout
+        $limited = @(Invoke-Moon query windows | Sort-Object { $_.rect.x })
+        if ($limited.Count -ne 4 -or $limited[1].rect.width -ne ($baseline[1].rect.width - 32) -or
+            $limited[2].rect.width -ne $baseline[2].rect.width -or $limited[3].rect.width -ne $baseline[3].rect.width) {
+            throw 'The minimum width disturbed another split or left a gap.'
+        }
+    } finally {
+        if (![MoonTestForeground]::Request($a,$helper.Id,0x8066,0)) { throw 'Could not remove the fixture minimum.' }
+    }
+    Wait-Until -Description 'all four original tile sizes after releasing the minimum' -Condition {
+        (@(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress) -eq $beforeLimit
+    }
+    Wait-WorkspaceLayout
+    Record-Pass 'a native minimum width borrows 32 pixels and releasing it restores all four frames'
+
     Test-WorkspaceDrop $b $c 'center'
     Test-WorkspaceDrop $b $c 'bottom'
     Record-Pass 'swap and split previews match frame placement, reject stale edits and support Undo'
