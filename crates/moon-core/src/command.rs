@@ -45,6 +45,7 @@ pub enum Command {
     Settings,
     Overview,
     Undo,
+    Redo,
     Mode(String),
     Exec(String),
     Ignore,
@@ -150,6 +151,7 @@ impl FromStr for Command {
             ["settings"] => Ok(Self::Settings),
             ["overview" | "window-search"] => Ok(Self::Overview),
             ["undo" | "layout-undo"] => Ok(Self::Undo),
+            ["redo" | "layout-redo"] => Ok(Self::Redo),
             ["mode", name] => Ok(Self::Mode((*name).into())),
             ["ignore"] => Ok(Self::Ignore),
             ["exec" | "shell-exec", ..] if words.len() > 1 => Ok(Self::Exec(args.into())),
@@ -158,7 +160,7 @@ impl FromStr for Command {
     }
 }
 
-/// Deliberate layout edits eligible for the single in-memory undo checkpoint.
+/// Deliberate layout edits eligible for in-memory layout history.
 impl Command {
     pub fn layout_label(&self) -> Option<&'static str> {
         Some(match self {
@@ -185,6 +187,8 @@ impl Command {
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum WindowAction {
     Focus,
+    BorrowHere,
+    ReturnBorrowed,
     Ungroup,
     MoveToWorkspace { workspace: String, follow: bool },
     Float,
@@ -199,7 +203,7 @@ pub enum WindowAction {
 impl WindowAction {
     pub(crate) fn into_command(self) -> Option<Command> {
         Some(match self {
-            Self::Focus | Self::Ungroup => return None,
+            Self::Focus | Self::BorrowHere | Self::ReturnBorrowed | Self::Ungroup => return None,
             Self::MoveToWorkspace { workspace, follow } => {
                 Command::MoveToWorkspace { workspace, follow }
             }

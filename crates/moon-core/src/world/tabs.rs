@@ -9,6 +9,10 @@ pub struct TabGroup {
 }
 
 impl TabGroup {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.members.capacity() * size_of::<WindowId>()
+    }
+
     pub(super) fn mapped(&self, ids: &BTreeMap<WindowId, WindowId>) -> Option<Self> {
         Some(Self {
             active: *ids.get(&self.active)?,
@@ -85,6 +89,9 @@ impl World {
             return;
         };
         if ws.tree.replace_tab(group.active, id) {
+            if let Some(loan) = &mut self.loan {
+                loan.replace_anchor(group.active, id);
+            }
             if ws.focused == Some(group.active) {
                 ws.focused = Some(id);
             }
@@ -138,6 +145,9 @@ impl World {
                 .find(|member| !self.windows[member].suspended)
                 .unwrap_or(group.members[0]);
             ws.tree.replace_tab(id, next);
+            if let Some(loan) = &mut self.loan {
+                loan.replace_anchor(id, next);
+            }
             group.active = next;
             if ws.focused == Some(id) && !restore {
                 ws.focused = Some(next);
@@ -225,6 +235,49 @@ mod tests {
     }
     fn frame(w: &World, id: u64) -> Placement {
         w.plan().placements.into_iter().find(|p| p.id == WindowId(id)).unwrap()
+    }
+
+    #[test]
+    fn redo_recreates_a_group_and_neither_tab_can_be_borrowed_alone() {
+        use crate::desktop::HistoryStep;
+        let before = fixture();
+        let grouped = reduce(&before, group(3, 2)).unwrap().world;
+        let mut history = LayoutUndo::default();
+        assert!(history.record(&before, &grouped, "Group windows"));
+        let restored = history.transition(&grouped).unwrap().world;
+        history.committed(HistoryStep::Undo);
+        let mut redo = history.step(&restored, HistoryStep::Redo).unwrap().world;
+        assert_eq!(redo.plan(), grouped.plan());
+        apply(&mut redo, Event::Command(Command::Workspace("2".into())));
+        for id in [2, 3] {
+            assert!(!redo.can_borrow(WindowId(id)));
+        }
+        assert!(redo.can_borrow(WindowId(1)));
+    }
+
+    #[test]
+    fn a_loan_stays_next_to_the_same_tile_when_the_active_tab_changes_or_closes() {
+        let mut w = fixture();
+        let action = |id, action| Event::WindowAction { id: WindowId(id), action };
+        apply(
+            &mut w,
+            action(4, WindowAction::MoveToWorkspace { workspace: "2".into(), follow: false }),
+        );
+        apply(&mut w, group(2, 1));
+        apply(&mut w, action(4, WindowAction::BorrowHere));
+        let guest = frame(&w, 4).rect;
+        let peer = frame(&w, 3).rect;
+        let first = frame(&w, 2).rect;
+        assert!(first.x < guest.x && guest.x < peer.x);
+        apply(&mut w, action(1, WindowAction::Focus));
+        assert_eq!(frame(&w, 1).rect, first);
+        assert_eq!(frame(&w, 4).rect, guest);
+        assert_eq!(frame(&w, 3).rect, peer);
+        apply(&mut w, Event::WindowRemoved(WindowId(1)));
+        assert_eq!(frame(&w, 2).rect, first);
+        assert_eq!(frame(&w, 4).rect, guest);
+        assert_eq!(frame(&w, 3).rect, peer);
+        assert_eq!(w.borrowed_window(), Some(WindowId(4)));
     }
 
     #[test]

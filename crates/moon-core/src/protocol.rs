@@ -47,6 +47,10 @@ pub enum RequestAction {
         zone: crate::world::DropZone,
         preview: bool,
     },
+    Redo {
+        generation: String,
+        revision: String,
+    },
     Undo {
         generation: String,
         revision: String,
@@ -158,10 +162,10 @@ impl Request {
                 }
                 Some("group-tabs") => &["version","id","method","generation","revision","source","target"],
                 Some("tile-drop") => &["version", "id", "method", "generation", "revision", "source", "target", "zone", "preview"],
-                Some("undo") => &["version", "id", "method", "generation", "revision"],
+                Some("undo" | "redo") => &["version", "id", "method", "generation", "revision"],
                 Some("control") => &["version", "id", "method", "generation", "revision", "action"],
                 _ => return Err(
-                    "method must be query, command, subscribe, lifecycle, window, group-tabs, tile-drop, undo or control"
+                    "method must be query, command, subscribe, lifecycle, window, group-tabs, tile-drop, undo, redo or control"
                         .into(),
                 ),
             };
@@ -177,8 +181,9 @@ impl Request {
                 .ok_or("Window action must be an object")?;
             let fields: &[&str] = match action.get("type").and_then(|t| t.as_str()) {
                 Some(
-                    "focus" | "ungroup" | "float" | "tile" | "pin" | "unpin" | "scratchpad-stash"
-                    | "scratchpad-show" | "scratchpad-hide" | "scratchpad-release",
+                    "focus" | "ungroup" | "borrow-here" | "return-borrowed" | "float" | "tile"
+                    | "pin" | "unpin" | "scratchpad-stash" | "scratchpad-show" | "scratchpad-hide"
+                    | "scratchpad-release",
                 ) => &["type"],
                 Some("move-to-workspace") => &["type", "workspace", "follow"],
                 _ => {
@@ -219,6 +224,7 @@ impl Request {
                 }
             }
             RequestAction::Undo { generation, revision }
+            | RequestAction::Redo { generation, revision }
             | RequestAction::Control { generation, revision, .. } => {
                 validate_guard(generation, revision)?
             }

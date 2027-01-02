@@ -16,7 +16,7 @@ use std::{
     mem::{size_of, size_of_val},
     rc::Rc,
 };
-pub use tile_drag::TileDrag;
+pub use tile_drag::{TileDrag, moving_or_sizing};
 use windows::{
     UI::ViewManagement::UISettings,
     Win32::{
@@ -1034,6 +1034,58 @@ pub fn window_rect(id: WindowId) -> Result<Rect> {
             GetWindowRect(hwnd(id), &mut frame)?;
         }
         Ok(rect(frame))
+    }
+}
+
+/// Recheck an already observed minimum. A missing or slow reply carries
+/// no information. WM_GETMINMAXINFO describes the outer tracking rectangle.
+pub fn minimum_frame_size(id: WindowId) -> Option<moon_core::geometry::Size> {
+    unsafe {
+        let handle = hwnd(id);
+        let frame = window_rect(id).ok()?;
+        let mut outer = RECT::default();
+        GetWindowRect(handle, &mut outer).ok()?;
+        let dpi = GetDpiForWindow(handle);
+        if dpi == 0 {
+            return None;
+        }
+        let mut info = MINMAXINFO {
+            ptMinTrackSize: POINT {
+                x: GetSystemMetricsForDpi(SM_CXMINTRACK, dpi),
+                y: GetSystemMetricsForDpi(SM_CYMINTRACK, dpi),
+            },
+            ptMaxTrackSize: POINT {
+                x: GetSystemMetricsForDpi(SM_CXMAXTRACK, dpi),
+                y: GetSystemMetricsForDpi(SM_CYMAXTRACK, dpi),
+            },
+            ..Default::default()
+        };
+        // Windows marshals this system message across processes. Never wait
+        // for an unresponsive client on the input hook or dispatch callbacks.
+        let sent = SendMessageTimeoutW(
+            handle,
+            WM_GETMINMAXINFO,
+            WPARAM(0),
+            LPARAM(std::ptr::from_mut(&mut info) as isize),
+            SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            20,
+            None,
+        );
+        if sent.0 == 0 || info.ptMinTrackSize.x < 1 || info.ptMinTrackSize.y < 1 {
+            return None;
+        }
+        Some(moon_core::geometry::Size {
+            width: info
+                .ptMinTrackSize
+                .x
+                .saturating_sub((outer.right - outer.left - frame.width).max(0))
+                .max(1),
+            height: info
+                .ptMinTrackSize
+                .y
+                .saturating_sub((outer.bottom - outer.top - frame.height).max(0))
+                .max(1),
+        })
     }
 }
 
@@ -2197,6 +2249,8 @@ pub fn run_test_windows(count: usize) -> Result<()> {
     const PROMPT_FIXTURE: u32 = WM_APP + 99;
     const SHUTDOWN_VISIBILITY_FIXTURE: u32 = WM_APP + 100;
     const CREATE_APP_WINDOW_FIXTURE: u32 = WM_APP + 101;
+    const MINIMUM_FIXTURE: u32 = WM_APP + 102;
+    const MINIMUM_WIDTH: PCWSTR = windows::core::w!("MoonTest.MinimumWidth");
     fn enable_confirmation_documents(dialog: HWND, enabled: bool) {
         unsafe {
             for name in [
@@ -2322,6 +2376,44 @@ pub fn run_test_windows(count: usize) -> Result<()> {
         lparam: LPARAM,
     ) -> LRESULT {
         match message {
+            MINIMUM_FIXTURE if std::env::var_os("MOON_TESTWIN_TILE_MINIMUM").is_some() => unsafe {
+                if wparam.0 == 0 {
+                    let _ = RemovePropW(handle, MINIMUM_WIDTH);
+                    return LRESULT(1);
+                }
+                let mut outer = RECT::default();
+                let Ok(frame) = window_rect(window_id(handle)) else { return LRESULT(0) };
+                if GetWindowRect(handle, &mut outer).is_err() || wparam.0 > 16384 {
+                    return LRESULT(0);
+                }
+                let width = wparam.0 as i32 + (outer.right - outer.left - frame.width);
+                if width <= 0
+                    || SetPropW(handle, MINIMUM_WIDTH, Some(HANDLE(width as usize as _))).is_err()
+                {
+                    return LRESULT(0);
+                }
+                LRESULT(isize::from(
+                    SetWindowPos(
+                        handle,
+                        None,
+                        0,
+                        0,
+                        width,
+                        outer.bottom - outer.top,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE,
+                    )
+                    .is_ok(),
+                ))
+            },
+            WM_GETMINMAXINFO => unsafe {
+                let result = DefWindowProcW(handle, message, wparam, lparam);
+                let minimum = GetPropW(handle, MINIMUM_WIDTH).0 as usize as i32;
+                if minimum > 0 && lparam.0 != 0 {
+                    let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                    info.ptMinTrackSize.x = info.ptMinTrackSize.x.max(minimum);
+                }
+                result
+            },
             WM_WINDOWPOSCHANGED if PLACEMENT_TIMING.load(Ordering::Relaxed) => {
                 // The entry timestamp precedes its rectangle read; the existing
                 // post-default timestamp follows its read. This bracket includes

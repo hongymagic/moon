@@ -134,6 +134,36 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
+### Jump by label
+
+In **Overview**, type to filter the windows or leave the search blank. Press
+**Tab** from the search box, then **Enter** on **Jump**. Type the label on a
+tile or its matching row to focus that window. With more than 26 targets,
+all labels use two letters. **Backspace** clears the first letter. **Escape**
+cancels without clearing the search. Letter shortcuts work only while Jump
+has focus. During Jump, labels take the place of live thumbnails.
+
+In **Options → Swap or split tiles**, **Jump to destination** lists the
+available tiles by workspace. Typing a label updates the preview. Choose
+**Apply layout** to commit it. If the desktop changes, refresh Overview and
+choose again.
+
+### When a window needs more space
+
+A window can refuse a tile because it needs more width or height. After
+three matching size refusals, Moon tries one adjustment. A 720-pixel
+minimum in a pair of 600-pixel tiles leaves 480 pixels for the neighbor.
+Overview shows the resulting sizes. The original split proportions stay
+in the layout. A live drag or a position change alone sets no minimum.
+
+Moon restores the proportions when the app accepts a smaller frame or
+lowers a minimum that Windows could confirm. For an app that does not
+report its minimum, run `moon window ID tile` to retry the original
+split. Use `moon query desktop` for the ID. If the windows cannot fit
+together or the adjusted frame is refused, Moon floats the refusing
+window. Open **Options → Why this window is here** to compare the
+requested tile and the size the app used.
+
 ### Tabs in one tile
 
 To switch between a browser and a terminal beside an editor, open the terminal's
@@ -169,7 +199,7 @@ destination and placement, review the outline and select **Apply layout**.
 Both preview and commit use the same layout calculation. Moon rechecks the
 desktop revision and the identities of both windows before applying. A change
 to either window can require refreshing Overview. A successful edit supports
-one-step Undo. Restore minimized windows and leave fullscreen before arranging
+Undo and Redo. Restore minimized windows and leave fullscreen before arranging
 them. Floating windows, games and application dialogs cannot be drop targets.
 
 Enable `tile-drag = true` under General to use a title-bar drag on the desktop.
@@ -178,6 +208,37 @@ those on a second display. Keep the pointer away from the Windows Snap edges.
 Moon skips drags that resize the window, lose foreground or cannot be confirmed
 as a pointer move. Native dragging requires Moon's desktop surfaces and defaults
 to off.
+
+### Layout history
+
+In Overview, choose **Undo layout** or **Redo layout**. The commands are
+`moon undo` and `moon redo`. **Ctrl + Alt + Z** still undoes a layout change.
+To assign Redo, choose **Shortcuts → Add shortcut → Redo a layout change**.
+These controls leave Settings draft edits alone.
+
+Moon keeps up to 20 edits in memory and evicts the oldest first to stay within
+an 8 MiB snapshot budget. One drag or held resize key counts as one edit.
+Moving focus leaves history intact. Editing after Undo discards the redo
+branch. A change to the managed window set, configuration, displays or
+native fullscreen state clears incompatible history. Layout history never
+launches or closes apps, and expires when Moon exits.
+
+### Borrow a tile
+
+In Overview, open **Options** on a tile from a hidden workspace and choose
+**Borrow here**. The window shares the current workspace until you leave.
+Its original tile is marked **Borrowed**. Choose **Return to 4** on the
+current workspace to send a window back to workspace 4. Its neighbors keep
+their proportions. Closing a neighbor leaves the remaining windows in place.
+
+Only one tile can be borrowed at once. Minimized windows, floats, games,
+dialogs, fullscreen windows, pins and the scratchpad are excluded. Wait
+for pending app launches on either workspace to finish. Return a borrowed
+tile before rearranging it or undoing a layout change. A reload or display
+disconnect ends the loan. The app's remembered workspace stays the same.
+
+Use `moon query desktop` to find IDs for `moon window ID borrow-here` and
+`moon window ID return-borrowed`.
 
 ### Pins and the scratchpad
 

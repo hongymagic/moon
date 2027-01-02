@@ -12,7 +12,7 @@
 //! created when the next window arrives. The visible behaviour is the same and
 //! invariant 1 stays simple.
 
-use crate::geometry::{Axis, Direction, Rect};
+use crate::geometry::{Axis, Direction, Rect, Size};
 use crate::ids::WindowId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -73,6 +73,20 @@ pub struct Tree {
 }
 
 impl Tree {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<Option<Node>>()
+            + self.free.capacity() * size_of::<NodeId>()
+            + self
+                .nodes
+                .iter()
+                .flatten()
+                .map(|node| match &node.kind {
+                    Kind::Split { children, .. } => children.capacity() * size_of::<NodeId>(),
+                    Kind::Leaf { .. } => 0,
+                })
+                .sum::<usize>()
+            + (self.leaves.len() * 3 + 11) * (size_of::<(WindowId, NodeId)>() + size_of::<usize>())
+    }
     pub fn new(axis: Axis) -> Self {
         let root =
             Node { parent: None, share: 1.0, kind: Kind::Split { axis, children: Vec::new() } };
@@ -462,7 +476,69 @@ impl Tree {
     /// pixels between siblings. Rectangles never overlap and stay inside
     /// `area` as long as it has at least one pixel per window in each split.
     pub fn layout(&self, area: Rect, gap: i32) -> Vec<(WindowId, Rect)> {
-        let rects = self.node_rects(area, gap);
+        self.leaf_rects(&self.node_rects(area, gap))
+    }
+
+    /// Keep the user's shares in the tree. Clamp only the rendered edges,
+    /// first reserving enough space for every sibling and its descendants.
+    pub(crate) fn constrained_layout(
+        &self,
+        area: Rect,
+        gap: i32,
+        limits: &BTreeMap<WindowId, Size>,
+    ) -> Option<Vec<(WindowId, Rect)>> {
+        if limits.is_empty() || !limits.keys().any(|&id| self.contains(id)) {
+            return Some(self.layout(area, gap));
+        }
+        let gap = gap.max(0);
+        let mut floors = vec![Size::default(); self.nodes.len()];
+        let required = self.minimum(self.root, gap, limits, &mut floors);
+        if required.width > area.width || required.height > area.height {
+            return None;
+        }
+        let mut rects = vec![None; self.nodes.len()];
+        self.place(self.root, area, gap, &mut rects, &floors);
+        Some(self.leaf_rects(&rects))
+    }
+
+    fn minimum(
+        &self,
+        id: NodeId,
+        gap: i32,
+        limits: &BTreeMap<WindowId, Size>,
+        floors: &mut [Size],
+    ) -> Size {
+        let size = match &self.node(id).kind {
+            Kind::Leaf { window, .. } => {
+                let limit = limits.get(window).copied().unwrap_or_default();
+                Size { width: limit.width.max(1), height: limit.height.max(1) }
+            }
+            Kind::Split { axis, children } => {
+                let mut total = Size::default();
+                for (index, &child) in children.iter().enumerate() {
+                    let next = self.minimum(child, gap, limits, floors);
+                    let gutter = if index == 0 { 0 } else { gap };
+                    match axis {
+                        Axis::Horizontal => {
+                            total.width =
+                                total.width.saturating_add(gutter).saturating_add(next.width);
+                            total.height = total.height.max(next.height);
+                        }
+                        Axis::Vertical => {
+                            total.height =
+                                total.height.saturating_add(gutter).saturating_add(next.height);
+                            total.width = total.width.max(next.width);
+                        }
+                    }
+                }
+                total
+            }
+        };
+        floors[id.0 as usize] = size;
+        size
+    }
+
+    fn leaf_rects(&self, rects: &[Option<Rect>]) -> Vec<(WindowId, Rect)> {
         self.windows()
             .into_iter()
             .filter_map(|window| {
@@ -664,11 +740,11 @@ impl Tree {
 
     fn node_rects(&self, area: Rect, gap: i32) -> Vec<Option<Rect>> {
         let mut rects = vec![None; self.nodes.len()];
-        self.place(self.root, area, gap.max(0), &mut rects);
+        self.place(self.root, area, gap.max(0), &mut rects, &[]);
         rects
     }
 
-    fn place(&self, id: NodeId, rect: Rect, gap: i32, rects: &mut [Option<Rect>]) {
+    fn place(&self, id: NodeId, rect: Rect, gap: i32, rects: &mut [Option<Rect>], floors: &[Size]) {
         rects[id.0 as usize] = Some(rect);
         let Kind::Split { axis, children } = &self.node(id).kind else {
             return;
@@ -680,25 +756,33 @@ impl Tree {
         let length = rect.length(*axis);
         let gap = effective_gap(length, count, gap);
         let available = (length - gap * (count - 1)).max(count);
+        let floor = |id: NodeId| {
+            floors.get(id.0 as usize).map_or(1, |size| match axis {
+                Axis::Horizontal => size.width,
+                Axis::Vertical => size.height,
+            })
+        };
+        let mut reserved =
+            if floors.is_empty() { count } else { children.iter().copied().map(floor).sum() };
         let mut cumulative = 0.0;
         let mut previous_edge = 0;
         let mut offset = rect.start(*axis);
         for (index, &child) in children.iter().enumerate() {
             cumulative += self.node(child).share;
-            let remaining = count - 1 - index as i32;
-            let edge = if remaining == 0 {
+            let minimum = floor(child);
+            reserved -= minimum;
+            let edge = if index + 1 == children.len() {
                 available
             } else {
-                // Leave at least one pixel for this child and each later one.
                 ((f64::from(available) * cumulative).round() as i32)
-                    .clamp(previous_edge + 1, available - remaining)
+                    .clamp(previous_edge + minimum, available - reserved)
             };
             let child_length = edge - previous_edge;
             let child_rect = match axis {
                 Axis::Horizontal => Rect::new(offset, rect.y, child_length, rect.height),
                 Axis::Vertical => Rect::new(rect.x, offset, rect.width, child_length),
             };
-            self.place(child, child_rect, gap, rects);
+            self.place(child, child_rect, gap, rects, floors);
             offset += child_length + gap;
             previous_edge = edge;
         }

@@ -6,6 +6,8 @@ use std::{fs, path::PathBuf};
 mod daemon;
 #[cfg(any(windows, test))]
 mod diagnostics;
+#[cfg(any(windows, test))]
+mod frame_limits;
 #[cfg(windows)]
 mod gaming;
 #[cfg(windows)]
@@ -346,6 +348,8 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
     } else {
         let action = match action {
             [action] if action == "ungroup" => WindowAction::Ungroup,
+            [action] if action == "borrow-here" => WindowAction::BorrowHere,
+            [action] if action == "return-borrowed" => WindowAction::ReturnBorrowed,
             [action] if action == "focus" => WindowAction::Focus,
             [action] if action == "float" => WindowAction::Float,
             [action] if action == "tile" => WindowAction::Tile,
@@ -384,7 +388,9 @@ moon explain                 Explain window assignments and exclusions\n\
 moon settings                Open Moon Settings\n\
 moon overview                Search and arrange managed windows\n\
 moon undo                    Undo the last deliberate layout change\n\
+moon redo                    Reapply an undone layout change\n\
 moon window ID focus|float|tile|move-to-workspace NAME [--follow]\n\
+moon window ID borrow-here|return-borrowed\n\
 moon window ID group-with OTHER_ID|ungroup\n\
 moon tab next|previous       Select another window in this tile\n\
 moon window ID pin|unpin|scratchpad-stash|scratchpad-show|scratchpad-hide|scratchpad-release\n\
@@ -517,6 +523,8 @@ mod tests {
             serde_json::json!({"type":"move-to-workspace","workspace":"Web Browsing","follow":true})
         );
         for action in [
+            "borrow-here",
+            "return-borrowed",
             "pin",
             "unpin",
             "scratchpad-stash",
@@ -526,6 +534,7 @@ mod tests {
         ] {
             let request = window_request(&["42", action].map(str::to_owned), &catalog).unwrap();
             assert_eq!(request["action"], serde_json::json!({"type":action}));
+            moon_core::protocol::Request::parse(&request.to_string()).unwrap();
         }
         assert!(window_request(&["43", "focus"].map(str::to_owned), &catalog).is_err());
         assert!(window_request(&["42", "exec", "example"].map(str::to_owned), &catalog).is_err());
