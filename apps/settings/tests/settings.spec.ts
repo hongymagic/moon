@@ -5295,3 +5295,245 @@ test("Overview shows both adjusted sizes and explains a size conflict", async ({
     animations: "disabled",
   });
 });
+
+test("Jump labels only the tab that matched the filter, even while inactive", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [selected, hidden] = host.desktop.windows;
+  Object.assign(selected!.state, {
+    tab: { group: selected!.id, index: 0, selected: true },
+  });
+  Object.assign(hidden!.state, {
+    tab: { group: selected!.id, index: 1, selected: false },
+    can_drop: false,
+    visible: false,
+  });
+  await navigate(page, "Overview");
+  await page.getByLabel("Find an app or window").fill("Research");
+  await page.getByRole("button", { name: "Jump", exact: true }).click();
+  const keys = page.getByRole("tablist").locator(".jump-key");
+  await expect(keys).toHaveCount(1);
+  await expect(keys).toBeVisible();
+  await page.keyboard.press("a");
+  await expect
+    .poll(() =>
+      host.calls
+        .filter((c) => c.method === "window-action")
+        .map((c) => c.params.target),
+    )
+    .toEqual([
+      {
+        id: hidden!.id,
+        process_id: hidden!.process_id,
+        process_birth: hidden!.process_birth,
+      },
+    ]);
+});
+
+test("Group with keeps one tile, exposes selected tabs and supports manual keyboard activation", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const editor = host.desktop.windows[0]!;
+  const browser = host.desktop.windows[1]!;
+  const terminal = host.desktop.windows[2]!;
+  Object.assign(terminal, {
+    workspace: "1",
+    title: "Build log",
+    process: "Terminal",
+    rect: { ...browser.rect },
+  });
+  host.desktop.workspaces[0]!.windows = 3;
+  host.desktop.workspaces[1]!.windows = 0;
+  for (const item of [editor, browser, terminal])
+    Object.assign(item.state, { can_group: true, visible: true });
+  await navigate(page, "Overview");
+  const model = (active: typeof terminal) => {
+    editor.state.focused = false;
+    for (const [index, member] of [browser, terminal].entries()) {
+      const selected = member === active;
+      Object.assign(member.state, {
+        visible: selected,
+        focused: selected,
+        can_drop: selected,
+        can_group: selected,
+        can_stash: selected,
+        can_pin: selected,
+        tab: { group: browser.id, index, selected },
+      });
+    }
+  };
+  await page.getByRole("button", { name: "Options for Build log" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("Group with…", { exact: true }).press("Enter");
+  await dialog.getByLabel("Window to group with").selectOption(browser.id);
+  model(terminal);
+  await dialog.getByRole("button", { name: "Group windows" }).press("Enter");
+  const strip = page.getByRole("tablist", {
+    name: "Windows sharing this tile",
+  });
+  const first = strip.getByRole("tab", { name: /Research browser/ });
+  const last = strip.getByRole("tab", { name: /Build log/ });
+  await expect(last).toBeFocused();
+  await expect(last).toHaveAttribute("aria-selected", "true");
+  await expect(first).toHaveAttribute("aria-selected", "false");
+  await expect(page.getByRole("tabpanel", { name: /Build log/ })).toBeVisible();
+  await expect(
+    page.locator('.workspace-card[data-workspace="1"] .window-preview'),
+  ).toHaveCount(2);
+  const target = (item: typeof terminal) => ({
+    id: item.id,
+    process_id: item.process_id,
+    process_birth: item.process_birth,
+  });
+  expect(
+    host.calls.filter((c) => c.method === "group-tabs").at(-1)?.params,
+  ).toEqual({
+    generation: host.desktop.generation,
+    revision: host.desktop.revision,
+    source: target(terminal),
+    target: target(browser),
+  });
+  await last.press("ArrowRight");
+  await expect(first).toBeFocused();
+  await expect(last).toHaveAttribute("aria-selected", "true");
+  await first.press("End");
+  await expect(last).toBeFocused();
+  await last.press("Home");
+  await expect(first).toBeFocused();
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+  const rect = (await first.boundingBox())!;
+  expect(rect.height).toBeGreaterThanOrEqual(32);
+  await page.screenshot({
+    path: "../../target/settings-polish/tile-tabs.png",
+    animations: "disabled",
+  });
+  model(browser);
+  await first.press("Space");
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  await expect(first).toBeFocused();
+  await expect(
+    page.getByRole("tabpanel", { name: /Research browser/ }),
+  ).toBeVisible();
+  const search = page.getByRole("searchbox", { name: "Find an app or window" });
+  await search.fill("Build log");
+  await search.press("ArrowDown");
+  await expect(last).toBeFocused();
+  model(terminal);
+  await search.press("Enter");
+  await expect(last).toHaveAttribute("aria-selected", "true");
+  expect(
+    host.calls.filter((c) => c.method === "window-action").at(-1)?.params
+      .target,
+  ).toEqual(target(terminal));
+  await search.fill("");
+  model(browser);
+  await first.click();
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  model(terminal);
+  await last.click();
+  await expect(last).toHaveAttribute("aria-selected", "true");
+  await expect(last).toBeFocused();
+  await page.getByRole("button", { name: "Options for Build log" }).click();
+  await expect(
+    dialog.getByText("Swap or split tiles", { exact: true }),
+  ).toBeVisible();
+  for (const item of [terminal, browser])
+    Object.assign(item.state, {
+      tab: undefined,
+      visible: true,
+      can_drop: true,
+    });
+  await dialog.getByRole("button", { name: "Remove from group" }).click();
+  await expect(strip).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Options for Build log" }),
+  ).toBeFocused();
+  expect(
+    host.calls
+      .filter((c) => c.method === "window-action")
+      .map((c) => c.params.action),
+  ).toEqual([
+    { type: "focus" },
+    { type: "focus" },
+    { type: "focus" },
+    { type: "focus" },
+    { type: "ungroup" },
+  ]);
+});
+
+test("Group with never retries a stale destination and stays off unavailable tiles", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [editor, browser] = host.desktop.windows;
+  Object.assign(editor!.state, { can_group: true });
+  Object.assign(browser!.state, { can_group: true });
+  await navigate(page, "Overview");
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  await page.getByText("Group with…", { exact: true }).click();
+  host.methodErrors["group-tabs"] = {
+    code: "stale",
+    message: "That window closed.",
+    help: "Choose another tile.",
+  };
+  host.desktop.windows.splice(1, 1);
+  await page.getByRole("button", { name: "Group windows" }).click();
+  await expect(page.getByRole("alert")).toContainText("That window closed.");
+  await expect(
+    page.getByRole("button", { name: "Options for Research browser" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  await expect(page.getByText("Group with…", { exact: true })).toHaveCount(0);
+  expect(host.calls.filter((c) => c.method === "group-tabs")).toHaveLength(1);
+});
+
+test("A minimized tab hands keyboard focus to its selected sibling after a stale swap", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [editor, browser] = host.desktop.windows;
+  const group = editor!.id;
+  Object.assign(editor!.state, { tab: { group, index: 0, selected: true } });
+  Object.assign(browser!.state, {
+    tab: { group, index: 1, selected: false },
+    can_drop: false,
+    visible: false,
+  });
+  await navigate(page, "Overview");
+  await page
+    .getByRole("button", { name: "Options for Project notes" })
+    .press("Enter");
+  await page.getByText("Swap or split tiles", { exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Apply layout" }),
+  ).toBeEnabled();
+  Object.assign(editor!.state, {
+    tab: { group, index: 0, selected: false },
+    focused: false,
+    visible: false,
+    can_drop: false,
+    suspended: true,
+  });
+  Object.assign(browser!.state, {
+    tab: { group, index: 1, selected: true },
+    focused: true,
+    visible: true,
+    can_drop: true,
+  });
+  host.desktop.revision = "571";
+  await page.evaluate(() =>
+    (window as unknown as { moonActivated(): void }).moonActivated(),
+  );
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(
+    page.getByRole("tab", { selected: true, name: /Research browser/ }),
+  ).toBeFocused();
+  expect(drops(host, false)).toHaveLength(0);
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+});

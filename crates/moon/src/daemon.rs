@@ -1138,6 +1138,7 @@ impl Daemon {
         let started = Instant::now();
         let invalidates_undo = moon_core::desktop::LayoutUndo::invalidates(&event);
         let label = match &event {
+            Event::GroupTabs { .. } => Some("Group windows"),
             Event::LaunchWorkspace(_) => Some("Recall workspace layout"),
             Event::Command(command) => command.layout_label(),
             Event::WindowAction { action, .. } => action.layout_label(),
@@ -1652,10 +1653,12 @@ impl Daemon {
         }
         for placement in outgoing {
             if self.owns_native_window(placement.id) {
-                let result = platform::set_hidden_if(placement.id, true, || {
-                    self.desktop_active() && self.owns_native_window(placement.id)
-                })
-                .map(|_| ());
+                let current = || self.desktop_active() && self.owns_native_window(placement.id);
+                let result = if placement.parked_tab {
+                    platform::park_tab_if(placement.id, current)
+                } else {
+                    platform::set_hidden_if(placement.id, true, current).map(|_| ())
+                };
                 self.record_placement(placement, result.map_err(Into::into));
             }
         }
@@ -2720,6 +2723,14 @@ impl Daemon {
                     self.refusals.remove(&placement.id);
                     continue;
                 }
+                if self
+                    .minimum_checks
+                    .get(&placement.id)
+                    .is_some_and(|last| frame_limits::probe_due(&placement, last.elapsed()))
+                    && self.release_relaxed_minimum(placement.id)?
+                {
+                    break;
+                }
                 if !placement.visible {
                     let revision = self.world.revision;
                     self.reconcile_hidden_placement(placement)?;
@@ -2755,6 +2766,34 @@ impl Daemon {
         Ok(())
     }
 
+    // Only limits independently confirmed by the app enter minimum_checks.
+    // A parked tab's offscreen rectangle is never a refusal or a release.
+    fn release_relaxed_minimum(&mut self, id: WindowId) -> Result<bool> {
+        let Some(limit) = self.world.tile_minimum(id) else { return Ok(false) };
+        if self.handoff_pending()
+            || self.handoff_retry
+            || self.app_owns_frame(id)
+            || self.world.presenting_on(self.world.displayed_monitor(&self.world.windows[&id]))
+            || self
+                .placement_started
+                .get(&id)
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(100))
+            || !self.owns_native_window(id)
+            || platform::moving_or_sizing(id)
+        {
+            return Ok(false);
+        }
+        self.minimum_checks.insert(id, Instant::now());
+        let released =
+            platform::minimum_frame_size(id).is_some_and(|size| frame_limits::relaxed(limit, size));
+        if !released || !self.owns_native_window(id) {
+            return Ok(false);
+        }
+        self.refusals.remove(&id);
+        self.commit(Event::MinimumReleased(id), "minimum-released")?;
+        Ok(true)
+    }
+
     fn check_tile_frame(&mut self, placement: &Placement) -> Result<()> {
         use moon_core::geometry::Size;
         let id = placement.id;
@@ -2788,20 +2827,6 @@ impl Daemon {
             !self.placement_started.contains_key(&id)
                 && frame_limits::relaxed(limit, Size { width: actual.width, height: actual.height })
         });
-        if let Some(limit) = limit {
-            let released = self.minimum_checks.get_mut(&id).is_some_and(|last| {
-                if last.elapsed() < Duration::from_secs(2) {
-                    return false;
-                }
-                *last = Instant::now();
-                platform::minimum_frame_size(id)
-                    .is_some_and(|size| frame_limits::relaxed(limit, size))
-            });
-            if released {
-                self.refusals.remove(&id);
-                return self.commit(Event::MinimumReleased(id), "minimum-released");
-            }
-        }
         if matched {
             self.refusals.remove(&id);
             self.placement_started.remove(&id);
@@ -3132,6 +3157,19 @@ impl Daemon {
                     self.check_interactive_action()?;
                     let id = self.check_target(&target)?;
                     self.commit(Event::WindowAction { id, action }, "command")?;
+                    Ok(Value::Null)
+                }
+                moon_core::protocol::RequestAction::GroupTabs {
+                    generation,
+                    revision,
+                    source,
+                    target,
+                } => {
+                    self.check_desktop_guard(&generation, &revision)?;
+                    self.check_interactive_action()?;
+                    let source = self.check_target(&source)?;
+                    let target = self.check_target(&target)?;
+                    self.commit(Event::GroupTabs { source, target }, "command")?;
                     Ok(Value::Null)
                 }
                 moon_core::protocol::RequestAction::TileDrop {

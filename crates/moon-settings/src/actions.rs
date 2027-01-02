@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 pub fn request(method: &str, params: &Value) -> Result<Value, String> {
     let (ipc_method, allowed): (&str, &[&str]) = match method {
         "window-action" => ("window", &["generation", "revision", "target", "action"]),
+        "group-tabs" => ("group-tabs", &["generation", "revision", "source", "target"]),
         "tile-drop" => {
             ("tile-drop", &["generation", "revision", "source", "target", "zone", "preview"])
         }
@@ -93,6 +94,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tabs_validate_both_identities_and_accept_no_command_text() {
+        let mut params = json!({"generation":"3:4","revision":"6",
+            "source":{"id":"7","process_id":"8","process_birth":"9"},
+            "target":{"id":"4","process_id":"5","process_birth":"6"}});
+        assert_eq!(request("group-tabs", &params).unwrap()["method"], "group-tabs");
+        params["commands"] = json!(["exit"]);
+        assert!(request("group-tabs", &params).is_err());
+        params.as_object_mut().unwrap().remove("commands");
+        params["target"] = params["source"].clone();
+        assert!(request("group-tabs", &params).is_err());
+        params.as_object_mut().unwrap().remove("source");
+        params["action"] = json!({"type":"ungroup"});
+        assert!(request("window-action", &params).is_ok());
+    }
     #[test]
     fn host_cannot_override_the_protocol_or_inject_commands() {
         for params in [

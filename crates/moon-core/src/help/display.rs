@@ -179,6 +179,8 @@ fn describe(command: &Command, after: Option<&World>) -> String {
         Focus(d) => format!("{} {}", verb("Focus", "Focused"), d.name()),
         FocusNext => verb("Focus next window", "Focused next window").into(),
         FocusPrevious => verb("Focus previous", "Focused previous window").into(),
+        TabNext => verb("Next tab", "Selected next tab").into(),
+        TabPrevious => verb("Previous tab", "Selected previous tab").into(),
         Move(d) => format!("{} window {}", verb("Move", "Moved"), d.name()),
         Resize { axis, delta } => resize(
             if *axis == Axis::Horizontal { "width" } else { "height" },
@@ -346,7 +348,7 @@ impl ShortcutFeedback {
             {
                 format!("Already on workspace {}", name(workspace))
             }
-            Action::Single(Focus(_) | FocusNext | FocusPrevious)
+            Action::Single(Focus(_) | FocusNext | FocusPrevious | TabNext | TabPrevious)
                 if same_monitor && self.focus == world.focused =>
             {
                 "Focus unchanged".into()

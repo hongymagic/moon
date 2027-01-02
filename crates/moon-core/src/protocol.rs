@@ -33,6 +33,12 @@ pub enum RequestAction {
         target: WindowTarget,
         action: crate::command::WindowAction,
     },
+    GroupTabs {
+        generation: String,
+        revision: String,
+        source: WindowTarget,
+        target: WindowTarget,
+    },
     TileDrop {
         generation: String,
         revision: String,
@@ -154,11 +160,12 @@ impl Request {
                 Some("window") => {
                     &["version", "id", "method", "generation", "revision", "target", "action"]
                 }
+                Some("group-tabs") => &["version","id","method","generation","revision","source","target"],
                 Some("tile-drop") => &["version", "id", "method", "generation", "revision", "source", "target", "zone", "preview"],
                 Some("undo" | "redo") => &["version", "id", "method", "generation", "revision"],
                 Some("control") => &["version", "id", "method", "generation", "revision", "action"],
                 _ => return Err(
-                    "method must be query, command, subscribe, lifecycle, window, tile-drop, undo, redo or control"
+                    "method must be query, command, subscribe, lifecycle, window, group-tabs, tile-drop, undo, redo or control"
                         .into(),
                 ),
             };
@@ -174,8 +181,8 @@ impl Request {
                 .ok_or("Window action must be an object")?;
             let fields: &[&str] = match action.get("type").and_then(|t| t.as_str()) {
                 Some(
-                    "focus" | "borrow-here" | "return-borrowed" | "float" | "tile" | "pin"
-                    | "unpin" | "scratchpad-stash" | "scratchpad-show" | "scratchpad-hide"
+                    "focus" | "ungroup" | "borrow-here" | "return-borrowed" | "float" | "tile"
+                    | "pin" | "unpin" | "scratchpad-stash" | "scratchpad-show" | "scratchpad-hide"
                     | "scratchpad-release",
                 ) => &["type"],
                 Some("scratchpad-name") => &["type", "name"],
@@ -201,7 +208,8 @@ impl Request {
             return Err("request must contain 1–128 commands".into());
         }
         match &request.action {
-            RequestAction::TileDrop { generation, revision, source, target, .. } => {
+            RequestAction::GroupTabs { generation, revision, source, target }
+            | RequestAction::TileDrop { generation, revision, source, target, .. } => {
                 validate_guard(generation, revision)?;
                 if source.numbers()?.0 == target.numbers()?.0 {
                     return Err("Choose two different tiles".into());
