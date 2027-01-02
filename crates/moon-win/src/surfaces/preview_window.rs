@@ -75,6 +75,14 @@ impl PreviewWindow {
     }
 
     pub fn place_outline(&self, rect: Rect, dips: u32) -> Result<()> {
+        self.place_region(rect, dips, true)
+    }
+
+    pub fn place_fill(&self, rect: Rect, dips: u32) -> Result<()> {
+        self.place_region(rect, dips, false)
+    }
+
+    fn place_region(&self, rect: Rect, dips: u32, hollow: bool) -> Result<()> {
         let window = self.0;
         unsafe {
             // Reposition before querying DPI when the target changes monitors.
@@ -103,7 +111,7 @@ impl PreviewWindow {
             if outer.is_invalid() {
                 return Err(Error::new(E_FAIL, "Cannot allocate tile preview outline"));
             }
-            if rect.width > width * 2 && rect.height > width * 2 {
+            if hollow && rect.width > width * 2 && rect.height > width * 2 {
                 let inner = region(width);
                 if inner.is_invalid()
                     || CombineRgn(Some(*outer), Some(*outer), Some(*inner), RGN_DIFF) == RGN_ERROR

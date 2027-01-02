@@ -295,13 +295,48 @@ fn handle(call: &Call, path: &std::path::Path, custom_config: bool) -> Result<Va
         "shortcuts" | "overview" => {
             ipc_request("query", json!({"query":call.method})).map_err(IpcError::reply)
         }
+        "capture-workspace-apps" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Capture {
+                workspace: String,
+            }
+            let capture: Capture = serde_json::from_value(call.params.clone()).map_err(failure)?;
+            let desktop =
+                ipc_request("query", json!({"query":"desktop"})).map_err(IpcError::reply)?;
+            let paths = crate::workspace_apps::capture(
+                &desktop,
+                &capture.workspace,
+                moon_win::runtime::workspace_app_path,
+            )
+            .map_err(failure)?;
+            Ok(json!(paths))
+        }
+        "check-workspace-apps" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Paths {
+                apps: Vec<String>,
+            }
+            let paths: Paths = serde_json::from_value(call.params.clone()).map_err(failure)?;
+            if paths.apps.len() > 12 {
+                return Err(failure("Choose up to 12 apps for this workspace."));
+            }
+            let valid: Vec<_> = paths
+                .apps
+                .iter()
+                .map(|file| moon_win::runtime::workspace_app_available(file))
+                .collect();
+            Ok(json!(valid))
+        }
         "desktop" => {
             let mut desktop =
                 ipc_request("query", json!({"query":"desktop"})).map_err(IpcError::reply)?;
             crate::previews::add_icons(&mut desktop);
             Ok(desktop)
         }
-        "window-action" | "tile-drop" | "layout-undo" | "desktop-action" => {
+        "window-action" | "group-tabs" | "tile-drop" | "layout-undo" | "layout-redo"
+        | "desktop-action" => {
             let request = crate::actions::request(&call.method, &call.params).map_err(failure)?;
             let reply = moon_win::ipc::request(&request).map_err(failure)?;
             if reply["ok"] != true {

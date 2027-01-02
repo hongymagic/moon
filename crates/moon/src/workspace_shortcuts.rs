@@ -13,6 +13,7 @@ const FRAME: Duration = Duration::from_millis(16);
 
 pub struct Shortcut {
     pub chord: KeyChord,
+    pub repeated: bool,
     pub commands: Arc<[String]>,
     pub received: Instant,
     pub desktop_generation: u64,
@@ -23,6 +24,16 @@ pub struct Shortcut {
 pub struct WorkspaceShortcuts {
     pending: Option<Shortcut>,
     next_dispatch: Option<Instant>,
+}
+
+/// Decide after leaving the native hook so aliases use the active configuration.
+/// Repeating only part of a multi-command shortcut could change its target.
+pub fn repeats(config: &Config, commands: &[String]) -> bool {
+    !commands.iter().any(|text| {
+        config.commands(text).is_ok_and(|expanded| {
+            expanded.iter().any(|command| matches!(command, Command::ScratchpadToggleNamed(_)))
+        })
+    })
 }
 
 pub fn is_absolute_workspace(config: &Config, commands: &[String]) -> bool {
@@ -75,8 +86,18 @@ mod tests {
         world::{self, Event, Monitor, WindowInfo, World},
     };
 
+    #[test]
+    fn holding_a_named_scratchpad_binding_only_toggles_once_including_aliases() {
+        let mut config = Config::default();
+        config.aliases.insert("shell".into(), vec!["scratchpad toggle Build".into()]);
+        assert!(!repeats(&config, &["scratchpad toggle Build".into()]));
+        assert!(!repeats(&config, &["workspace 2".into(), "shell".into()]));
+        assert!(repeats(&config, &["resize width +2%".into()]));
+        assert!(repeats(&config, &["scratchpad show".into()]));
+    }
     fn shortcut(name: &str, received: Instant) -> Shortcut {
         Shortcut {
+            repeated: false,
             chord: moon_core::config::parse_chord(&format!("alt+{name}")).unwrap(),
             commands: vec![format!("workspace {name}")].into(),
             received,
@@ -147,6 +168,7 @@ mod tests {
             let received = start + Duration::from_micros(n * 100);
             let mut key = shortcut(if n % 2 == 0 { "1" } else { "2" }, received);
             key.foreground = Some(WindowId(n));
+            key.repeated = n == 128;
             key.desktop_generation = 7;
             queue.submit(key);
             assert!(queue.take_due(received).is_none());
@@ -156,6 +178,7 @@ mod tests {
         assert_eq!(latest.chord, moon_core::config::parse_chord("alt+1").unwrap());
         assert_eq!(latest.received, start + Duration::from_micros(12800));
         assert_eq!(latest.foreground, Some(WindowId(128)));
+        assert!(latest.repeated);
         assert_eq!(latest.desktop_generation, 7);
         apply(&mut world, latest);
         assert_eq!(world.revision, leading_revision + 1);

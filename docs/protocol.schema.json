@@ -45,6 +45,71 @@
           {
             "additionalProperties": false,
             "properties": {
+              "type": {
+                "const": "borrow-here",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "return-borrowed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "ungroup",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "remember-placement",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "forget-placement",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "follow": {
                 "type": "boolean"
               },
@@ -164,6 +229,23 @@
             },
             "required": [
               "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "type": {
+                "const": "scratchpad-name",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "name"
             ],
             "type": "object"
           }
@@ -306,6 +388,34 @@
             "type": "string"
           },
           "method": {
+            "const": "group-tabs",
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/$defs/WindowTarget"
+          },
+          "target": {
+            "$ref": "#/$defs/WindowTarget"
+          }
+        },
+        "required": [
+          "method",
+          "generation",
+          "revision",
+          "source",
+          "target"
+        ],
+        "type": "object"
+      },
+      {
+        "properties": {
+          "generation": {
+            "type": "string"
+          },
+          "method": {
             "const": "tile-drop",
             "type": "string"
           },
@@ -333,6 +443,26 @@
           "target",
           "zone",
           "preview"
+        ],
+        "type": "object"
+      },
+      {
+        "properties": {
+          "generation": {
+            "type": "string"
+          },
+          "method": {
+            "const": "redo",
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "generation",
+          "revision"
         ],
         "type": "object"
       },

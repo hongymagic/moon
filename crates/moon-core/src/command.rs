@@ -10,8 +10,11 @@ pub enum Command {
     Focus(Direction),
     FocusNext,
     FocusPrevious,
+    TabNext,
+    TabPrevious,
     Move(Direction),
     Resize { axis: Axis, delta: f64 },
+    CycleShare(Axis),
     Balance,
     ToggleDirection,
     Direction(Axis),
@@ -27,6 +30,7 @@ pub enum Command {
     ScratchpadShow,
     ScratchpadHide,
     ScratchpadToggle,
+    ScratchpadToggleNamed(String),
     ScratchpadRelease,
     Workspace(String),
     MoveToWorkspace { workspace: String, follow: bool },
@@ -43,9 +47,24 @@ pub enum Command {
     Settings,
     Overview,
     Undo,
+    Redo,
     Mode(String),
     Exec(String),
     Ignore,
+}
+
+pub fn validate_scratchpad_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name != name.trim()
+        || name.chars().count() > 32
+        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+    {
+        return Err(
+            "Use 1 to 32 letters, numbers, spaces, hyphens or underscores for the scratchpad name."
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 impl FromStr for Command {
@@ -69,6 +88,10 @@ impl FromStr for Command {
         let (first_arg, remaining) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
         let remaining = remaining.trim_start();
         match (verb, first_arg) {
+            ("scratchpad", "toggle") if !remaining.is_empty() => {
+                validate_scratchpad_name(remaining)?;
+                return Ok(Self::ScratchpadToggleNamed(remaining.into()));
+            }
             ("workspace", _) if !args.is_empty() => {
                 return Ok(Self::Workspace(workspace_name(args)));
             }
@@ -102,9 +125,12 @@ impl FromStr for Command {
         };
         match words.as_slice() {
             ["focus", "next"] => Ok(Self::FocusNext),
+            ["tab", "next"] => Ok(Self::TabNext),
+            ["tab", "previous"] => Ok(Self::TabPrevious),
             ["focus", "previous" | "prev"] => Ok(Self::FocusPrevious),
             ["focus", d] | ["focus", "--direction", d] => Ok(Self::Focus(direction(d)?)),
             ["move", d] | ["move", "--direction", d] => Ok(Self::Move(direction(d)?)),
+            ["cycle-share", a] => Ok(Self::CycleShare(axis(a)?)),
             ["balance"] => Ok(Self::Balance),
             ["resize", a, amount] => {
                 let amount = amount
@@ -146,6 +172,7 @@ impl FromStr for Command {
             ["settings"] => Ok(Self::Settings),
             ["overview" | "window-search"] => Ok(Self::Overview),
             ["undo" | "layout-undo"] => Ok(Self::Undo),
+            ["redo" | "layout-redo"] => Ok(Self::Redo),
             ["mode", name] => Ok(Self::Mode((*name).into())),
             ["ignore"] => Ok(Self::Ignore),
             ["exec" | "shell-exec", ..] if words.len() > 1 => Ok(Self::Exec(args.into())),
@@ -154,20 +181,23 @@ impl FromStr for Command {
     }
 }
 
-/// Deliberate layout edits eligible for the single in-memory undo checkpoint.
+/// Deliberate layout edits eligible for in-memory layout history.
 impl Command {
     pub fn layout_label(&self) -> Option<&'static str> {
         Some(match self {
             Self::Move(_) => "Move window",
             Self::Resize { .. } => "Resize window",
+            Self::CycleShare(Axis::Horizontal) => "Cycle tile width",
+            Self::CycleShare(Axis::Vertical) => "Cycle tile height",
             Self::Balance => "Balance layout",
             Self::ToggleDirection | Self::Direction(_) => "Change split direction",
             Self::ToggleFloating | Self::SetFloating | Self::SetTiling => "Change floating state",
             Self::Pin | Self::Unpin | Self::TogglePin => "Change pin",
             Self::ScratchpadStash => "Stash window",
-            Self::ScratchpadShow | Self::ScratchpadHide | Self::ScratchpadToggle => {
-                "Change scratchpad visibility"
-            }
+            Self::ScratchpadShow
+            | Self::ScratchpadHide
+            | Self::ScratchpadToggle
+            | Self::ScratchpadToggleNamed(_) => "Change scratchpad visibility",
             Self::ScratchpadRelease => "Release scratchpad window",
             Self::ToggleFullscreen => "Change fullscreen state",
             Self::MoveToWorkspace { .. } => "Move window to workspace",
@@ -181,6 +211,11 @@ impl Command {
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum WindowAction {
     Focus,
+    BorrowHere,
+    ReturnBorrowed,
+    Ungroup,
+    RememberPlacement,
+    ForgetPlacement,
     MoveToWorkspace { workspace: String, follow: bool },
     Float,
     Tile,
@@ -190,11 +225,18 @@ pub enum WindowAction {
     ScratchpadShow,
     ScratchpadHide,
     ScratchpadRelease,
+    ScratchpadName { name: String },
 }
 impl WindowAction {
     pub(crate) fn into_command(self) -> Option<Command> {
         Some(match self {
-            Self::Focus => return None,
+            Self::Focus
+            | Self::BorrowHere
+            | Self::ReturnBorrowed
+            | Self::Ungroup
+            | Self::RememberPlacement
+            | Self::ScratchpadName { .. }
+            | Self::ForgetPlacement => return None,
             Self::MoveToWorkspace { workspace, follow } => {
                 Command::MoveToWorkspace { workspace, follow }
             }
@@ -209,6 +251,9 @@ impl WindowAction {
         })
     }
     pub fn layout_label(&self) -> Option<&'static str> {
+        if *self == Self::Ungroup {
+            return Some("Remove from group");
+        }
         self.clone().into_command()?.layout_label()
     }
 }
@@ -239,11 +284,24 @@ mod tests {
         ] {
             assert_eq!(input.parse::<Command>().unwrap(), expected);
             assert!(expected.layout_label().is_some());
-            assert!(format!("{input} extra").parse::<Command>().is_err());
+            if expected != Command::ScratchpadToggle {
+                assert!(format!("{input} extra").parse::<Command>().is_err());
+            }
         }
         assert!("scratchpad".parse::<Command>().is_err());
     }
 
+    #[test]
+    fn named_scratchpad_shortcuts_accept_a_single_bounded_name() {
+        assert_eq!(
+            "scratchpad toggle Build ログ".parse(),
+            Ok(Command::ScratchpadToggleNamed("Build ログ".into()))
+        );
+        for name in ["", " x", "x ", "a;b", "x\ny", "x\ty", &"x".repeat(33)] {
+            assert!(validate_scratchpad_name(name).is_err());
+        }
+        assert!("scratchpad toggle a/b".parse::<Command>().is_err());
+    }
     #[test]
     fn validates_percentages_and_arguments() {
         assert!("resize width NaN%".parse::<Command>().is_err());
@@ -257,6 +315,15 @@ mod tests {
             "exec cmd /c echo hello".parse::<Command>().unwrap(),
             Command::Exec("cmd /c echo hello".into())
         );
+    }
+
+    #[test]
+    fn cycle_share_requires_one_axis() {
+        assert_eq!("cycle-share width".parse(), Ok(Command::CycleShare(Axis::Horizontal)));
+        assert_eq!("cycle-share height".parse(), Ok(Command::CycleShare(Axis::Vertical)));
+        for command in ["cycle-share", "cycle-share bigger", "cycle-share width 50%"] {
+            assert!(command.parse::<Command>().is_err());
+        }
     }
 
     #[test]

@@ -6,6 +6,8 @@ use std::{fs, path::PathBuf};
 mod daemon;
 #[cfg(any(windows, test))]
 mod diagnostics;
+#[cfg(any(windows, test))]
+mod frame_limits;
 #[cfg(windows)]
 mod gaming;
 #[cfg(windows)]
@@ -320,50 +322,66 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
     let (id, action) = words
         .split_first()
         .context("Use moon window ID ACTION. See moon help for supported actions")?;
-    let action = match action {
-        [action] if action == "focus" => WindowAction::Focus,
-        [action] if action == "float" => WindowAction::Float,
-        [action] if action == "tile" => WindowAction::Tile,
-        [action] if action == "pin" => WindowAction::Pin,
-        [action] if action == "unpin" => WindowAction::Unpin,
-        [action] if action == "scratchpad-stash" => WindowAction::ScratchpadStash,
-        [action] if action == "scratchpad-show" => WindowAction::ScratchpadShow,
-        [action] if action == "scratchpad-hide" => WindowAction::ScratchpadHide,
-        [action] if action == "scratchpad-release" => WindowAction::ScratchpadRelease,
-        [action, names @ ..] if action == "move-to-workspace" && !names.is_empty() => {
-            let follow = names.last().is_some_and(|name| name == "--follow");
-            let names = if follow { &names[..names.len() - 1] } else { names };
-            if names.is_empty() {
-                bail!("Provide a workspace name");
-            }
-            WindowAction::MoveToWorkspace { workspace: names.join(" "), follow }
-        }
-        _ => bail!("Unknown window action. See moon help"),
-    };
-    let target = catalog["windows"]
-        .as_array()
-        .and_then(|windows| windows.iter().find(|window| window["id"].as_str() == Some(id)))
-        .context("Window is absent from the current desktop catalog")?;
     let field = |object: &serde_json::Value, key: &str| -> Result<String> {
         Ok(object[key]
             .as_str()
             .with_context(|| format!("Desktop catalog is missing {key}"))?
             .into())
     };
-    let request = Request {
-        version: 1,
-        id: serde_json::json!(1),
-        action: RequestAction::Window {
-            generation: field(catalog, "generation")?,
-            revision: field(catalog, "revision")?,
-            target: WindowTarget {
-                id: field(target, "id")?,
-                process_id: field(target, "process_id")?,
-                process_birth: field(target, "process_birth")?,
-            },
-            action,
-        },
+    let find = |id: &str| -> Result<WindowTarget> {
+        let target = catalog["windows"]
+            .as_array()
+            .and_then(|windows| windows.iter().find(|window| window["id"].as_str() == Some(id)))
+            .context("Window is absent from the current desktop catalog")?;
+        Ok(WindowTarget {
+            id: field(target, "id")?,
+            process_id: field(target, "process_id")?,
+            process_birth: field(target, "process_birth")?,
+        })
     };
+    let generation = field(catalog, "generation")?;
+    let revision = field(catalog, "revision")?;
+    let action = if let [verb, other] = action
+        && verb == "group-with"
+    {
+        RequestAction::GroupTabs { generation, revision, source: find(id)?, target: find(other)? }
+    } else {
+        let action = match action {
+            [action] if action == "remember-placement" => WindowAction::RememberPlacement,
+            [action] if action == "forget-placement" => WindowAction::ForgetPlacement,
+            [action] if action == "ungroup" => WindowAction::Ungroup,
+            [action] if action == "borrow-here" => WindowAction::BorrowHere,
+            [action] if action == "return-borrowed" => WindowAction::ReturnBorrowed,
+            [action] if action == "focus" => WindowAction::Focus,
+            [action] if action == "float" => WindowAction::Float,
+            [action] if action == "tile" => WindowAction::Tile,
+            [action] if action == "pin" => WindowAction::Pin,
+            [action] if action == "unpin" => WindowAction::Unpin,
+            [action] if action == "scratchpad-stash" => WindowAction::ScratchpadStash,
+            [action] if action == "scratchpad-show" => WindowAction::ScratchpadShow,
+            [action] if action == "scratchpad-hide" => WindowAction::ScratchpadHide,
+            [action] if action == "scratchpad-release" => WindowAction::ScratchpadRelease,
+            [action, parts @ ..] if action == "scratchpad-name" && !parts.is_empty() => {
+                let name = parts.join(" ");
+                moon_core::command::validate_scratchpad_name(&name).map_err(anyhow::Error::msg)?;
+                WindowAction::ScratchpadName { name }
+            }
+            [action] if action == "scratchpad-clear-name" => {
+                WindowAction::ScratchpadName { name: String::new() }
+            }
+            [action, names @ ..] if action == "move-to-workspace" && !names.is_empty() => {
+                let follow = names.last().is_some_and(|name| name == "--follow");
+                let names = if follow { &names[..names.len() - 1] } else { names };
+                if names.is_empty() {
+                    bail!("Provide a workspace name");
+                }
+                WindowAction::MoveToWorkspace { workspace: names.join(" "), follow }
+            }
+            _ => bail!("Unknown window action. See moon help"),
+        };
+        RequestAction::Window { generation, revision, target: find(id)?, action }
+    };
+    let request = Request { version: 1, id: serde_json::json!(1), action };
     let value = serde_json::to_value(request)?;
     Request::parse(&value.to_string()).map_err(anyhow::Error::msg)?;
     Ok(value)
@@ -380,15 +398,24 @@ moon explain                 Explain window assignments and exclusions\n\
 moon settings                Open Moon Settings\n\
 moon overview                Search and arrange managed windows\n\
 moon undo                    Undo the last deliberate layout change\n\
+moon redo                    Reapply an undone layout change\n\
+moon window ID remember-placement|forget-placement\n\
 moon window ID focus|float|tile|move-to-workspace NAME [--follow]\n\
+moon window ID borrow-here|return-borrowed\n\
+moon window ID group-with OTHER_ID|ungroup\n\
+moon tab next|previous       Select another window in this tile\n\
 moon window ID pin|unpin|scratchpad-stash|scratchpad-show|scratchpad-hide|scratchpad-release\n\
 moon pin|unpin|toggle-pin     Keep a float visible across workspaces on its monitor\n\
 moon scratchpad stash|show|hide|release|toggle\n\
+moon window ID scratchpad-name NAME    Name a stashed window for this session\n\
+moon window ID scratchpad-clear-name   Remove its name\n\
+moon scratchpad toggle NAME            Show or hide one named scratchpad window\n\
 moon query [world|stats|windows|monitors|transactions|config|restart-config|shortcuts|overview|desktop|undo]\n\
 moon subscribe               Stream committed state changes\n\
 moon config default|show|validate|schema|reference|migrate|path\n\
 moon focus|move left|right|up|down\n\
 moon focus next|previous     Cycle through this workspace's tiles and floats\n\
+moon cycle-share width|height   Cycle the focused tile through thirds and half\n\
 moon balance                 Equalize each split on the current workspace\n\
 moon resize width|height +2%|-2%\n\
 moon workspace NAME          Switch workspace\n\
@@ -486,6 +513,17 @@ mod tests {
     }
 
     #[test]
+    fn grouping_from_the_cli_binds_both_current_identities() {
+        let catalog = serde_json::json!({"generation":"1:3","revision":"4","windows":[
+            {"id":"5","process_id":"6","process_birth":"7"},{"id":"8","process_id":"9","process_birth":"10"}]});
+        let group =
+            |id: &str| window_request(&["5", "group-with", id].map(str::to_owned), &catalog);
+        assert_eq!(group("8").unwrap()["target"]["process_birth"], "10");
+        assert!(group("5").is_err());
+        assert!(group("99").is_err());
+        assert!(window_request(&["5", "ungroup"].map(str::to_owned), &catalog).is_ok());
+    }
+    #[test]
     fn window_cli_uses_exact_catalog_tokens_and_only_typed_actions() {
         let catalog = serde_json::json!({"generation":"20:134391580679147114","revision":"9007199254740993","windows":[{"id":"42","process_id":"11","process_birth":"134391580679147115"}]});
         let request = window_request(
@@ -500,8 +538,12 @@ mod tests {
             serde_json::json!({"type":"move-to-workspace","workspace":"Web Browsing","follow":true})
         );
         for action in [
+            "borrow-here",
+            "return-borrowed",
             "pin",
             "unpin",
+            "remember-placement",
+            "forget-placement",
             "scratchpad-stash",
             "scratchpad-show",
             "scratchpad-hide",
@@ -509,6 +551,20 @@ mod tests {
         ] {
             let request = window_request(&["42", action].map(str::to_owned), &catalog).unwrap();
             assert_eq!(request["action"], serde_json::json!({"type":action}));
+            moon_core::protocol::Request::parse(&request.to_string()).unwrap();
+        }
+        for (words, name) in [
+            (vec!["42", "scratchpad-name", "Build", "shell"], "Build shell"),
+            (vec!["42", "scratchpad-clear-name"], ""),
+        ] {
+            let request =
+                window_request(&words.into_iter().map(str::to_owned).collect::<Vec<_>>(), &catalog)
+                    .unwrap();
+            assert_eq!(
+                request["action"],
+                serde_json::json!({"type":"scratchpad-name","name":name})
+            );
+            moon_core::protocol::Request::parse(&request.to_string()).unwrap();
         }
         assert!(window_request(&["43", "focus"].map(str::to_owned), &catalog).is_err());
         assert!(window_request(&["42", "exec", "example"].map(str::to_owned), &catalog).is_err());
