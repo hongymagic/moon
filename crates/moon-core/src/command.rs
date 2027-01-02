@@ -185,6 +185,8 @@ pub enum WindowAction {
     Focus,
     RememberPlacement,
     ForgetPlacement,
+    BorrowHere,
+    ReturnBorrowed,
     MoveToWorkspace { workspace: String, follow: bool },
     Float,
     Tile,
@@ -198,7 +200,11 @@ pub enum WindowAction {
 impl WindowAction {
     pub(crate) fn into_command(self) -> Option<Command> {
         Some(match self {
-            Self::Focus | Self::RememberPlacement | Self::ForgetPlacement => return None,
+            Self::Focus
+            | Self::RememberPlacement
+            | Self::ForgetPlacement
+            | Self::BorrowHere
+            | Self::ReturnBorrowed => return None,
             Self::MoveToWorkspace { workspace, follow } => {
                 Command::MoveToWorkspace { workspace, follow }
             }

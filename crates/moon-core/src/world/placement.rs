@@ -62,7 +62,10 @@ impl World {
 
     pub(crate) fn placement_candidate(&self, id: WindowId) -> Option<RememberedPlacement> {
         let w = self.windows.get(&id)?;
-        if !self.can_manage(id)
+        if self.loan.is_some_and(|loan| {
+            w.workspace == loan.host
+                || self.windows.get(&loan.id).is_some_and(|guest| w.workspace == guest.workspace)
+        }) || !self.can_manage(id)
             || w.pinned
             || w.scratchpad.is_some()
             || self.reservations.contains_key(&w.workspace)
@@ -237,6 +240,26 @@ mod tests {
         apply(&mut w, Event::MonitorsChanged(vec![display]));
         add(&mut w, 4, "Terminal");
         assert_eq!(rect(&w, 4), Rect::new(0, 0, 640, 480));
+    }
+    #[test]
+    fn a_temporary_loan_cannot_be_remembered_as_a_permanent_placement() {
+        let mut w = saved_pair();
+        apply(&mut w, Event::Command(Command::Workspace("5".into())));
+        add(&mut w, 5, "Music");
+        add(&mut w, 6, "Player");
+        apply(&mut w, Event::Command(Command::Workspace("1".into())));
+        add(&mut w, 3, "Browser");
+        add(&mut w, 4, "Mail");
+        apply(&mut w, edit(2, WindowAction::BorrowHere));
+        for id in [1, 2, 3, 4] {
+            assert!(w.placement_candidate(WindowId(id)).is_none());
+            assert!(reduce(&w, edit(id, WindowAction::RememberPlacement)).is_err());
+        }
+        assert!(w.placement_candidate(WindowId(5)).is_some());
+        apply(&mut w, edit(2, WindowAction::ForgetPlacement));
+        apply(&mut w, edit(2, WindowAction::ReturnBorrowed));
+        assert!(w.placement_candidate(WindowId(2)).is_some());
+        assert!(!w.app_placements.contains_key("terminal"));
     }
     #[test]
     fn missing_ambiguous_and_unavailable_apps_never_select_an_arbitrary_window() {

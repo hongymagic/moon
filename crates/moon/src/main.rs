@@ -324,6 +324,8 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
         [action] if action == "focus" => WindowAction::Focus,
         [action] if action == "remember-placement" => WindowAction::RememberPlacement,
         [action] if action == "forget-placement" => WindowAction::ForgetPlacement,
+        [action] if action == "borrow-here" => WindowAction::BorrowHere,
+        [action] if action == "return-borrowed" => WindowAction::ReturnBorrowed,
         [action] if action == "float" => WindowAction::Float,
         [action] if action == "tile" => WindowAction::Tile,
         [action] if action == "pin" => WindowAction::Pin,
@@ -385,6 +387,7 @@ moon undo                    Undo the last deliberate layout change\n\
 moon redo                    Reapply an undone layout change\n\
 moon window ID focus|float|tile|move-to-workspace NAME [--follow]\n\
 moon window ID remember-placement|forget-placement\n\
+moon window ID borrow-here|return-borrowed\n\
 moon window ID pin|unpin|scratchpad-stash|scratchpad-show|scratchpad-hide|scratchpad-release\n\
 moon pin|unpin|toggle-pin     Keep a float visible across workspaces on its monitor\n\
 moon scratchpad stash|show|hide|release|toggle\n\
@@ -504,6 +507,8 @@ mod tests {
             serde_json::json!({"type":"move-to-workspace","workspace":"Web Browsing","follow":true})
         );
         for action in [
+            "borrow-here",
+            "return-borrowed",
             "pin",
             "unpin",
             "scratchpad-stash",
@@ -515,6 +520,7 @@ mod tests {
         ] {
             let request = window_request(&["42", action].map(str::to_owned), &catalog).unwrap();
             assert_eq!(request["action"], serde_json::json!({"type":action}));
+            moon_core::protocol::Request::parse(&request.to_string()).unwrap();
         }
         assert!(window_request(&["43", "focus"].map(str::to_owned), &catalog).is_err());
         assert!(window_request(&["42", "exec", "example"].map(str::to_owned), &catalog).is_err());
