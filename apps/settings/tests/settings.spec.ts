@@ -44,6 +44,7 @@ type Host = {
   checkedApps?: boolean[];
   fileGate?: Promise<void>;
   desktopGate?: Promise<void>;
+  windowActionGate?: Promise<void>;
   tilePreviewGate?: Promise<void>;
   legacyDrop?: boolean;
   calls: Message[];
@@ -333,6 +334,7 @@ async function open(
         },
       };
     }
+    if (message.method === "window-action") await host.windowActionGate;
     if (host.methodErrors[message.method])
       return {
         id: message.id,
@@ -3247,6 +3249,114 @@ test("A stale desktop action reports the failure and refreshes without replay", 
   );
 });
 
+test("Filter actions targets only the requested row and keeps the window search", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Overview" });
+  const main = page.getByRole("searchbox", { name: "Find an app or window" });
+  await main.fill("project");
+  const options = page.getByRole("button", {
+    name: "Options for Second project",
+  });
+  await options.press("Enter");
+  const filter = page.getByRole("searchbox", { name: "Filter actions" });
+  await expect(filter).toBeFocused();
+  await filter.fill("scratch");
+  const action = page.getByRole("button", { name: "Send to scratchpad" });
+  await expect(action).toBeVisible();
+  await expect(page.getByRole("button", { name: "Move window" })).toHaveCount(
+    0,
+  );
+  await filter.press("ArrowDown");
+  await expect(page.locator(".action-current")).toContainText(
+    "Send to scratchpad",
+  );
+  await expect(filter).toBeFocused();
+  await expect(
+    page.getByRole("heading", { name: "Second project" }),
+  ).toBeVisible();
+  const box = await filter.boundingBox();
+  expect(box!.height).toBeGreaterThanOrEqual(24);
+  await page.screenshot({
+    path: "../../target/settings-polish/filter-actions.png",
+  });
+  await filter.press("Enter");
+  await expect(options).toBeFocused();
+  const sent = host.calls.filter((c) => c.method === "window-action");
+  expect(sent).toHaveLength(1);
+  expect(sent[0]!.params).toMatchObject({
+    target: { id: "9007199254740995" },
+    action: { type: "scratchpad-stash" },
+  });
+  await expect(main).toHaveValue("project");
+});
+
+test("Filter actions clears before closing and prepares Move without submitting", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Overview" });
+  const main = page.getByRole("searchbox", { name: "Find an app or window" });
+  await main.fill("Arc");
+  const options = page.getByRole("button", {
+    name: "Options for Research browser",
+  });
+  await options.press("Enter");
+  const filter = page.getByLabel("Filter actions");
+  await filter.fill("unknown feature");
+  await expect(page.getByText(/No actions match/)).toBeVisible();
+  await filter.press("Enter");
+  await filter.fill("move win");
+  await filter.press("ArrowUp");
+  await filter.press("Enter");
+  await expect(page.getByLabel("Move Arc to workspace")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(filter).toHaveValue("");
+  await expect(filter).toBeFocused();
+  await filter.press("Escape");
+  await expect(options).toBeFocused();
+  await expect(main).toHaveValue("Arc");
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+});
+
+test("Filter actions explains disabled choices and rejects stale targets", async ({
+  page,
+}) => {
+  const host = await open(page);
+  host.desktop.paused = true;
+  await navigate(page, "Overview");
+  const options = page.getByRole("button", {
+    name: "Options for Project notes",
+  });
+  const filter = page.getByLabel("Filter actions");
+  await options.click();
+  await filter.fill("Float");
+  await filter.press("Enter");
+  await expect(page.getByRole("dialog").getByText(/Resume Moon/)).toBeVisible();
+  await filter.press("Escape");
+  await filter.press("Escape");
+  host.desktop.paused = false;
+  await page.getByRole("button", { name: "Refresh windows" }).click();
+  await options.click();
+  await filter.fill("Float");
+  host.desktop.windows[0]!.process_birth = "999";
+  await filter.press("Enter");
+  await expect(page.getByRole("alert")).toContainText("Desktop changed");
+  await options.click();
+  host.desktop.revision = "111";
+  host.desktop.windows[0]!.state.focused = false;
+  host.desktop.windows[1]!.state.focused = true;
+  await page.getByRole("button", { name: "Float window", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("Desktop changed");
+  await expect
+    .poll(() => host.calls.filter((c) => c.method === "desktop").length)
+    .toBeGreaterThanOrEqual(6);
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+});
+
 test("Layout Undo preserves the independent Settings draft", async ({
   page,
 }) => {
@@ -5390,13 +5500,35 @@ test("Borrow here is absent on visible tiles and a stale loan is never retried",
   await page
     .getByRole("button", { name: "Options for Second project" })
     .click();
+  const guest = host.desktop.windows.pop()!;
+  await page.getByRole("button", { name: "Borrow here" }).click();
+  await expect(page.getByRole("alert")).toContainText("Desktop changed");
+  await expect(
+    page.getByRole("button", { name: "Options for Second project" }),
+  ).toHaveCount(0);
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+  host.desktop.windows.push(guest);
+  await page.getByRole("button", { name: "Refresh windows" }).click();
+  await page
+    .getByRole("button", { name: "Options for Second project" })
+    .click();
   host.methodErrors["window-action"] = {
     code: "stale",
     message: "This window closed.",
     help: "Choose another window.",
   };
-  host.desktop.windows.pop();
+  let releaseAction!: () => void;
+  host.windowActionGate = new Promise<void>((resolve) => {
+    releaseAction = resolve;
+  });
   await page.getByRole("button", { name: "Borrow here" }).click();
+  await expect
+    .poll(() => host.calls.filter((c) => c.method === "window-action").length)
+    .toBe(1);
+  host.desktop.windows.pop();
+  releaseAction();
   await expect(page.getByRole("alert")).toContainText("This window closed.");
   await expect(
     page.getByRole("button", { name: "Options for Second project" }),
@@ -5632,7 +5764,10 @@ test("Group with keeps one tile, exposes selected tabs and supports manual keybo
   };
   await page.getByRole("button", { name: "Options for Build log" }).click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByText("Group with…", { exact: true }).press("Enter");
+  const filter = dialog.getByRole("searchbox", { name: "Filter actions" });
+  await filter.fill("Group with");
+  await filter.press("Enter");
+  await expect(dialog.getByLabel("Window to group with")).toBeVisible();
   await dialog.getByLabel("Window to group with").selectOption(browser.id);
   model(terminal);
   await dialog.getByRole("button", { name: "Group windows" }).press("Enter");
