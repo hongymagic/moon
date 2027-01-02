@@ -7,6 +7,26 @@ pub struct SizeConflict {
 }
 
 impl World {
+    // The active tab owns the leaf. Preserve measured limits on their
+    // actual windows so a tab switch does not reflow the other tiles.
+    pub(super) fn layout_minimums(&self, ws: &Workspace) -> Cow<'_, BTreeMap<WindowId, Size>> {
+        let mut limits = Cow::Borrowed(&self.minimums);
+        if !self.minimums.is_empty() {
+            for group in &ws.tabs {
+                for id in &group.members {
+                    if *id != group.active
+                        && let Some(minimum) = self.minimums.get(id)
+                    {
+                        let shared = limits.to_mut().entry(group.active).or_default();
+                        shared.width = shared.width.max(minimum.width);
+                        shared.height = shared.height.max(minimum.height);
+                    }
+                }
+            }
+        }
+        limits
+    }
+
     pub fn tile_minimum(&self, id: WindowId) -> Option<Size> {
         self.minimums.get(&id).copied()
     }
@@ -80,7 +100,7 @@ impl World {
         }
         let mut live = std::mem::take(&mut self.minimums);
         live.retain(|&id, _| {
-            self.can_drop(id)
+            self.eligible_tile(id)
                 && previous.windows.get(&id).is_some_and(|old| {
                     let workspace = self.windows[&id].workspace;
                     old.workspace == workspace
@@ -155,6 +175,25 @@ mod tests {
             apply(&mut w, Event::MinimumReleased(WindowId(id)));
             assert_eq!(w.plan(), original);
         }
+    }
+
+    #[test]
+    fn selecting_a_different_tab_keeps_the_learned_minimum_until_release() {
+        let mut w = fixture();
+        apply(&mut w, Event::WindowAdded(window(3)));
+        apply(&mut w, Event::GroupTabs { source: WindowId(3), target: WindowId(1) });
+        refuse(&mut w, 3, 720);
+        let neighbor = rect(&w, 2);
+        assert_eq!(neighbor.width, 480);
+        for active in [1, 3, 1] {
+            apply(&mut w, Event::WindowFocused(WindowId(active)));
+            assert_eq!(rect(&w, active).width, 720);
+            assert_eq!(rect(&w, 2), neighbor);
+            assert_eq!(w.tile_minimum(WindowId(3)).unwrap().width, 720);
+        }
+        apply(&mut w, Event::MinimumReleased(WindowId(3)));
+        assert_eq!(rect(&w, 1).width, 600);
+        assert_eq!(rect(&w, 2).width, 600);
     }
 
     #[test]
