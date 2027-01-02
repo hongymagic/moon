@@ -186,7 +186,15 @@ function Test-WorkspaceDrag([long]$Source, [long]$Target) {
                     [MoonIntegrationNative]::GetDpiForWindow([IntPtr]$source) -eq $targetDpi
                 }
             }
-            Wait-Until -Seconds 5 -Description 'daemon-owned outline exactly covers the destination before release' -Condition {
+            Wait-Until -Seconds 5 -Description 'the destination fill and both outlines match the planned swap before release' -Condition {
+                $fill = [MoonWorkspaceDrag]::FindWindow('moon.drop-fill', $null)
+                $back = [MoonWorkspaceDrag]::FindWindow('moon.drop-return', $null)
+                foreach ($marker in @($fill,$back)) {
+                    if ($marker -eq [IntPtr]::Zero -or [MoonIntegrationNative]::Owner($marker.ToInt64()) -ne $ownedDaemon -or
+                        ![MoonIntegrationNative]::IsWindowVisible($marker)) { return $false }
+                }
+                if (!(Test-EffectFrame ([MoonIntegrationNative]::Frame($fill.ToInt64())) $to) -or
+                    !(Test-EffectFrame ([MoonIntegrationNative]::Frame($back.ToInt64())) $from)) { return $false }
                 $outline = [MoonWorkspaceDrag]::FindWindow('moon.drop-preview', $null)
                 $outline -ne [IntPtr]::Zero -and [MoonIntegrationNative]::Owner($outline.ToInt64()) -eq $ownedDaemon -and
                     [MoonIntegrationNative]::IsWindowVisible($outline) -and
@@ -201,6 +209,8 @@ function Test-WorkspaceDrag([long]$Source, [long]$Target) {
         } finally { [MoonWorkspaceDrag]::Button($false) }
         Wait-Until -Description 'release commits the swap and removes the outline' -Condition {
             [MoonWorkspaceDrag]::FindWindow('moon.drop-preview', $null) -eq [IntPtr]::Zero -and
+                [MoonWorkspaceDrag]::FindWindow('moon.drop-fill', $null) -eq [IntPtr]::Zero -and
+                [MoonWorkspaceDrag]::FindWindow('moon.drop-return', $null) -eq [IntPtr]::Zero -and
                 (Test-EffectFrame ([MoonIntegrationNative]::Frame($source)) $to) -and
                 (Test-EffectFrame ([MoonIntegrationNative]::Frame($target)) $from) -and
                 (Invoke-Moon query undo).label -eq 'Swap tiles'
