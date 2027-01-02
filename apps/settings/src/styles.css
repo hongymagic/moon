@@ -1491,6 +1491,51 @@ button.window-preview:active:not(:disabled) {
   outline-offset: -3px;
   background: color-mix(in srgb, var(--accent) 18%, transparent);
 }
+.window-jump[aria-pressed="true"],
+.jump-key {
+  background: var(--accent);
+  color: var(--card);
+  border: 1px solid transparent;
+}
+.jump-key {
+  display: inline-grid;
+  place-content: center;
+  min-width: 26px;
+  min-height: 24px;
+  padding-inline: 4px;
+  font:
+    bold 14px/1.25 "Cascadia Mono",
+    monospace;
+  border-radius: 4px;
+  flex: none;
+}
+.window-preview:has(.jump-key) > .app-icon,
+.window-activate:has(.jump-key) > .app-icon {
+  display: none;
+}
+.jump-other .jump-key {
+  color: var(--muted);
+  background: var(--card);
+  border-color: currentColor;
+}
+.jump-hint {
+  margin: 8px 0;
+}
+.tile-editor .window-jump {
+  margin-top: 12px;
+}
+.jump-destinations ul {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.jump-destinations li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
 .tile-editor .workspace-canvas {
   margin: 16px auto 0;
 }
