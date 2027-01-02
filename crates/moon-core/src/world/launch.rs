@@ -661,6 +661,24 @@ mod tests {
     }
 
     #[test]
+    fn cycle_share_leaves_a_reserved_split_and_undo_alone_until_arrival() {
+        let mut w = fixture(&["alpha", "beta", "gamma"]);
+        apply(&mut w, Event::WindowAdded(app(1, "alpha")));
+        apply(&mut w, Event::WindowAdded(app(2, "beta")));
+        apply(&mut w, launch());
+        let cycle = || Event::Command(Command::CycleShare(Axis::Horizontal));
+        let step = reduce(&w, cycle()).unwrap();
+        let mut undo = LayoutUndo::default();
+        assert!(!undo.record(&w, &step.world, "Cycle tile width"));
+        assert_eq!(step.world.launch_previews(), w.launch_previews());
+        assert_eq!(step.world.plan(), w.plan());
+        apply(&mut w, Event::WindowAdded(app(3, "gamma")));
+        let resized = reduce(&w, cycle()).unwrap();
+        assert!(undo.record(&w, &resized.world, "Cycle tile width"));
+        assert_eq!(undo.transition(&resized.world).unwrap().plan, w.plan());
+    }
+
+    #[test]
     fn launch_reserved_arrivals_leave_user_split_hints_for_ordinary_windows() {
         let mut w = fixture(&["alpha", "beta", "gamma"]);
         apply(&mut w, Event::WindowAdded(app(1, "alpha")));

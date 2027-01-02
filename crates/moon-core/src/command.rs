@@ -12,6 +12,7 @@ pub enum Command {
     FocusPrevious,
     Move(Direction),
     Resize { axis: Axis, delta: f64 },
+    CycleShare(Axis),
     Balance,
     ToggleDirection,
     Direction(Axis),
@@ -105,6 +106,7 @@ impl FromStr for Command {
             ["focus", "previous" | "prev"] => Ok(Self::FocusPrevious),
             ["focus", d] | ["focus", "--direction", d] => Ok(Self::Focus(direction(d)?)),
             ["move", d] | ["move", "--direction", d] => Ok(Self::Move(direction(d)?)),
+            ["cycle-share", a] => Ok(Self::CycleShare(axis(a)?)),
             ["balance"] => Ok(Self::Balance),
             ["resize", a, amount] => {
                 let amount = amount
@@ -160,6 +162,8 @@ impl Command {
         Some(match self {
             Self::Move(_) => "Move window",
             Self::Resize { .. } => "Resize window",
+            Self::CycleShare(Axis::Horizontal) => "Cycle tile width",
+            Self::CycleShare(Axis::Vertical) => "Cycle tile height",
             Self::Balance => "Balance layout",
             Self::ToggleDirection | Self::Direction(_) => "Change split direction",
             Self::ToggleFloating | Self::SetFloating | Self::SetTiling => "Change floating state",
@@ -257,6 +261,15 @@ mod tests {
             "exec cmd /c echo hello".parse::<Command>().unwrap(),
             Command::Exec("cmd /c echo hello".into())
         );
+    }
+
+    #[test]
+    fn cycle_share_requires_one_axis() {
+        assert_eq!("cycle-share width".parse(), Ok(Command::CycleShare(Axis::Horizontal)));
+        assert_eq!("cycle-share height".parse(), Ok(Command::CycleShare(Axis::Vertical)));
+        for command in ["cycle-share", "cycle-share bigger", "cycle-share width 50%"] {
+            assert!(command.parse::<Command>().is_err());
+        }
     }
 
     #[test]

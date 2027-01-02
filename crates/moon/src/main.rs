@@ -389,6 +389,7 @@ moon subscribe               Stream committed state changes\n\
 moon config default|show|validate|schema|reference|migrate|path\n\
 moon focus|move left|right|up|down\n\
 moon focus next|previous     Cycle through this workspace's tiles and floats\n\
+moon cycle-share width|height   Cycle the focused tile through thirds and half\n\
 moon balance                 Equalize each split on the current workspace\n\
 moon resize width|height +2%|-2%\n\
 moon workspace NAME          Switch workspace\n\

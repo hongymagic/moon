@@ -1136,6 +1136,47 @@ test("single-tile width validates the disabled value and preserves invalid draft
   ]);
 });
 
+test("tile size shortcuts save the chosen axis without a default binding", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await navigate(page, "Shortcuts");
+  for (const [key, axis] of [
+    ["w", "width"],
+    ["e", "height"],
+  ] as const) {
+    await page.getByRole("button", { name: "Add shortcut" }).click();
+    await change(page, "Key chord", `alt+ctrl+${key}`);
+    const action = page.getByLabel("Shortcut action", { exact: true });
+    await action.selectOption({
+      label: `Cycle tile ${axis} through thirds and half`,
+    });
+    await expect(page.getByLabel("Commands", { exact: true })).toHaveValue(
+      `cycle-share ${axis}`,
+    );
+    if (axis === "height")
+      await page.screenshot({
+        path: "../../target/settings-polish/cycle-share.png",
+        animations: "disabled",
+      });
+    await page.getByRole("button", { name: "Add", exact: true }).click();
+  }
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    {
+      op: "set",
+      path: ["bindings", "alt+ctrl+w"],
+      value: ["cycle-share width"],
+    },
+    {
+      op: "set",
+      path: ["bindings", "alt+ctrl+e"],
+      value: ["cycle-share height"],
+    },
+  ]);
+});
+
 test("shortcut actions offer workspace cycling and balance without replacing manual commands", async ({
   page,
 }) => {

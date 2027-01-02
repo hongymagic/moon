@@ -44,6 +44,14 @@ and `moon focus previous` to cycle through tiled windows in layout order, then
 floating windows. The cycle wraps on the current workspace and skips minimized
 windows and games. Bind these actions under **Settings → Shortcuts**.
 
+Use `moon cycle-share width` to give the focused tile one third, half or two
+thirds of its nearest horizontal split. `moon cycle-share height` does the
+same vertically. Each press picks the next larger size, wrapping after two
+thirds. Moon keeps the proportions of neighboring tiles and skips sizes
+that would shrink one below its minimum. If Apps on switch is still opening
+apps here, wait for the outlines to clear. With no eligible split, nothing
+changes and **Ctrl + Alt + Z** still undoes your previous edit.
+
 On a wide display, set **General → Maximum width for a single tile** to a value
 from 320 to 16,384 logical pixels. Moon centers a lone tile, including when
 the other tiles are minimized. A second tile uses the full available area again.
@@ -55,6 +63,8 @@ single-window-max-width = 1200
 
 [bindings]
 "alt+ctrl+b" = ["balance"]
+"alt+ctrl+w" = ["cycle-share width"]
+"alt+ctrl+e" = ["cycle-share height"]
 "alt+ctrl+n" = ["focus next"]
 "alt+ctrl+p" = ["focus previous"]
 ```
