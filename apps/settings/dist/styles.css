@@ -1468,6 +1468,37 @@ button.window-preview {
 button.window-preview:active:not(:disabled) {
   transform: none;
 }
+.jump-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.jump-control span:empty,
+.jump-destinations:empty {
+  display: none;
+}
+.jump-destinations {
+  list-style: none;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+.jump-destinations li {
+  margin: 6px 0;
+}
+.jump-badge {
+  display: inline-block;
+  flex-shrink: 0;
+  background: var(--text);
+  color: var(--card);
+  border: 1px solid currentColor;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font: 700 14px/1.25 monospace;
+}
+.jump-active .window-preview:has(.jump-badge) > :not(.jump-badge) {
+  display: none;
+}
 .tile-landing {
   pointer-events: none;
   position: absolute;
