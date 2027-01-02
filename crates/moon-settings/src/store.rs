@@ -270,6 +270,65 @@ mod tests {
         Edit::Set { path: vec![PathSegment::Key("theme".into())], value: serde_json::json!(value) }
     }
     #[test]
+    fn captured_apps_survive_save_and_restart_and_only_missing_apps_get_launch_requests() {
+        use moon_core::{
+            desktop::{LayoutUndo, catalog},
+            geometry::Rect,
+            ids::{MonitorId, WindowId},
+            world::{Event, Monitor, WindowInfo, World, reduce},
+        };
+        use serde_json::json;
+
+        let fixture = Fixture::new();
+        let area = Rect::new(0, 0, 1600, 900);
+        let display = Monitor {
+            id: MonitorId(1),
+            name: "test".into(),
+            bounds: area,
+            work_area: area,
+            scale: 1.0,
+        };
+        let window = move |id: u64, process: &str| {
+            Event::WindowAdded(WindowInfo {
+                id: WindowId(id),
+                process_id: id as u32,
+                process: process.into(),
+                class: "App".into(),
+                title: "Private filename".into(),
+                rect: area,
+                monitor: display.id,
+            })
+        };
+        let mut live = World::new(Config::default(), vec![display.clone()]).unwrap();
+        for event in [window(2, "Editor"), window(1, "Browser")] {
+            live = reduce(&live, event).unwrap().world;
+        }
+        let births = [(WindowId(1), 11), (WindowId(2), 22)].into();
+        let status = LayoutUndo::default().status(&live, false);
+        let desktop = catalog(&live, &births, "test".into(), false, status);
+        let apps = crate::workspace_apps::capture(&json!(desktop), "1", |id, _, _| {
+            Some(if id == WindowId(1) { r"C:\Browser.exe" } else { r"D:\Editor.exe" }.into())
+        })
+        .unwrap();
+        assert!(!fixture.path().exists());
+        let edit = Edit::Set {
+            path: vec![PathSegment::Key("workspace-launch".into())],
+            value: json!([{"workspace":"1","apps":apps}]),
+        };
+        let saved = save(&fixture.store(), None, &[edit]).unwrap();
+        assert!(!saved.source.unwrap().contains("Private filename"));
+        let loaded = fixture.store().load().unwrap().config;
+        assert_eq!(loaded.workspace_launch[0].apps, [r"D:\Editor.exe", r"C:\Browser.exe"]);
+        let reloaded = reduce(&live, Event::ConfigChanged(Box::new(loaded.clone()))).unwrap().world;
+        assert!(reloaded.pending_launches().is_empty());
+        let restart = World::new(loaded, vec![display]).unwrap();
+        let restart = reduce(&restart, window(9, "editor")).unwrap().world;
+        assert!(restart.pending_launches().is_empty());
+        let selected = reduce(&restart, Event::LaunchWorkspace("1".into())).unwrap().world;
+        assert_eq!(selected.pending_launches(), ["browser".to_string()].into());
+    }
+
+    #[test]
     fn absent_file_stays_absent_until_a_real_valid_edit() {
         let fixture = Fixture::new();
         let store = fixture.store();

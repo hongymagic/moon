@@ -297,8 +297,25 @@ file paths. Set `workspace-previews = false` in `[bar]` to disable it.
 
 ### Apps on switch
 
-Use **Workspaces → Apps on switch** to browse for local executables. The
-equivalent top-level TOML entry for a workspace with two apps is
+Open **Workspaces → Apps on switch** and choose **Capture tiled apps**.
+Moon reads the running workspace with that name in tile order. Each tab
+appears in the group's saved order. Borrowed windows stay in the list
+for their home workspace. Moon skips floating, minimized and protected
+windows. If you just renamed a
+workspace, save the name first. You can also browse for executables.
+
+Expand **Previous list** to compare paths. Remove duplicate apps or choose
+different executables, then use the arrows to change the order. If Moon
+cannot read an executable, browse for a local copy or remove the empty row.
+**Restore previous list** brings back the list you had in the editor before
+capture. **Cancel** leaves your Settings draft alone.
+
+**Update draft** replaces only this workspace’s list. It checks the captured
+paths again. **Save changes** writes them to your local configuration.
+Capture reads executable names and paths. It omits command arguments,
+window titles and document names. Themes and profiles exclude this list.
+
+The equivalent top-level TOML entry for a workspace with two apps is
 
 ```toml
 workspace-launch = [

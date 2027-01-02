@@ -835,6 +835,40 @@ fn workspace_executable(file: &str, active: &impl Fn() -> bool) -> Option<BSTR> 
     Some(BSTR::from(name))
 }
 
+/// Check the same local file and resolved name as dispatch, without opening Explorer.
+pub fn workspace_app_available(file: &str) -> bool {
+    workspace_executable(file, &|| true).is_some()
+}
+
+/// Look up one catalog identity on demand. Never read the command line or
+/// infer a launch path from a window title. An inaccessible tile stays empty.
+pub fn workspace_app_path(id: moon_core::ids::WindowId, pid: u32, birth: u64) -> Option<String> {
+    use windows::{
+        Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW},
+        core::PWSTR,
+    };
+    let process = Process::open(pid).ok()?;
+    let live = || crate::platform::process_id(id) == pid && process.is_running().unwrap_or(false);
+    if birth == 0 || process.birth().ok()? != birth || !live() {
+        return None;
+    }
+    // Launch paths longer than 259 UTF-16 code units cannot be saved.
+    let mut buffer = [0; 260];
+    let mut length = buffer.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            process.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+        .ok()?;
+    }
+    let path = String::from_utf16(&buffer[..length as usize]).ok()?;
+    let resolved = workspace_executable(&path, &live)?;
+    String::from_utf16(&resolved).ok()
+}
+
 /// Run on the workspace launch worker. Check the ticket again after apartment
 /// initialization and immediately before dispatch through the desktop shell.
 pub fn open_workspace_app(file: &str, active: impl Fn() -> bool) -> bool {

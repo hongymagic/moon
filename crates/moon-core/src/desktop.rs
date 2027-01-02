@@ -63,6 +63,8 @@ pub struct CatalogWindow {
     pub process: String,
     pub class: String,
     pub workspace: String,
+    /// Zero-based position in this workspace's split tree, independent of HWND order.
+    pub tile_index: Option<usize>,
     pub monitor_id: String,
     pub rect: Rect,
     pub state: WindowStatus,
@@ -87,6 +89,7 @@ pub struct WindowStatus {
     pub placement_candidate: Option<crate::world::SavedPlacement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remembered_placement: Option<crate::world::SavedPlacement>,
+    pub can_capture_app: bool,
     pub can_drop: bool,
     pub can_pin: bool,
     pub can_stash: bool,
@@ -183,7 +186,17 @@ pub fn catalog(
         workspaces: Vec::new(),
         windows: Vec::new(),
     };
+    let mut tile_indices = BTreeMap::new();
     for workspace in world.workspaces.iter().take(256) {
+        let mut index = 0;
+        for id in workspace.tree.windows() {
+            let members =
+                world.tab_group(id).map_or(std::slice::from_ref(&id), |g| g.members.as_slice());
+            for &member in members {
+                tile_indices.insert(member, index);
+                index += 1;
+            }
+        }
         let Some(monitor) = world.monitor(workspace.monitor) else { continue };
         catalog.workspaces.push(CatalogWorkspace {
             name: workspace.name.clone(),
@@ -285,6 +298,7 @@ pub fn catalog(
             process: bounded(&window.info.process, &mut catalog.truncated),
             class: bounded(&window.info.class, &mut catalog.truncated),
             workspace: workspace.name.clone(),
+            tile_index: tile_indices.get(&id).copied(),
             monitor_id: workspace.monitor.0.to_string(),
             rect,
             state: WindowStatus {
@@ -301,6 +315,7 @@ pub fn catalog(
                 }),
                 placement_candidate: world.placement_candidate(id),
                 remembered_placement: world.saved_placement(id).cloned(),
+                can_capture_app: !session_suspended && world.eligible_tile(id),
                 can_drop: !session_suspended && world.can_drop(id),
                 can_pin: !session_suspended && world.can_pin(id),
                 can_stash: !session_suspended && world.can_stash(id),
@@ -770,6 +785,36 @@ mod tests {
     }
     fn births(world: &World) -> BTreeMap<WindowId, u64> {
         world.windows.keys().map(|&id| (id, 134391580679147114 + id.0)).collect()
+    }
+
+    #[test]
+    fn capturing_a_workspace_keeps_every_eligible_tab_in_stable_order() {
+        let mut world =
+            reduce(&fixture(), Event::GroupTabs { source: WindowId(3), target: WindowId(2) })
+                .unwrap()
+                .world;
+        for selected in [3, 2] {
+            world = action(&world, selected, WindowAction::Focus).world;
+            let status = LayoutUndo::default().status(&world, false);
+            let view = catalog(&world, &births(&world), "test".into(), false, status);
+            for (index, item) in view.windows.iter().enumerate() {
+                assert_eq!(item.tile_index, Some(index));
+                assert!(item.state.can_capture_app);
+                assert_eq!(item.state.can_drop, index == 0 || item.id == selected.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_reports_tree_order_and_omits_floating_windows_from_it() {
+        let world = action(&fixture(), 2, WindowAction::Float).world;
+        let world = action(&world, 3, WindowAction::Focus).world;
+        let world = reduce(&world, Event::Command(Command::Move(Direction::Left))).unwrap().world;
+        let status = LayoutUndo::default().status(&world, false);
+        let view = catalog(&world, &births(&world), "test".into(), false, status);
+        let order: Vec<_> =
+            view.windows.iter().map(|item| (item.id.as_str(), item.tile_index)).collect();
+        assert_eq!(order, [("1", Some(1)), ("2", None), ("3", Some(0))]);
     }
 
     #[test]
