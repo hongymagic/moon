@@ -1,4 +1,4 @@
-export {};
+import { jumpLabels, jumpKey } from "./jump";
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Obj = { [key: string]: Json };
 type Path = (string | number)[];
@@ -1838,6 +1838,7 @@ async function updatePreviews(): Promise<void> {
     confirmationOpen ||
     document.hidden ||
     dragWindow ||
+    desktopPanel?.querySelector(".jump-active") ||
     !desktop ||
     !desktopPanel?.isConnected
   ) {
@@ -2115,6 +2116,154 @@ function appIcon(window: DesktopWindow): HTMLElement {
   fallback.setAttribute("aria-hidden", "true");
   return fallback;
 }
+// Labels live for one snapshot. Keep focus on the trigger so typing in
+// either search field (or tabbing away) can never trigger a jump.
+function jumpControl(
+  snapshot: Desktop,
+  targets: DesktopWindow[],
+  decorate: (labels: string[]) => () => void,
+  choose: (target: DesktopWindow) => void | Promise<void>,
+  close?: () => void,
+): HTMLElement {
+  const wrap = el("div", "jump-control");
+  const hint = el("span", "note");
+  hint.setAttribute("aria-live", "polite");
+  const labels = jumpLabels(targets.length);
+  let prefix = "";
+  let cleanup: (() => void) | undefined;
+  let checking = false;
+  function cancel() {
+    if (!cleanup) return;
+    cleanup();
+    cleanup = undefined;
+    prefix = "";
+    hint.textContent = "";
+    trigger.setAttribute("aria-pressed", "false");
+    schedulePreviews();
+  }
+  const trigger = button("Jump", () => {
+    if (cleanup) return cancel();
+    if (checking || !labels.length) return;
+    trigger.focus();
+    clearPreviews();
+    cleanup = decorate(labels);
+    trigger.setAttribute("aria-pressed", "true");
+    hint.textContent = "Type a label. Escape cancels.";
+  });
+  trigger.disabled = !labels.length;
+  if (trigger.disabled)
+    hint.textContent = "Filter to 676 windows or fewer to use Jump.";
+  trigger.setAttribute("aria-pressed", "false");
+  trigger.addEventListener("blur", cancel);
+  trigger.addEventListener("keydown", async (event) => {
+    if (
+      !cleanup ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.metaKey ||
+      event.isComposing
+    )
+      return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+      return;
+    }
+    if (!/^[a-z]$/i.test(event.key)) return;
+    event.preventDefault();
+    if (event.repeat || checking) return;
+    const result = jumpKey(labels, prefix, event.key);
+    if (result.kind !== "match") {
+      prefix = result.kind === "prefix" ? result.prefix : "";
+      hint.textContent = prefix
+        ? `${prefix}… Type the second letter.`
+        : "No match. Type a label.";
+      return;
+    }
+    const target = targets[result.index]!;
+    checking = true;
+    const pending = cleanup;
+    try {
+      const live = await request<Desktop>("desktop");
+      if (cleanup !== pending || !trigger.isConnected) return;
+      cancel();
+      if (
+        live.generation !== snapshot.generation ||
+        live.revision !== snapshot.revision ||
+        live.paused ||
+        live.session_suspended ||
+        !live.windows.some(
+          (w) =>
+            w.id === target.id &&
+            w.process_id === target.process_id &&
+            w.process_birth === target.process_birth &&
+            !w.state.suspended,
+        )
+      ) {
+        close?.();
+        await refreshDesktop();
+        focusOverview();
+        toast("The desktop changed. Jump cancelled. Choose a new label.");
+        return;
+      }
+      await choose(target);
+    } catch (error) {
+      if (cleanup === pending && trigger.isConnected) {
+        cancel();
+        showError(error);
+      }
+    } finally {
+      checking = false;
+    }
+  });
+  wrap.append(trigger, hint);
+  return wrap;
+}
+
+function windowJump(
+  snapshot: Desktop,
+  grid: HTMLElement,
+  targets: DesktopWindow[],
+): HTMLElement {
+  return jumpControl(
+    snapshot,
+    targets,
+    (labels) => {
+      const restore: (() => void)[] = [];
+      const byId = new Map(targets.map((item, i) => [item.id, labels[i]!]));
+      grid.classList.add("jump-active");
+      for (const node of grid.querySelectorAll<HTMLElement>(
+        "[data-window-id]",
+      )) {
+        const label = byId.get(node.dataset.windowId!);
+        if (!label) continue;
+        const control = node.matches(".window-preview")
+          ? node
+          : node.querySelector<HTMLElement>(".window-activate");
+        if (!control) continue;
+        const badge = el("kbd", "jump-badge", label);
+        badge.setAttribute("aria-hidden", "true");
+        control.prepend(badge);
+        const name = control.getAttribute("aria-label");
+        if (name) control.setAttribute("aria-label", `${name}, Jump ${label}`);
+        restore.push(() => {
+          badge.remove();
+          if (name) control.setAttribute("aria-label", name);
+        });
+      }
+      return () => {
+        grid.classList.remove("jump-active");
+        for (const reset of restore) reset();
+      };
+    },
+    (target) =>
+      actOnWindow(snapshot, target, {
+        type: hiddenScratchpad(target) ? "scratchpad-show" : "focus",
+      }),
+  );
+}
+
 function paintDesktop(): void {
   if (!desktopPanel?.isConnected) return;
   finishWindowDrag();
@@ -2242,6 +2391,7 @@ function paintDesktop(): void {
       (workspace) => !workspace.active && workspace.windows === 0,
     ),
   ];
+  const selectable: DesktopWindow[] = [];
   for (const workspace of workspaces) {
     const members = matches.filter(
       (window) => window.workspace === workspace.name,
@@ -2310,6 +2460,7 @@ function paintDesktop(): void {
         disabled ||
         window.state.suspended ||
         (hidden && !window.state.can_stash);
+      if (!activate.disabled) selectable.push(window);
       activate.setAttribute(
         "aria-label",
         hidden
@@ -2349,6 +2500,8 @@ function paintDesktop(): void {
     card.append(list);
     grid.append(card);
   }
+  if (selectable.length)
+    actions.prepend(windowJump(snapshot, grid, selectable));
   desktopPanel.append(grid);
   schedulePreviews();
 }
@@ -2594,9 +2747,45 @@ function tileEditor(
       },
     ),
   );
+  const destination = fields.querySelector<HTMLSelectElement>(
+    'select[aria-label="Destination tile"]',
+  )!;
+  const legend = el("ul", "jump-destinations");
+  const jump = jumpControl(
+    snapshot,
+    targets,
+    (labels) => {
+      for (const [i, item] of targets.entries()) {
+        const option = destination.options[i]!;
+        option.textContent = `${labels[i]} · ${item.workspace} · ${item.title || item.process}`;
+        const row = el("li");
+        row.append(
+          el("kbd", "jump-badge", labels[i]!),
+          document.createTextNode(
+            ` ${item.workspace} · ${item.title || item.process}`,
+          ),
+        );
+        legend.append(row);
+      }
+      return () => {
+        legend.replaceChildren();
+        for (const [i, item] of targets.entries())
+          destination.options[i]!.textContent =
+            `${item.workspace} · ${item.title || item.process}`;
+      };
+    },
+    (target) => {
+      destination.value = target.id;
+      destination.dispatchEvent(new Event("change"));
+      destination.focus();
+    },
+    close,
+  );
   editor.append(
     el("summary", "", "Swap or split tiles"),
     fields,
+    jump,
+    legend,
     canvas,
     status,
     apply,

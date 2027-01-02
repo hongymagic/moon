@@ -134,6 +134,12 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
+In **Overview**, select **Jump** and type the letter on a window to focus it.
+When more than 26 windows match, type both letters. Escape cancels the choice
+and keeps your filter. Under **Options → Swap or split tiles**, **Jump** selects
+a destination for the preview. Only **Apply layout** changes the layout.
+If the desktop changes, choose again from the refreshed windows.
+
 ### Swap and split
 
 Drag a tile or its row handle over another tile. Drop in the center to exchange

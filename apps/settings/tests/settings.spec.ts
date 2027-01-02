@@ -3931,6 +3931,132 @@ test("Keyboard tile placement previews a guarded split, blocks stale commits and
   expect(drops(host, false)).toHaveLength(1);
 });
 
+test("Jump selects the middle of three identical titles with the keyboard", async ({
+  page,
+}) => {
+  const host = await open(page);
+  host.desktop.windows.forEach((w, i) => {
+    w.title = "Same page";
+    w.process = "Browser";
+    w.workspace = "1";
+    w.rect = { x: i * 640, y: 0, width: 640, height: 1080 };
+  });
+  host.desktop.workspaces[0]!.windows = 3;
+  host.desktop.workspaces[1]!.windows = 0;
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  const jump = page.getByRole("button", { name: "Jump", exact: true });
+  await jump.press("Enter");
+  const tile = page.getByRole("button", { name: "Arrange Same page, Jump B" });
+  await expect(tile).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Activate Same page, Jump B" }),
+  ).toBeVisible();
+  const badge = await tile.locator("kbd").boundingBox();
+  expect(badge!.height).toBeGreaterThanOrEqual(20);
+  await page.screenshot({ path: "../../target/settings-polish/jump.png" });
+  await page.keyboard.press("b");
+  await expect
+    .poll(() => host.calls.find((c) => c.method === "window-action")?.params)
+    .toMatchObject({
+      target: { id: host.desktop.windows[1]!.id },
+      action: { type: "focus" },
+    });
+});
+
+test("Jump has prefix-free labels, keeps the filter and rejects a closed target", async ({
+  page,
+}) => {
+  const host = await open(page);
+  host.desktop.windows = Array.from({ length: 27 }, (_, i) => ({
+    ...host.desktop.windows[0]!,
+    title: `Editor ${i}`,
+    id: String(i + 100),
+  }));
+  host.desktop.total_windows = 27;
+  host.desktop.workspaces[0]!.windows = 27;
+  host.desktop.workspaces[1]!.windows = 0;
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  const search = page.getByRole("searchbox", { name: "Find an app or window" });
+  await search.fill("Editor");
+  const jump = page.getByRole("button", { name: "Jump", exact: true });
+  await jump.press("Enter");
+  const badges = page.locator(".window-activate kbd");
+  await expect(badges).toHaveCount(27);
+  const labels = await badges.allTextContents();
+  expect(new Set(labels).size).toBe(27);
+  expect(labels.every((label) => /^[A-Z]{2}$/.test(label))).toBeTruthy();
+  await page.keyboard.press("a");
+  await page.keyboard.press("Escape");
+  await expect(jump).toBeFocused();
+  await expect(search).toHaveValue("Editor");
+  await expect(badges).toHaveCount(0);
+  await jump.press("Enter");
+  expect(await badges.allTextContents()).toEqual(labels);
+  await page.keyboard.press("a");
+  host.desktop.windows.splice(1, 1);
+  host.desktop.revision = "changed";
+  await page.keyboard.press("b");
+  await expect(page.getByText(/Jump cancelled/)).toBeVisible();
+  await expect(page.locator(".window-activate")).toHaveCount(26);
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+  await expect(search).toBeFocused();
+  await page.keyboard.type(" 2");
+  await expect(search).toHaveValue("Editor 2");
+  await jump.press("Enter");
+  await expect(badges.first()).toHaveText("A");
+});
+
+test("Jump ignores a late identity check after Escape", async ({ page }) => {
+  const host = await open(page, {}, { startPage: "Overview" });
+  const jump = page.getByRole("button", { name: "Jump", exact: true });
+  await jump.press("Enter");
+  const reads = () => host.calls.filter((c) => c.method === "desktop").length;
+  const before = reads();
+  let release!: () => void;
+  host.desktopGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.keyboard.press("b");
+  await expect.poll(reads).toBeGreaterThan(before);
+  await page.keyboard.press("Escape");
+  release();
+  await expect(jump).toHaveAttribute("aria-pressed", "false");
+  await jump.press("Enter");
+  await expect(page.locator(".window-activate kbd")).toHaveCount(3);
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+});
+
+test("Jump in the placement editor only selects a preview", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Overview" });
+  await page
+    .getByRole("button", { name: "Options for Project notes" })
+    .press("Enter");
+  await page.getByText("Swap or split tiles", { exact: true }).press("Enter");
+  const dialog = page.getByRole("dialog");
+  const jump = dialog.getByRole("button", { name: "Jump", exact: true });
+  await jump.press("Enter");
+  await expect(dialog.getByText("B", { exact: true })).toBeVisible();
+  await page.keyboard.press("b");
+  await expect(page.getByLabel("Destination tile")).toHaveValue(
+    "9007199254740995",
+  );
+  await expect
+    .poll(() => drops(host, true).at(-1)?.params.target)
+    .toMatchObject({ id: "9007199254740995" });
+  expect(drops(host, false)).toHaveLength(0);
+  await dialog.getByRole("button", { name: "Apply layout" }).press("Enter");
+  await expect.poll(() => drops(host, false).length).toBe(1);
+  expect(drops(host, false)[0]!.params.target).toMatchObject({
+    id: "9007199254740995",
+  });
+});
+
 test("Ineligible and legacy tiles offer no swap or split", async ({ page }) => {
   const host = await open(page);
   host.desktop.windows[0]!.state.can_drop = false;
