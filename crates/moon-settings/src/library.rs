@@ -696,6 +696,26 @@ mod tests {
     }
 
     #[test]
+    fn local_workspace_paths_are_absent_from_theme_and_profile_exports() {
+        for kind in [Kind::Theme, Kind::Profile] {
+            let fixture = Fixture::new();
+            let library = fixture.library();
+            let mut config = Config::default();
+            config.workspace_launch.push(moon_core::config::WorkspaceLaunch {
+                workspace: "1".into(),
+                apps: vec![r"C:\Private\Capture.exe".into()],
+            });
+            library.save(None, kind, "Desk", &config, false).unwrap();
+            let shared = library.export(kind, "Desk").unwrap();
+            assert!(
+                !shared.contains("Private")
+                    && !shared.contains("Capture.exe")
+                    && !shared.contains("workspace-launch")
+            );
+        }
+    }
+
+    #[test]
     fn profile_roundtrip_keeps_commands_and_private_settings_out_of_shared_json() {
         let fixture = Fixture::new();
         let library = fixture.library();
