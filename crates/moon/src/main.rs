@@ -330,6 +330,14 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
         [action] if action == "scratchpad-show" => WindowAction::ScratchpadShow,
         [action] if action == "scratchpad-hide" => WindowAction::ScratchpadHide,
         [action] if action == "scratchpad-release" => WindowAction::ScratchpadRelease,
+        [action, parts @ ..] if action == "scratchpad-name" && !parts.is_empty() => {
+            let name = parts.join(" ");
+            moon_core::command::validate_scratchpad_name(&name).map_err(anyhow::Error::msg)?;
+            WindowAction::ScratchpadName { name }
+        }
+        [action] if action == "scratchpad-clear-name" => {
+            WindowAction::ScratchpadName { name: String::new() }
+        }
         [action, names @ ..] if action == "move-to-workspace" && !names.is_empty() => {
             let follow = names.last().is_some_and(|name| name == "--follow");
             let names = if follow { &names[..names.len() - 1] } else { names };
@@ -384,6 +392,9 @@ moon window ID focus|float|tile|move-to-workspace NAME [--follow]\n\
 moon window ID pin|unpin|scratchpad-stash|scratchpad-show|scratchpad-hide|scratchpad-release\n\
 moon pin|unpin|toggle-pin     Keep a float visible across workspaces on its monitor\n\
 moon scratchpad stash|show|hide|release|toggle\n\
+moon window ID scratchpad-name NAME    Name a stashed window for this session\n\
+moon window ID scratchpad-clear-name   Remove its name\n\
+moon scratchpad toggle NAME            Show or hide one named scratchpad window\n\
 moon query [world|stats|windows|monitors|transactions|config|restart-config|shortcuts|overview|desktop|undo]\n\
 moon subscribe               Stream committed state changes\n\
 moon config default|show|validate|schema|reference|migrate|path\n\
@@ -509,6 +520,19 @@ mod tests {
         ] {
             let request = window_request(&["42", action].map(str::to_owned), &catalog).unwrap();
             assert_eq!(request["action"], serde_json::json!({"type":action}));
+        }
+        for (words, name) in [
+            (vec!["42", "scratchpad-name", "Build", "shell"], "Build shell"),
+            (vec!["42", "scratchpad-clear-name"], ""),
+        ] {
+            let request =
+                window_request(&words.into_iter().map(str::to_owned).collect::<Vec<_>>(), &catalog)
+                    .unwrap();
+            assert_eq!(
+                request["action"],
+                serde_json::json!({"type":"scratchpad-name","name":name})
+            );
+            moon_core::protocol::Request::parse(&request.to_string()).unwrap();
         }
         assert!(window_request(&["43", "focus"].map(str::to_owned), &catalog).is_err());
         assert!(window_request(&["42", "exec", "example"].map(str::to_owned), &catalog).is_err());

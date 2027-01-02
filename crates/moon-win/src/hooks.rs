@@ -53,6 +53,7 @@ pub enum PlatformEvent {
     Commands {
         /// The matched configuration entry. Never forward the raw input event.
         chord: KeyChord,
+        repeated: bool,
         commands: Arc<[String]>,
         received: std::time::Instant,
         foreground: Option<WindowId>,
@@ -788,6 +789,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                         && sender
                             .send(PlatformEvent::Commands {
                                 chord,
+                                repeated: was_swallowed,
                                 commands,
                                 received,
                                 foreground,

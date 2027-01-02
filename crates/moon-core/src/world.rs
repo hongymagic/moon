@@ -114,6 +114,9 @@ pub struct WindowState {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratchpad: Option<Scratchpad>,
+    /// Session-only. A restored window or an Undo after release needs a new name.
+    #[serde(skip)]
+    pub scratchpad_name: Option<String>,
     /// An ownerless application dialog still participates in Moon workspaces.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub app_dialog: bool,
@@ -525,6 +528,7 @@ impl World {
                 floating,
                 pinned: false,
                 scratchpad: None,
+                scratchpad_name: None,
                 app_dialog,
                 explicit_floating: None,
                 native_dialog_geometry: false,
@@ -915,6 +919,7 @@ impl World {
             }
         }
         let mut shown = false;
+        let mut names = BTreeSet::new();
         for (&id, window) in &self.windows {
             if window.info.id != id
                 || window.workspace.index() >= self.workspaces.len()
@@ -929,6 +934,12 @@ impl World {
                     || (window.pinned && window.scratchpad.is_some()))
             {
                 return Err("invalid pinned or scratchpad window".into());
+            }
+            if let Some(name) = &window.scratchpad_name {
+                crate::command::validate_scratchpad_name(name)?;
+                if window.scratchpad.is_none() || !names.insert(name.to_lowercase()) {
+                    return Err("invalid scratchpad name assignment".into());
+                }
             }
             if window.scratchpad.is_some_and(|s| s.shown) {
                 if shown || window.suspended || !self.workspace_visible(window.workspace) {
@@ -1321,6 +1332,14 @@ impl World {
                     self.show_scratchpad(None)?;
                 }
             }
+            Command::ScratchpadToggleNamed(name) => {
+                let id = self.named_scratchpad(&name)?;
+                if self.shown_scratchpad() == Some(id) {
+                    self.hide_scratchpad(Some(id))?;
+                } else {
+                    self.show_scratchpad(Some(id))?;
+                }
+            }
             Command::ScratchpadRelease => self.release_scratchpad(target)?,
             Command::ToggleFullscreen => {
                 if let Some(id) = focused {
@@ -1519,6 +1538,9 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                     // Only a presented frame can replace its last visible geometry.
                     info.rect = window.info.rect;
                 }
+                if info.process_id != window.info.process_id {
+                    window.scratchpad_name = None;
+                }
                 window.info = info;
             }
         }
@@ -1589,11 +1611,18 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                 return Err("Window actions are unavailable while Moon is paused or the window is suspended".into());
             }
             if window.scratchpad.is_some_and(|s| !s.shown)
-                && !matches!(action, WindowAction::ScratchpadShow | WindowAction::ScratchpadRelease)
+                && !matches!(
+                    action,
+                    WindowAction::ScratchpadShow
+                        | WindowAction::ScratchpadRelease
+                        | WindowAction::ScratchpadName { .. }
+                )
             {
                 return Err("Show this scratchpad window before changing it".into());
             }
-            if let Some(command) = action.into_command() {
+            if let WindowAction::ScratchpadName { name } = action {
+                next.set_scratchpad_name(id, name)?;
+            } else if let Some(command) = action.into_command() {
                 next.command(command, &mut effects, Some(id))?;
             } else {
                 next.focus_window(id);
@@ -1942,6 +1971,102 @@ commands = [{commands}]
             assert!(dialog.app_dialog && dialog.floating && !dialog.pinned);
             assert_eq!(dialog.placement.mode_source, ModeSource::Dialog);
             assert_eq!(w.app_workspaces, history);
+        }
+    }
+
+    #[test]
+    fn named_scratchpad_switches_only_the_requested_window_and_keeps_rotation() {
+        use crate::command::WindowAction;
+        let mut w = world();
+        let assign = |id, name: &str| Event::WindowAction {
+            id: WindowId(id),
+            action: WindowAction::ScratchpadName { name: name.into() },
+        };
+        let toggle = |name: &str| Event::Command(Command::ScratchpadToggleNamed(name.into()));
+        for (id, name) in [(1, "Shell"), (2, "Web")] {
+            let mut info = window(id);
+            info.process = name.into();
+            apply(&mut w, Event::WindowAdded(info));
+            assert!(reduce(&w, assign(id, name)).is_err());
+            apply(&mut w, Event::Command(Command::ScratchpadStash));
+            apply(&mut w, assign(id, name));
+        }
+        assert!(reduce(&w, assign(2, "SHELL")).is_err());
+        assert_eq!(w.named_scratchpad("web"), Ok(WindowId(2)));
+        apply(&mut w, assign(1, "Build shell"));
+        assert!(w.named_scratchpad("Shell").is_err());
+        apply(&mut w, assign(2, "Shell"));
+        let history = w.app_workspaces.clone();
+        apply(&mut w, Event::Command(Command::Workspace("2".into())));
+        apply(&mut w, toggle("shell"));
+        assert_eq!(w.shown_scratchpad(), Some(WindowId(2)));
+        let transition = reduce(&w, toggle("Build shell")).unwrap();
+        assert_eq!(transition.plan.focus, Some(WindowId(1)));
+        assert!(transition.plan.launch.is_empty());
+        assert!(transition.plan.placements.iter().all(|p| p.visible == (p.id == WindowId(1))));
+        let mut undo = crate::desktop::LayoutUndo::default();
+        assert!(undo.record(&w, &transition.world, "Switch scratchpad"));
+        assert_eq!(
+            undo.transition(&transition.world).unwrap().world.shown_scratchpad(),
+            Some(WindowId(2))
+        );
+        w = transition.world;
+        assert_eq!(w.windows[&WindowId(1)].workspace, w.current_workspace());
+        apply(&mut w, toggle("BUILD SHELL"));
+        assert_eq!(w.shown_scratchpad(), None);
+        apply(&mut w, Event::Command(Command::ScratchpadToggle));
+        assert_eq!(w.shown_scratchpad(), Some(WindowId(2)));
+        assert_eq!(w.app_workspaces, history);
+        apply(&mut w, assign(2, ""));
+        assert!(reduce(&w, toggle("shell")).is_err());
+        assert_eq!(w.shown_scratchpad(), Some(WindowId(2)));
+    }
+
+    #[test]
+    fn named_scratchpad_expires_on_release_close_restart_and_identity_changes() {
+        use crate::command::WindowAction;
+        let mut w = world();
+        let id = WindowId(1);
+        apply(&mut w, Event::WindowAdded(window(1)));
+        apply(&mut w, Event::Command(Command::ScratchpadStash));
+        apply(
+            &mut w,
+            Event::WindowAction {
+                id,
+                action: WindowAction::ScratchpadName { name: "PrivateName".into() },
+            },
+        );
+        let toggle = || Event::Command(Command::ScratchpadToggleNamed("PrivateName".into()));
+        let reload = reduce(&w, Event::ConfigChanged(Box::new(w.config.clone()))).unwrap().world;
+        assert!(reduce(&reload, toggle()).is_ok());
+        let saved = serde_json::to_string(&w).unwrap();
+        assert!(!saved.contains("PrivateName"));
+        let restored: World = serde_json::from_str(&saved).unwrap();
+        let mut changed = window(1);
+        changed.process_id += 500;
+        let mut recycled = reduce(&w, Event::WindowRemoved(id)).unwrap().world;
+        apply(&mut recycled, Event::WindowAdded(window(1)));
+        apply(&mut recycled, Event::Command(Command::ScratchpadStash));
+        let released =
+            reduce(&w, Event::WindowAction { id, action: WindowAction::ScratchpadRelease })
+                .unwrap()
+                .world;
+        let mut undo = crate::desktop::LayoutUndo::default();
+        assert!(undo.record(&w, &released, "Release"));
+        for state in [
+            restored,
+            reduce(&w, Event::WindowChanged(changed)).unwrap().world,
+            recycled,
+            undo.transition(&released).unwrap().world,
+            released,
+        ] {
+            assert!(reduce(&state, toggle()).unwrap_err().contains("unavailable"));
+        }
+        for event in
+            [Event::WindowSuspended { id, suspended: true }, Event::Command(Command::Pause)]
+        {
+            let unavailable = reduce(&w, event).unwrap().world;
+            assert!(reduce(&unavailable, toggle()).is_err());
         }
     }
 

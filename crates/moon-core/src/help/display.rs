@@ -225,6 +225,20 @@ fn describe(command: &Command, after: Option<&World>) -> String {
             Some(_) => "Hid scratchpad",
         }
         .into(),
+        ScratchpadToggleNamed(value) => {
+            let verb = match after {
+                None => "Toggle scratchpad",
+                Some(w)
+                    if w.named_scratchpad(value)
+                        .ok()
+                        .is_some_and(|id| w.windows[&id].scratchpad.is_some_and(|s| s.shown)) =>
+                {
+                    "Opened scratchpad"
+                }
+                Some(_) => "Hid scratchpad",
+            };
+            format!("{verb} {}", name(value))
+        }
         ScratchpadRelease => verb("Release window", "Released from scratchpad").into(),
         Workspace(ws) => format!("{} {}", verb("Switch to", "Switched to workspace"), name(ws)),
         MoveToWorkspace { workspace, follow } => {

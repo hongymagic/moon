@@ -94,6 +94,7 @@ function desktopFixture() {
       pinned: false,
       scratchpad: false,
       scratchpad_shown: false,
+      scratchpad_name: undefined as string | undefined,
     },
     rules: [
       {
@@ -3680,6 +3681,119 @@ test("Pinning, scratchpad and release use guarded window actions while preservin
   await navigate(page, "General");
   await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("27");
   expect(saveCalls(host)).toHaveLength(0);
+});
+
+test("Scratchpad names stay on the selected window, reject duplicates and filter Overview", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [shell, web] = host.desktop.windows;
+  for (const item of [shell, web])
+    Object.assign(item!.state, {
+      scratchpad: true,
+      visible: false,
+      can_pin: false,
+      can_drop: false,
+      floating: true,
+    });
+  web!.state.scratchpad_name = "Browser";
+  await navigate(page, "Overview");
+  const options = page.getByRole("button", {
+    name: "Options for Project notes",
+  });
+  await options.click();
+  const name = page.getByLabel("Scratchpad name", { exact: true });
+  const save = page.getByRole("button", { name: "Save name", exact: true });
+  for (const value of ["browser", ";", "x".repeat(33)]) {
+    await name.fill(value);
+    await expect(name).toHaveAttribute("aria-invalid", "true");
+    await expect(save).toBeDisabled();
+  }
+  expect(
+    host.calls.filter((call) => call.method === "window-action"),
+  ).toHaveLength(0);
+  await name.fill("Build shell");
+  await expect(name).toHaveAccessibleDescription(
+    /scratchpad toggle Build shell/,
+  );
+  await expect(save).toBeEnabled();
+  await page.screenshot({
+    path: "../../target/settings-polish/scratchpad-name.png",
+    animations: "disabled",
+  });
+  shell!.state.scratchpad_name = "Build shell";
+  await name.press("Enter");
+  await expect(options).toBeFocused();
+  const calls = () =>
+    host.calls.filter((call) => call.method === "window-action");
+  expect(calls().at(-1)?.params).toEqual({
+    generation: host.desktop.generation,
+    revision: host.desktop.revision,
+    target: {
+      id: shell!.id,
+      process_id: shell!.process_id,
+      process_birth: shell!.process_birth,
+    },
+    action: { type: "scratchpad-name", name: "Build shell" },
+  });
+  const search = page.getByRole("searchbox", { name: "Find an app or window" });
+  await search.fill("build shell");
+  await expect(page.locator(".desktop-window")).toHaveCount(1);
+  await expect(page.locator(".desktop-window")).toContainText("Build shell");
+  await options.click();
+  await expect(name).toHaveValue("Build shell");
+  await name.fill("");
+  shell!.state.scratchpad_name = undefined;
+  await page.getByRole("button", { name: "Clear name" }).click();
+  await expect.poll(() => calls().length).toBe(2);
+  expect(calls().at(-1)?.params.action).toEqual({
+    type: "scratchpad-name",
+    name: "",
+  });
+  expect(saveCalls(host)).toHaveLength(0);
+});
+
+test("A named scratchpad shortcut requires a valid name and saves only the toggle command", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await navigate(page, "Shortcuts");
+  await page.getByRole("button", { name: "Add shortcut" }).click();
+  await change(page, "Key chord", "alt+ctrl+t");
+  const picker = page.getByLabel("Shortcut action", { exact: true });
+  await picker.selectOption({
+    label: "Show or hide a named scratchpad window",
+  });
+  const field = page.getByRole("textbox", { name: "Scratchpad name" });
+  await expect(field).toBeFocused();
+  const add = page.getByRole("button", { name: "Add", exact: true });
+  await add.click();
+  await expect(field).toBeFocused();
+  await field.fill("Log;book");
+  await expect(field).toHaveAttribute("aria-invalid", "true");
+  await picker.selectOption("scratchpad toggle");
+  await expect(field).toHaveCount(0);
+  const commands = page.getByLabel("Commands", { exact: true });
+  await expect(commands).toHaveValue("scratchpad toggle");
+  await expect(commands).toBeEditable();
+  await picker.selectOption("named-scratchpad");
+  await field.fill("Build shell");
+  await expect(commands).toHaveValue("scratchpad toggle Build shell");
+  await expect(commands).not.toBeEditable();
+  await page.screenshot({
+    path: "../../target/settings-polish/scratchpad-binding.png",
+    animations: "disabled",
+  });
+  await add.click();
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    {
+      op: "set",
+      path: ["bindings", "alt+ctrl+t"],
+      value: ["scratchpad toggle Build shell"],
+    },
+  ]);
 });
 
 test("Searching the scratchpad summons a hidden window instead of sending focus to it", async ({

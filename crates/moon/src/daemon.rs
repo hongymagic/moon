@@ -53,6 +53,7 @@ struct Daemon {
     world: World,
     prompt_origin: Option<moon_core::ids::MonitorId>,
     owned_dialogs: BTreeSet<WindowId>,
+    named_scratchpads: BTreeMap<WindowId, platform::ScratchpadIdentity>,
     gaming: crate::gaming::Tracker,
     input_changed: Instant,
     journal: Journal,
@@ -496,6 +497,7 @@ fn run_session(
         prompt_origin: foreground
             .filter(|&id| platform::native_prompt(id).is_none())
             .and_then(platform::window_monitor),
+        named_scratchpads: BTreeMap::new(),
         owned_dialogs: record
             .windows
             .values()
@@ -593,12 +595,16 @@ fn run_session(
                     }
                     Intake::Platform(PlatformEvent::Commands {
                         chord,
+                        repeated,
                         commands,
                         received,
                         foreground,
                         desktop_generation,
                     }) => {
-                        if daemon.hooks.desktop().current() != Some(desktop_generation) {
+                        if daemon.hooks.desktop().current() != Some(desktop_generation)
+                            || (repeated
+                                && !workspace_shortcuts::repeats(&daemon.world.config, &commands))
+                        {
                             continue;
                         }
                         let shortcut =
@@ -1121,6 +1127,12 @@ impl Daemon {
     }
     fn commit(&mut self, event: Event, kind: &'static str) -> Result<()> {
         let started = Instant::now();
+        let interactive = matches!(event, Event::Command(_) | Event::WindowAction { .. });
+        let named_toggle =
+            matches!(event, Event::Command(moon_core::command::Command::ScratchpadToggleNamed(_)));
+        if named_toggle {
+            self.check_interactive_action()?;
+        }
         let invalidates_undo = moon_core::desktop::LayoutUndo::invalidates(&event);
         let label = match &event {
             Event::LaunchWorkspace(_) => Some("Recall workspace layout"),
@@ -1129,6 +1141,23 @@ impl Daemon {
             _ => None,
         };
         let transition = world::reduce(&self.world, event).map_err(anyhow::Error::msg)?;
+        // Check both sides of a switch, including a named window reached by
+        // ordinary rotation. A destroy notification may still be in the queue.
+        if interactive && (named_toggle || !self.named_scratchpads.is_empty()) {
+            let before = self.world.shown_scratchpad();
+            let after = transition.world.shown_scratchpad();
+            let leaving = before.filter(|_| before != after);
+            let entering = after.filter(|_| before != after || transition.plan.focus == after);
+            for id in [leaving, entering].into_iter().flatten() {
+                let name = self.world.windows[&id].scratchpad_name.as_deref();
+                if named_toggle || name.is_some() {
+                    self.check_scratchpad_target(id).with_context(|| match name {
+                        Some(name) => format!("Scratchpad “{name}” is unavailable"),
+                        None => "The visible scratchpad window is unavailable".to_string(),
+                    })?;
+                }
+            }
+        }
         let revision = transition.world.revision;
         let result = self.commit_edit(transition, kind, started, label);
         if invalidates_undo && self.world.revision == revision {
@@ -1339,6 +1368,9 @@ impl Daemon {
             self.applied.remove(&id);
         }
         self.world = transition.world;
+        self.named_scratchpads.retain(|id, _| {
+            self.world.windows.get(id).is_some_and(|w| w.scratchpad_name.is_some())
+        });
         if !self.launches.is_empty() {
             self.launches.reconcile(&self.world.pending_launches());
         }
@@ -3012,7 +3044,23 @@ impl Daemon {
                     self.check_desktop_guard(&generation, &revision)?;
                     self.check_interactive_action()?;
                     let id = self.check_target(&target)?;
-                    self.commit(Event::WindowAction { id, action }, "command")?;
+                    use moon_core::command::WindowAction;
+                    let naming = matches!(&action, WindowAction::ScratchpadName { name } if !name.is_empty());
+                    let new_marker = if naming && !self.named_scratchpads.contains_key(&id) {
+                        let marker = platform::ScratchpadIdentity::attach(id)
+                            .context("Windows could not verify this scratchpad window")?;
+                        self.check_target(&target)?;
+                        Some(marker)
+                    } else {
+                        None
+                    };
+                    let result = self.commit(Event::WindowAction { id, action }, "command");
+                    if let Some(marker) = new_marker
+                        && self.world.windows.get(&id).is_some_and(|w| w.scratchpad_name.is_some())
+                    {
+                        self.named_scratchpads.insert(id, marker);
+                    }
+                    result?;
                     Ok(Value::Null)
                 }
                 moon_core::protocol::RequestAction::TileDrop {
@@ -3167,6 +3215,18 @@ impl Daemon {
         }
         Ok(())
     }
+    fn check_scratchpad_target(&self, id: WindowId) -> Result<()> {
+        let window = self.world.windows.get(&id).context("The scratchpad window closed")?;
+        let original =
+            self.journal.windows.get(&id).context("The scratchpad window is no longer managed")?;
+        self.check_target(&moon_core::protocol::WindowTarget {
+            id: id.0.to_string(),
+            process_id: window.info.process_id.to_string(),
+            process_birth: original.process_birth.to_string(),
+        })?;
+        Ok(())
+    }
+
     fn check_target(&self, target: &moon_core::protocol::WindowTarget) -> Result<WindowId> {
         let (id, process, birth) = target.numbers().map_err(anyhow::Error::msg)?;
         let original = self
@@ -3188,6 +3248,11 @@ impl Daemon {
             .map_err(anyhow::Error::msg)?;
         if platform::process_id(id) != process || original.process_id != process {
             bail!("Window identity changed; refresh the overview and try again");
+        }
+        if self.world.windows[&id].scratchpad_name.is_some()
+            && !self.named_scratchpads.get(&id).is_some_and(platform::ScratchpadIdentity::current)
+        {
+            bail!("This scratchpad window is no longer available. Refresh Overview.");
         }
         if self.world.windows[&id].suspended
             || platform::is_minimized(id)

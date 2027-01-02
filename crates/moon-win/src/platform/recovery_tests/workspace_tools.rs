@@ -379,6 +379,35 @@ fn pin_and_scratchpad_follow_workspace_changes_without_stealing_activation() -> 
 }
 
 #[test]
+fn scratchpad_identity_tracks_one_native_window_and_cleans_up_without_changing_peers() -> Result<()>
+{
+    on_private_desktop(|f| {
+        let id = f.ids[0];
+        let original = ScratchpadIdentity::attach(id)?;
+        assert!(original.current());
+        let key = original.key.clone();
+        assert_eq!(process_id(id), process_id(f.peer));
+        assert!(unsafe { GetPropW(hwnd(f.peer), PCWSTR(key.as_ptr())).is_invalid() });
+        drop(original);
+        assert!(unsafe { GetPropW(hwnd(id), PCWSTR(key.as_ptr())).is_invalid() });
+        let stale = ScratchpadIdentity::attach(id)?;
+        // A replacement at the same numerical HWND has no property from its predecessor.
+        unsafe {
+            RemovePropW(hwnd(id), PCWSTR(stale.key.as_ptr()))?;
+        }
+        let replacement = ScratchpadIdentity::attach(id)?;
+        assert!(!stale.current());
+        drop(stale);
+        assert!(replacement.current());
+        let transient = TestWindow::new()?;
+        let closed = ScratchpadIdentity::attach(window_id(transient.0))?;
+        drop(transient);
+        assert!(!closed.current());
+        Ok(())
+    })
+}
+
+#[test]
 fn launch_slots_follow_arrivals_and_release_the_last_reservation_on_timeout() -> Result<()> {
     use crate::surfaces::LaunchPreviews;
     use moon_core::{
