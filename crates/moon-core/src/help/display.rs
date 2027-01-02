@@ -228,6 +228,17 @@ fn describe(command: &Command, after: Option<&World>) -> String {
             Some(_) => "Hid scratchpad",
         }
         .into(),
+        ScratchpadNamed(target) => match after {
+            None => format!("Toggle scratchpad {target}"),
+            Some(w)
+                if w.windows.values().any(|w| {
+                    w.scratch_name.as_ref() == Some(target) && w.scratchpad.is_some_and(|s| s.shown)
+                }) =>
+            {
+                format!("Showed {target}")
+            }
+            Some(_) => format!("Hid {target}"),
+        },
         ScratchpadRelease => verb("Release window", "Released from scratchpad").into(),
         Workspace(ws) => format!("{} {}", verb("Switch to", "Switched to workspace"), name(ws)),
         MoveToWorkspace { workspace, follow } => {

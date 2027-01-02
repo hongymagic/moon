@@ -360,6 +360,9 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
             [action] if action == "scratchpad-stash" => WindowAction::ScratchpadStash,
             [action] if action == "scratchpad-show" => WindowAction::ScratchpadShow,
             [action] if action == "scratchpad-hide" => WindowAction::ScratchpadHide,
+            [action, name] if action == "scratchpad-name" => {
+                WindowAction::ScratchpadName { name: name.clone() }
+            }
             [action] if action == "scratchpad-release" => WindowAction::ScratchpadRelease,
             [action, names @ ..] if action == "move-to-workspace" && !names.is_empty() => {
                 let follow = names.last().is_some_and(|name| name == "--follow");
@@ -398,7 +401,8 @@ moon window ID group-with OTHER_ID|ungroup\n\
 moon tab next|previous       Select another window in this tile\n\
 moon window ID pin|unpin|scratchpad-stash|scratchpad-show|scratchpad-hide|scratchpad-release\n\
 moon pin|unpin|toggle-pin     Keep a float visible across workspaces on its monitor\n\
-moon scratchpad stash|show|hide|release|toggle\n\
+moon window ID scratchpad-name NAME\n\
+moon scratchpad stash|show|hide|release|toggle [NAME]\n\
 moon query [world|stats|windows|monitors|transactions|config|restart-config|shortcuts|overview|desktop|undo]\n\
 moon subscribe               Stream committed state changes\n\
 moon config default|show|validate|schema|reference|migrate|path\n\
@@ -541,6 +545,14 @@ mod tests {
             assert_eq!(request["action"], serde_json::json!({"type":action}));
             moon_core::protocol::Request::parse(&request.to_string()).unwrap();
         }
+        let rename =
+            window_request(&["42", "scratchpad-name", "terminal"].map(str::to_owned), &catalog)
+                .unwrap();
+        assert_eq!(
+            rename["action"],
+            serde_json::json!({"type":"scratchpad-name","name":"terminal"})
+        );
+        assert!(window_request(&["42", "scratchpad-name"].map(str::to_owned), &catalog).is_err());
         assert!(window_request(&["43", "focus"].map(str::to_owned), &catalog).is_err());
         assert!(window_request(&["42", "exec", "example"].map(str::to_owned), &catalog).is_err());
     }

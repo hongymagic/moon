@@ -96,6 +96,8 @@ pub struct WindowStatus {
     pub pinned: bool,
     pub scratchpad: bool,
     pub scratchpad_shown: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scratch_name: Option<String>,
     pub focused: bool,
     pub visible: bool,
     pub floating: bool,
@@ -314,6 +316,7 @@ pub fn catalog(
                 pinned: window.pinned,
                 scratchpad: window.scratchpad.is_some(),
                 scratchpad_shown: window.scratchpad.is_some_and(|s| s.shown),
+                scratch_name: window.scratch_name.clone(),
                 focused: world.focused == Some(id),
                 visible: placement.is_some_and(|p| p.visible) && !session_suspended,
                 floating: window.floating,
@@ -707,6 +710,9 @@ impl LayoutUndo {
             window.floating = saved.floating;
             window.pinned = saved.pinned;
             window.scratchpad = saved.scratchpad;
+            if window.scratchpad.is_none() {
+                window.scratch_name = None;
+            }
             window.explicit_floating = saved.explicit_floating;
             // Undo requests a native move. A dialog's current HWND can still
             // be at the position being undone until that request is acknowledged.
@@ -770,6 +776,26 @@ mod tests {
     }
     fn births(world: &World) -> BTreeMap<WindowId, u64> {
         world.windows.keys().map(|&id| (id, 134391580679147114 + id.0)).collect()
+    }
+
+    #[test]
+    fn scratchpad_name_is_exposed_only_while_stashed_and_undo_does_not_restore_names() {
+        let original = fixture();
+        let stashed = action(&original, 2, WindowAction::ScratchpadStash).world;
+        let named = action(&stashed, 2, WindowAction::ScratchpadName { name: "term".into() }).world;
+        let desktop = catalog(
+            &named,
+            &births(&named),
+            "1:1".into(),
+            false,
+            LayoutUndo::default().status(&named, false),
+        );
+        assert_eq!(desktop.windows[1].state.scratch_name.as_deref(), Some("term"));
+        let mut history = LayoutUndo::default();
+        assert!(history.record(&original, &stashed, "Stash window"));
+        let undone = history.transition(&named).unwrap().world;
+        assert!(undone.windows[&WindowId(2)].scratch_name.is_none());
+        assert!(undone.named_scratchpad("term").is_err());
     }
 
     #[test]

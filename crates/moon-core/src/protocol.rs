@@ -185,6 +185,7 @@ impl Request {
                     | "return-borrowed" | "float" | "tile" | "pin" | "unpin" | "scratchpad-stash"
                     | "scratchpad-show" | "scratchpad-hide" | "scratchpad-release",
                 ) => &["type"],
+                Some("scratchpad-name") => &["type", "name"],
                 Some("move-to-workspace") => &["type", "workspace", "follow"],
                 _ => {
                     return Err("Unknown window action".into());
@@ -217,6 +218,11 @@ impl Request {
             RequestAction::Window { generation, revision, target, action } => {
                 validate_guard(generation, revision)?;
                 target.numbers()?;
+                if let crate::command::WindowAction::ScratchpadName { name } = action
+                    && !name.is_empty()
+                {
+                    crate::command::scratch_name(name)?;
+                }
                 if let crate::command::WindowAction::MoveToWorkspace { workspace, .. } = action
                     && (workspace.trim().is_empty() || workspace.len() > 4096)
                 {

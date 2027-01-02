@@ -59,6 +59,7 @@ impl World {
         let window = self.windows.get_mut(&id).unwrap();
         window.pinned = false;
         window.scratchpad = None;
+        window.scratch_name = None;
         true
     }
 
@@ -98,6 +99,37 @@ impl World {
     fn dismiss(&mut self, id: WindowId) {
         self.windows.get_mut(&id).unwrap().scratchpad.as_mut().unwrap().shown = false;
         self.clear_scratchpad_focus(id);
+    }
+
+    pub(super) fn name_scratchpad(&mut self, id: WindowId, input: &str) -> Result<(), String> {
+        self.check_scratchpad(id)?;
+        let name =
+            if input.is_empty() {
+                None
+            } else {
+                let key = crate::command::scratch_name(input)?;
+                if self.windows.iter().any(|(&other, window)| {
+                    other != id && window.scratch_name.as_ref() == Some(&key)
+                }) {
+                    return Err(format!("Scratchpad name {key} is already in use"));
+                }
+                Some(key)
+            };
+        self.windows.get_mut(&id).unwrap().scratch_name = name;
+        Ok(())
+    }
+
+    pub fn named_scratchpad(&self, name: &str) -> Result<WindowId, String> {
+        let key = crate::command::scratch_name(name)?;
+        self.windows
+            .iter()
+            .find_map(|(&id, window)| {
+                (window.scratch_name.as_ref() == Some(&key)
+                    && window.scratchpad.is_some()
+                    && self.can_stash(id))
+                .then_some(id)
+            })
+            .ok_or_else(|| format!("Scratchpad name {key} is unavailable"))
     }
 
     fn check_scratchpad(&self, id: WindowId) -> Result<(), String> {
@@ -162,7 +194,9 @@ impl World {
                 return Err("End game mode before releasing a scratchpad window here".into());
             }
             self.place_overlay(id, self.current_workspace());
-            self.windows.get_mut(&id).unwrap().scratchpad = None;
+            let window = self.windows.get_mut(&id).unwrap();
+            window.scratchpad = None;
+            window.scratch_name = None;
             self.choose_floating(id, false);
         }
         Ok(())

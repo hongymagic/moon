@@ -4841,6 +4841,91 @@ test("bundled icon bytes preload on General before opening the first picker", as
   );
 });
 
+test("Name a hidden scratchpad window and bind it without disturbing another name", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const item = host.desktop.windows[0]!;
+  for (const [index, name] of ["term", "web"].entries()) {
+    Object.assign(host.desktop.windows[index]!.state, {
+      scratchpad: true,
+      scratch_name: name,
+      floating: true,
+      visible: false,
+      can_pin: false,
+      can_stash: true,
+      can_drop: false,
+    });
+  }
+  await navigate(page, "Overview");
+  const options = page.getByRole("button", {
+    name: "Options for Project notes",
+  });
+  await options.click();
+  const name = page.getByLabel("Scratchpad name", { exact: true });
+  await expect(name).toHaveValue("term");
+  await name.fill("WEB");
+  await expect(page.getByText(/That name is in use/)).toBeVisible();
+  await name.press("Enter");
+  await name.fill("bad name");
+  const set = page.getByRole("button", { name: "Set name" });
+  await expect(set).toBeDisabled();
+  await name.fill("");
+  await expect(page.getByRole("button", { name: "Clear name" })).toBeEnabled();
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+  await name.fill("Console");
+  await expect(set).toBeEnabled();
+  expect((await set.boundingBox())!.height).toBeGreaterThanOrEqual(24);
+  await page.screenshot({
+    path: "../../target/settings-polish/scratch-name.png",
+    animations: "disabled",
+  });
+  Object.assign(item.state, { scratch_name: "console" });
+  await name.press("Enter");
+  await expect(options).toBeFocused();
+  expect(
+    host.calls.filter((c) => c.method === "window-action").map((c) => c.params),
+  ).toEqual([
+    {
+      generation: host.desktop.generation,
+      revision: host.desktop.revision,
+      target: {
+        id: item.id,
+        process_id: item.process_id,
+        process_birth: item.process_birth,
+      },
+      action: { type: "scratchpad-name", name: "console" },
+    },
+  ]);
+  await page
+    .getByRole("searchbox", { name: "Find an app or window" })
+    .fill("console");
+  await expect(options).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Options for Research browser" }),
+  ).toHaveCount(0);
+  await navigate(page, "Shortcuts");
+  await page.getByRole("button", { name: "Add shortcut" }).click();
+  await page
+    .getByLabel("Shortcut action")
+    .selectOption("scratchpad toggle console");
+  await expect(page.getByLabel("Commands", { exact: true })).toHaveValue(
+    "scratchpad toggle console",
+  );
+  await page.getByLabel("Key chord", { exact: true }).fill("alt+ctrl+x");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]!.params.edits).toEqual([
+    {
+      op: "set",
+      path: ["bindings", "alt+ctrl+x"],
+      value: ["scratchpad toggle console"],
+    },
+  ]);
+});
 test("Jump labels select identical titles in visual order and preserve guarded identities", async ({
   page,
 }) => {

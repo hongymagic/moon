@@ -619,6 +619,7 @@ impl Config {
                     | Command::ScratchpadShow
                     | Command::ScratchpadHide
                     | Command::ScratchpadToggle
+                    | Command::ScratchpadNamed(_)
                     | Command::ScratchpadRelease
                         if window_rule =>
                     {

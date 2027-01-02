@@ -1467,6 +1467,7 @@ type DesktopWindow = {
     pinned?: boolean;
     scratchpad?: boolean;
     scratchpad_shown?: boolean;
+    scratch_name?: string;
     can_pin?: boolean;
     can_stash?: boolean;
     can_borrow?: boolean;
@@ -1538,6 +1539,7 @@ type WindowTool =
 type WindowAction =
   | { type: "group-tabs"; target: DesktopWindow }
   | TileDrop
+  | { type: "scratchpad-name"; name: string }
   | { type: "focus" | "float" | "tile" | WindowTool }
   | { type: "move-to-workspace"; workspace: string; follow: boolean };
 const windowTarget = (window: DesktopWindow) => ({
@@ -1577,9 +1579,13 @@ function describeWindow({ state }: DesktopWindow): string {
   if (state.tab) return state.tab.selected ? "Selected tab" : "Tab";
   if (state.pinned) return "Pinned";
   if (state.scratchpad)
-    return state.scratchpad_shown
-      ? "Scratchpad · Shown"
-      : "Scratchpad · Hidden";
+    return [
+      "Scratchpad",
+      state.scratch_name,
+      state.scratchpad_shown ? "Shown" : "Hidden",
+    ]
+      .filter(Boolean)
+      .join(" · ");
   return state.floating ? "Floating" : "Tiled";
 }
 type DropFrames = {
@@ -2171,6 +2177,10 @@ function describeWindowAction(
       return `Showing ${window.process} from the scratchpad.`;
     case "scratchpad-hide":
       return `Hid ${window.process} in the scratchpad.`;
+    case "scratchpad-name":
+      return action.name
+        ? `Named this scratchpad window ${action.name}.`
+        : "Removed scratchpad name.";
     case "scratchpad-release":
       return `Tiled ${window.process} on the active workspace.`;
   }
@@ -3273,6 +3283,60 @@ function windowDetails(window: DesktopWindow): void {
         !!can_pin,
       );
     else if (scratchpad) {
+      const name = el("input", "search");
+      name.value = window.state.scratch_name ?? "";
+      name.placeholder = "e.g. terminal";
+      name.setAttribute("aria-label", "Scratchpad name");
+      name.autocomplete = "off";
+      const hint = el("p", "note");
+      hint.id = "scratch-name-help";
+      name.setAttribute("aria-describedby", hint.id);
+      const saveName = button("Set name", () => {
+        const value = asciiFold(name.value);
+        if (saveName.disabled) return;
+        close();
+        return actOnWindow(snapshot, window, {
+          type: "scratchpad-name",
+          name: value,
+        });
+      });
+      const validateName = () => {
+        const value = asciiFold(name.value);
+        const duplicate = snapshot.windows.some(
+          (w) =>
+            w.id !== window.id &&
+            w.state.scratch_name === value &&
+            value !== "",
+        );
+        const invalid = !!value && !/^[a-z0-9_-]{1,32}$/.test(value);
+        name.setAttribute("aria-invalid", String(duplicate || invalid));
+        saveName.textContent = value ? "Set name" : "Clear name";
+        saveName.disabled =
+          move.disabled ||
+          !can_stash ||
+          duplicate ||
+          invalid ||
+          value === (window.state.scratch_name ?? "");
+        hint.textContent = duplicate
+          ? "That name is in use. Choose another."
+          : invalid
+            ? "Use 1 to 32 letters A–Z, digits, dashes or underscores."
+            : value
+              ? `For this session, bind “scratchpad toggle ${value}” in Shortcuts. Clear the field to remove the name.`
+              : "Give this window a unique name for this session. The shortcut can stay saved after Moon exits.";
+      };
+      name.addEventListener("input", validateName);
+      name.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.isComposing) {
+          event.preventDefault();
+          saveName.click();
+        }
+      });
+      name.disabled = move.disabled || !can_stash;
+      validateName();
+      const field = el("label", "", "Scratchpad name");
+      field.append(name);
+      dialog.append(field, hint, saveName);
       if (scratchpad_shown)
         addTool(
           "Hide window",
@@ -5558,7 +5622,7 @@ function renderShortcuts(): void {
     el(
       "div",
       "notice",
-      "Use a key chord such as alt+shift+h. Add one command per line. Clearing all commands disables that shortcut. General → Gaming controls whether to release the emergency shortcut during play.",
+      "Use a key chord such as alt+shift+h. Add one command per line. For a named scratchpad, use scratchpad toggle NAME. Clearing all commands disables that shortcut. General → Gaming controls whether to release the emergency shortcut during play.",
     ),
   );
   const toolbar = el("div", "toolbar");
@@ -5577,6 +5641,16 @@ function renderShortcuts(): void {
         ["focus up", "Focus the window above"],
         ["focus down", "Focus the window below"],
         ...layoutActions,
+        ...(desktop?.windows ?? []).flatMap((w) =>
+          w.state.scratch_name
+            ? [
+                [
+                  `scratchpad toggle ${w.state.scratch_name}`,
+                  `Toggle scratchpad · ${w.state.scratch_name}`,
+                ] as const,
+              ]
+            : [],
+        ),
         ["", "Custom commands"],
       ] as const;
       const commands = simple(

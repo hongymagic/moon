@@ -264,6 +264,42 @@ function Test-WorkspaceTools {
         throw 'The scratchpad window did not return to hidden state.'
     }
     Record-Pass 'pinned and scratchpad windows follow their expected visibility on both pages'
+
+    $null = Invoke-Moon window $b scratchpad-name terminal
+    $null = Invoke-Moon window $c scratchpad-stash
+    Wait-WorkspaceLayout
+    $null = Invoke-Moon window $c scratchpad-name browser
+    try {
+        $null = Invoke-Moon window $c scratchpad-name TERMINAL
+        throw 'A duplicate scratchpad name was accepted.'
+    } catch {
+        if ($_.Exception.Message -notmatch 'already in use') { throw }
+    }
+    foreach ($name in @('browser','terminal')) {
+        $expected = if ($name -eq 'terminal') { $b } else { $c }
+        $null = Invoke-Moon scratchpad toggle $name
+        Wait-WorkspaceLayout
+        $shown = @((Invoke-Moon query desktop).windows | Where-Object { $_.state.scratchpad -and $_.state.visible })
+        if ($shown.Count -ne 1 -or [long]$shown[0].id -ne $expected -or $shown[0].state.scratch_name -ne $name) {
+            throw "Named toggle '$name' did not show exactly the requested helper."
+        }
+    }
+    $null = Invoke-Moon scratchpad toggle terminal
+    Wait-WorkspaceLayout
+    if (@((Invoke-Moon query desktop).windows | Where-Object { $_.state.scratchpad -and $_.state.visible }).Count) {
+        throw 'Repeating a named toggle left a scratchpad window visible.'
+    }
+    $null = Invoke-Moon window $b scratchpad-release
+    Wait-WorkspaceLayout
+    try {
+        $null = Invoke-Moon scratchpad toggle terminal
+        throw 'A released name still controlled a window.'
+    } catch {
+        if ($_.Exception.Message -notmatch 'unavailable') { throw }
+    }
+    Record-Pass 'scratchpad names select a single helper and reject duplicate and released names'
+    $null = Invoke-Moon window $c scratchpad-release
+    Wait-WorkspaceLayout
     $null = Invoke-Moon window $d group-with $c
     Wait-WorkspaceLayout
     if (([MoonIntegrationNative]::Frame($c)).Left -gt -30000) { throw 'Expected a parked tab at shutdown.' }
