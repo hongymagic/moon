@@ -1,4 +1,4 @@
-export {};
+import { jumpButton, type JumpTarget } from "./jump";
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Obj = { [key: string]: Json };
 type Path = (string | number)[];
@@ -1839,6 +1839,7 @@ async function updatePreviews(): Promise<void> {
     confirmationOpen ||
     document.hidden ||
     dragWindow ||
+    content.querySelector('.window-jump[aria-pressed="true"]') ||
     !desktop ||
     !desktopPanel?.isConnected
   ) {
@@ -1904,6 +1905,9 @@ async function updatePreviews(): Promise<void> {
 }
 async function refreshDesktop(): Promise<void> {
   if (desktopLoading) return;
+  const restoreJump = document.activeElement?.matches(
+    ".desktop-search .window-jump",
+  );
   desktopLoading = true;
   paintDesktop();
   try {
@@ -1921,6 +1925,17 @@ async function refreshDesktop(): Promise<void> {
   } finally {
     desktopLoading = false;
     paintDesktop();
+    document
+      .querySelector("dialog .tile-editor")
+      ?.dispatchEvent(new Event("desktop-refreshed"));
+    // A refresh cancels a partial label. Keep keyboard focus on the new
+    // trigger unless the user has already moved to another control.
+    if (restoreJump && document.activeElement === document.body)
+      (
+        document.querySelector<HTMLButtonElement>(
+          ".desktop-search .window-jump:enabled, .desktop-panel .start-moon",
+        ) ?? document.querySelector<HTMLInputElement>("#window-search")
+      )?.focus();
   }
   if (!desktopError) await syncRuntime(!!desktop);
 }
@@ -2041,7 +2056,7 @@ async function actOnWindow(
     desktopBusy = false;
     if (!dismissed) {
       await refreshDesktop();
-      if (succeeded && action.type !== "focus") focusDesktopWindow(window.id);
+      if (succeeded && action.type !== "focus") focusAfterRefresh(window);
     }
   }
 }
@@ -2053,6 +2068,35 @@ function focusDesktopWindow(id: string): void {
     row?.querySelector<HTMLButtonElement>(".window-options") ??
     document.querySelector<HTMLInputElement>("#window-search")
   )?.focus();
+}
+function sameWindow(a: DesktopWindow, b: DesktopWindow): boolean {
+  return (
+    a.id === b.id &&
+    a.process_id === b.process_id &&
+    a.process_birth === b.process_birth
+  );
+}
+function focusAfterRefresh(
+  target: DesktopWindow,
+  previous?: HTMLElement | null,
+): void {
+  if (desktop === null) {
+    desktopPanel?.querySelector<HTMLButtonElement>(".start-moon")?.focus();
+    return;
+  }
+  if (!desktop?.windows.some((item) => sameWindow(item, target))) {
+    document.querySelector<HTMLInputElement>("#window-search")?.focus();
+    return;
+  }
+  if (previous?.matches(".window-preview")) {
+    const tile = Array.from(
+      desktopPanel?.querySelectorAll<HTMLButtonElement>(
+        "button.window-preview:enabled",
+      ) ?? [],
+    ).find((node) => node.dataset.windowId === target.id);
+    if (tile) return tile.focus();
+  }
+  focusDesktopWindow(target.id);
 }
 async function undoLayout(): Promise<void> {
   if (
@@ -2122,6 +2166,7 @@ function paintDesktop(): void {
   clearPreviews();
   desktopPanel.replaceChildren();
   const searchToolbar = content.querySelector<HTMLElement>(".desktop-search");
+  searchToolbar?.querySelector(".window-jump")?.remove();
   if (searchToolbar) searchToolbar.hidden = desktop === null;
   if (desktop === null) {
     desktopPanel.append(
@@ -2225,6 +2270,7 @@ function paintDesktop(): void {
         "No windows match. Try an app name, window title, or workspace.",
       ),
     );
+  const jumpTargets: JumpTarget[] = [];
   const grid = el("div", "workspace-grid");
   const disabled =
     desktopBusy ||
@@ -2265,6 +2311,7 @@ function paintDesktop(): void {
       ),
     );
     card.append(heading);
+    const slots = new Map<string, HTMLElement>();
     const previews = members.filter((item) => !hiddenScratchpad(item));
     if (previews.length) {
       const canvas = el("div", "workspace-canvas");
@@ -2280,6 +2327,7 @@ function paintDesktop(): void {
             ? el("button", "window-preview")
             : el("div", "window-preview");
         slot.dataset.windowId = window.id;
+        slots.set(window.id, slot);
         if (slot instanceof HTMLButtonElement) {
           slot.setAttribute(
             "aria-label",
@@ -2328,6 +2376,12 @@ function paintDesktop(): void {
         ),
       );
       activate.append(copy);
+      if (!activate.disabled && !hidden)
+        jumpTargets.push({
+          row: activate,
+          tile: slots.get(window.id),
+          choose: () => activate.click(),
+        });
       const details = button(
         "Options",
         () => windowDetails(window),
@@ -2350,7 +2404,14 @@ function paintDesktop(): void {
     card.append(list);
     grid.append(card);
   }
-  desktopPanel.append(grid);
+  const jumpHint = el("p", "note jump-hint");
+  searchToolbar?.querySelector("#window-search")?.after(
+    jumpButton(jumpTargets, jumpHint, (jumping) => {
+      if (jumping) clearPreviews();
+      else schedulePreviews();
+    }),
+  );
+  desktopPanel.append(jumpHint, grid);
   schedulePreviews();
 }
 function renderDesktop(): void {
@@ -2416,6 +2477,9 @@ function editorDialog(
   clearPreviews();
   confirmationOpen = true;
   const previous = document.activeElement as HTMLElement | null;
+  const rowId =
+    previous?.closest<HTMLElement>("[data-window-id]")?.dataset.windowId;
+  const origin = rowId && desktop?.windows.find((item) => item.id === rowId);
   const dialog = el("dialog", "editor-dialog");
   const heading = el("h2", "", title);
   heading.id = "editor-title";
@@ -2426,6 +2490,7 @@ function editorDialog(
     dialog.remove();
     confirmationOpen = false;
     if (previous?.isConnected) previous.focus();
+    else if (origin) focusAfterRefresh(origin, previous);
     schedulePreviews();
   };
   dialog.append(heading);
@@ -2577,31 +2642,85 @@ function tileEditor(
           : `Place ${source.title || source.process} ${dropZones.find(([id]) => id === zone)![1].toLowerCase()} ${target.title || target.process} on workspace ${target.workspace}.`);
     });
   };
+  const destination = selectControl(
+    "Destination tile",
+    drop.target.id,
+    targets.map((item) => [
+      item.id,
+      `${item.workspace} · ${item.title || item.process}`,
+    ]),
+    (id) => {
+      drop = { ...drop, target: targets.find((item) => item.id === id)! };
+      preview();
+    },
+  );
   fields.append(
     selectControl("Placement", drop.zone, dropZones, (zone) => {
       drop = { ...drop, zone: zone as DropZone };
       preview();
     }),
-    selectControl(
-      "Destination tile",
-      drop.target.id,
-      targets.map((item) => [
-        item.id,
-        `${item.workspace} · ${item.title || item.process}`,
-      ]),
-      (id) => {
-        drop = { ...drop, target: targets.find((item) => item.id === id)! };
-        preview();
-      },
-    ),
+    destination,
   );
+  const destinations = el("div", "jump-destinations");
+  destinations.hidden = true;
+  const picker = destination.querySelector("select")!;
+  const jumpHint = el("p", "note jump-hint");
+  const choices: JumpTarget[] = [];
+  for (const { name, bounds } of snapshot.workspaces) {
+    const members = targets.filter((item) => item.workspace === name);
+    if (!members.length) continue;
+    const map = el("div", "workspace-canvas");
+    map.setAttribute("aria-hidden", "true");
+    map.style.aspectRatio = `${Math.max(1, bounds.width)} / ${Math.max(1, bounds.height)}`;
+    const list = el("ul");
+    for (const item of members) {
+      const tile = el("div", "window-preview");
+      positionTile(tile, item.rect, bounds);
+      map.append(tile);
+      const row = el("li", "", item.title || item.process);
+      list.append(row);
+      choices.push({
+        tile,
+        row,
+        choose: () => {
+          picker.value = item.id;
+          picker.dispatchEvent(new Event("change"));
+          picker.focus();
+        },
+      });
+    }
+    destinations.append(el("h3", "", "Workspace " + name), map, list);
+  }
+  const jump = jumpButton(choices, jumpHint, (active) => {
+    destinations.hidden = !active;
+    canvas.hidden = active;
+  });
+  jump.setAttribute("aria-label", "Jump to destination");
   editor.append(
     el("summary", "", "Swap or split tiles"),
     fields,
+    jump,
+    jumpHint,
+    destinations,
     canvas,
     status,
     apply,
   );
+  editor.addEventListener("desktop-refreshed", () => {
+    if (
+      !editor.open ||
+      (!desktopError &&
+        desktop?.generation === snapshot.generation &&
+        desktop.revision === snapshot.revision &&
+        desktop.windows.some((item) => sameWindow(item, source)) &&
+        desktop.windows.some((item) => sameWindow(item, drop.target)) &&
+        !desktop.session_suspended &&
+        !desktop.paused)
+    )
+      return;
+    close();
+    toast("The desktop changed. Choose a destination again.");
+  });
   editor.addEventListener("toggle", preview);
   return editor;
 }

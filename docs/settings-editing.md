@@ -141,6 +141,20 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
+### Jump by label
+
+In **Overview**, type to filter the windows or leave the search blank. Press
+**Tab** from the search box, then **Enter** on **Jump**. Type the label on a
+tile or its matching row to focus that window. With more than 26 targets,
+all labels use two letters. **Backspace** clears the first letter. **Escape**
+cancels without clearing the search. Letter shortcuts work only while Jump
+has focus. During Jump, labels take the place of live thumbnails.
+
+In **Options → Swap or split tiles**, **Jump to destination** lists the
+available tiles by workspace. Typing a label updates the preview. Choose
+**Apply layout** to commit it. If the desktop changes, refresh Overview and
+choose again.
+
 ### Swap and split
 
 Drag a tile or its row handle over another tile. Drop in the center to exchange
