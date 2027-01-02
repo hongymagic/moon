@@ -308,6 +308,7 @@ fn tile_drop_outline_is_hollow_and_leaves_real_windows_in_place_until_commit() -
                 assert!(swap.is_none());
             }
             assert_eq!(unsafe { GetActiveWindow() }, active);
+            assert_eq!(window_rect(f.peer)?, f.peer_frame);
             preview.hide();
             if let Some((fill, back)) = swap {
                 assert!(!is_window(window_id(fill)) && !is_window(window_id(back)));
@@ -552,18 +553,28 @@ fn remembered_split_reopens_on_a_fresh_handle_beside_the_same_neighbor() -> Resu
 
 #[test]
 fn both_swap_previews_survive_a_loan_and_a_history_round_trip() -> Result<()> {
-    use moon_core::{command::WindowAction, desktop::HistoryStep, world::DropZone};
+    use moon_core::{
+        command::{Command, WindowAction},
+        desktop::HistoryStep,
+        geometry::Axis,
+        world::DropZone,
+    };
 
     on_private_desktop(|f| {
         let [a, b, c] = f.ids;
         for id in f.ids {
             f.add(id)?;
         }
-        f.command("move-to-workspace 2")?;
+        f.event(Event::WindowAction {
+            id: c,
+            action: WindowAction::MoveToWorkspace { workspace: "2".into(), follow: false },
+        })?;
         f.event(Event::WindowFocused(a))?;
-        f.command("resize width +10%")?;
+        f.event(Event::Command(Command::Resize { axis: Axis::Horizontal, delta: 0.1 }))?;
         let original = (window_rect(a)?, window_rect(b)?);
-        assert!(original.0.width > original.1.width);
+        let usable = f64::from(original.0.width + original.1.width);
+        assert!(original.0.width.abs_diff((usable * 0.6).round() as i32) <= 1);
+        assert!(!visible_on_screen(c, &f.world.monitors));
         let before = f.world.clone();
         let swap = Event::TileDrop { id: a, target: b, zone: DropZone::Center };
         let preview = reduce(&before, swap.clone())
