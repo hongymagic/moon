@@ -57,7 +57,7 @@ impl Daemon {
         destination: &WindowTarget,
         zone: DropZone,
         preview: bool,
-    ) -> Result<Rect> {
+    ) -> Result<(Rect, Option<Rect>)> {
         self.check_interactive_action()?;
         if self.handoff_pending() || self.handoff_retry || self.drag.source().is_some() {
             bail!("Wait for the current move to finish and try again");
@@ -67,13 +67,8 @@ impl Daemon {
         let started = Instant::now();
         let mut transition = world::reduce(&self.world, Event::TileDrop { id, target, zone })
             .map_err(anyhow::Error::msg)?;
-        let rect = transition
-            .plan
-            .placements
-            .iter()
-            .find(|p| p.id == id)
-            .context("Tile is no longer available")?
-            .rect;
+        let frames =
+            transition.plan.drop_frames(id, target, zone).context("Tile is no longer available")?;
         if !preview {
             self.check_interactive_action()?;
             let label = if zone == DropZone::Center { "Swap tiles" } else { "Split tile" };
@@ -83,7 +78,7 @@ impl Daemon {
             self.applied.remove(&id);
             self.commit_edit(transition, "tile-drop", started, Some(label))?;
         }
-        Ok(rect)
+        Ok(frames)
     }
 
     /// Return true only when this event belongs to a managed pointer gesture.
@@ -144,9 +139,10 @@ impl Daemon {
                     if let Some((target, zone)) = next
                         && let Ok(transition) =
                             world::reduce(&self.world, Event::TileDrop { id, target, zone })
-                        && let Some(p) = transition.plan.placements.iter().find(|p| p.id == id)
+                        && let Some((incoming, returned)) =
+                            transition.plan.drop_frames(id, target, zone)
                     {
-                        if let Err(error) = self.drag.preview.show(p.rect) {
+                        if let Err(error) = self.drag.preview.show(incoming, returned) {
                             self.drag.cancel();
                             return Err(error.into());
                         }

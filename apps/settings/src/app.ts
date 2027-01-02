@@ -1520,7 +1520,10 @@ function dropTile(
   action: TileDrop,
   preview: boolean,
 ) {
-  return request<{ rect: DesktopWindow["rect"] }>("tile-drop", {
+  return request<{
+    rect: DesktopWindow["rect"];
+    return_rect?: DesktopWindow["rect"];
+  }>("tile-drop", {
     generation: snapshot.generation,
     revision: snapshot.revision,
     source: windowTarget(source),
@@ -1563,20 +1566,45 @@ function previewTile(
   source: DesktopWindow,
   action: TileDrop,
   canvas: HTMLElement,
+  sourceCanvas: HTMLElement,
   ready: (error?: string) => void,
-): HTMLElement {
+): Pick<HTMLElement, "remove"> {
   const outline = el("div", "tile-landing");
   outline.setAttribute("aria-hidden", "true");
   outline.hidden = true;
   canvas.append(outline);
+  const returned =
+    action.zone === "center" ? el("div", "tile-return") : undefined;
+  if (returned) {
+    returned.setAttribute("aria-hidden", "true");
+    returned.hidden = true;
+    sourceCanvas.append(returned);
+  }
   const bounds = snapshot.workspaces.find(
     (w) => w.name === action.target.workspace,
   )!.bounds;
   nextPreview = async () => {
     if (!outline.isConnected) return;
     try {
-      const { rect } = await dropTile(snapshot, source, action, true);
+      const { rect, return_rect } = await dropTile(
+        snapshot,
+        source,
+        action,
+        true,
+      );
       if (!outline.isConnected) return;
+      if (returned) {
+        if (!return_rect)
+          throw new Error(
+            "Refresh Overview after updating Moon to preview both tiles.",
+          );
+        const sourceBounds = snapshot.workspaces.find(
+          (w) => w.name === source.workspace,
+        )!.bounds;
+        positionTile(returned, return_rect, sourceBounds);
+        returned.hidden = false;
+        outline.classList.add("tile-swap");
+      }
       positionTile(outline, rect, bounds);
       outline.hidden = false;
       ready();
@@ -1586,7 +1614,12 @@ function previewTile(
     }
   };
   void flushTilePreviews();
-  return outline;
+  return {
+    remove() {
+      outline.remove();
+      returned?.remove();
+    },
+  };
 }
 function tileAtPointer(
   drag: WindowDrag,
@@ -1624,7 +1657,7 @@ type WindowDrag = {
   workspace?: string;
   ghost?: HTMLElement;
   drop?: TileDrop;
-  outline?: HTMLElement;
+  outline?: ReturnType<typeof previewTile>;
   previewError?: string;
 };
 let dragWindow: WindowDrag | undefined;
@@ -1686,6 +1719,9 @@ function updateWindowDrag(): void {
         drag.window,
         drop,
         slot.parentElement!,
+        drag.handle
+          .closest(".workspace-card")!
+          .querySelector<HTMLElement>(".workspace-canvas")!,
         (error) => {
           drag.previewError = error;
         },
@@ -2535,8 +2571,46 @@ function tileEditor(
   if (!targets.length) return;
   const editor = el("details", "tile-editor");
   const fields = el("div", "fields");
-  const canvas = el("div", "workspace-canvas");
-  canvas.setAttribute("aria-hidden", "true");
+  const canvases = el("div", "tile-previews");
+  canvases.setAttribute("aria-hidden", "true");
+  const label = (w: DesktopWindow) => {
+    const title = w.title || w.process;
+    const peers = snapshot.windows.filter(
+      (other) => (other.title || other.process) === title,
+    );
+    return peers.length > 1
+      ? `${title} (window ${peers.indexOf(w) + 1})`
+      : title;
+  };
+  function draw(workspace: string) {
+    const pane = el("div", "tile-pane");
+    const canvas = el("div", "workspace-canvas");
+    const bounds = snapshot.workspaces.find(
+      (w) => w.name === workspace,
+    )!.bounds;
+    canvas.style.aspectRatio = `${Math.max(1, bounds.width)} / ${Math.max(1, bounds.height)}`;
+    for (const item of snapshot.windows) {
+      if (item.workspace !== workspace || !canDrop(item)) continue;
+      const slot = el("div", "window-preview");
+      positionTile(slot, item.rect, bounds);
+      const occupant =
+        drop.zone !== "center"
+          ? item
+          : item === drop.target
+            ? source
+            : item === source
+              ? drop.target
+              : item;
+      slot.append(
+        appIcon(occupant),
+        el("span", "preview-app", occupant.process),
+      );
+      canvas.append(slot);
+    }
+    pane.append(el("div", "note", `Workspace ${workspace}`), canvas);
+    canvases.append(pane);
+    return canvas;
+  }
   const status = el("p", "note");
   status.setAttribute("role", "status");
   let drop: TileDrop = {
@@ -2551,28 +2625,22 @@ function tileEditor(
   });
   apply.disabled = true;
   const preview = () => {
-    canvas.replaceChildren();
+    canvases.replaceChildren();
     apply.disabled = true;
     if (!editor.open) return;
     const { target, zone } = drop;
-    const bounds = snapshot.workspaces.find(
-      (w) => w.name === target.workspace,
-    )!.bounds;
-    canvas.style.aspectRatio = `${Math.max(1, bounds.width)} / ${Math.max(1, bounds.height)}`;
-    for (const item of snapshot.windows) {
-      if (item.workspace !== target.workspace || !canDrop(item)) continue;
-      const slot = el("div", "window-preview");
-      positionTile(slot, item.rect, bounds);
-      slot.append(appIcon(item), el("span", "preview-app", item.process));
-      canvas.append(slot);
-    }
+    const canvas = draw(target.workspace);
+    const sourceCanvas =
+      zone === "center" && source.workspace !== target.workspace
+        ? draw(source.workspace)
+        : canvas;
     status.textContent = "Checking layout…";
-    previewTile(snapshot, source, drop, canvas, (error) => {
+    previewTile(snapshot, source, drop, canvas, sourceCanvas, (error) => {
       apply.disabled = !!error;
       status.textContent =
         error ??
         (zone === "center"
-          ? `Swap ${source.title || source.process} with ${target.title || target.process} on workspace ${target.workspace}.`
+          ? `${label(source)} moves to the filled tile on workspace ${target.workspace}. ${label(target)} moves to the outlined tile on workspace ${source.workspace}.`
           : `Place ${source.title || source.process} ${dropZones.find(([id]) => id === zone)![1].toLowerCase()} ${target.title || target.process} on workspace ${target.workspace}.`);
     });
   };
@@ -2584,10 +2652,7 @@ function tileEditor(
     selectControl(
       "Destination tile",
       drop.target.id,
-      targets.map((item) => [
-        item.id,
-        `${item.workspace} · ${item.title || item.process}`,
-      ]),
+      targets.map((item) => [item.id, `${item.workspace} · ${label(item)}`]),
       (id) => {
         drop = { ...drop, target: targets.find((item) => item.id === id)! };
         preview();
@@ -2597,7 +2662,7 @@ function tileEditor(
   editor.append(
     el("summary", "", "Swap or split tiles"),
     fields,
-    canvas,
+    canvases,
     status,
     apply,
   );

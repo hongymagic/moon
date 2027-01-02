@@ -1,10 +1,11 @@
-//! Short-lived native outline, independent of the bar and border settings.
+//! Short-lived native highlights, independent of the bar and border settings.
 use super::*;
 
 #[derive(Default)]
 pub struct DropPreview {
-    window: Option<PreviewWindow>,
-    shown: Option<Rect>,
+    incoming: Option<PreviewWindow>,
+    returned: Option<PreviewWindow>,
+    shown: Option<(Rect, Option<Rect>)>,
 }
 
 impl DropPreview {
@@ -13,39 +14,46 @@ impl DropPreview {
     }
 
     pub fn hide(&mut self) {
-        self.shown = None;
-        self.window = None;
+        *self = Self::default();
     }
 
-    pub fn show(&mut self, rect: Rect) -> Result<()> {
-        if rect.is_empty() {
+    pub fn show(&mut self, rect: Rect, returned: Option<Rect>) -> Result<()> {
+        if rect.is_empty() || returned.is_some_and(|other| other.is_empty()) {
             self.hide();
             return Ok(());
         }
-        if self.shown == Some(rect) {
+        if self.shown == Some((rect, returned)) {
             return Ok(());
         }
-        match self.draw(rect) {
-            Ok(()) => {
-                self.shown = Some(rect);
-                Ok(())
-            }
-            Err(error) => {
-                self.hide();
-                Err(error)
-            }
+        if let Err(error) = self.draw(rect, returned) {
+            self.hide();
+            return Err(error);
         }
+        self.shown = Some((rect, returned));
+        Ok(())
     }
 
-    fn draw(&mut self, rect: Rect) -> Result<()> {
-        if self.window.is_none() {
-            self.window = Some(PreviewWindow::outline(w!("moon.drop-preview"), rect, 255)?);
+    fn draw(&mut self, rect: Rect, returned: Option<Rect>) -> Result<()> {
+        // Replace a filled highlight with a hollow one when switching to a split.
+        if self.incoming.is_none() || self.returned.is_some() != returned.is_some() {
+            let alpha = if returned.is_some() { 88 } else { 255 };
+            self.incoming = Some(PreviewWindow::outline(w!("moon.drop-preview"), rect, alpha)?);
         }
-        self.window.as_ref().expect("created preview").place_outline(rect, 4)
+        let incoming = self.incoming.as_ref().expect("created preview");
+        if let Some(other) = returned {
+            incoming.place_fill(rect)?;
+            if self.returned.is_none() {
+                self.returned = Some(PreviewWindow::outline(w!("moon.drop-return"), other, 255)?);
+            }
+            self.returned.as_ref().expect("created return preview").place_outline(other, 4)
+        } else {
+            self.returned = None;
+            incoming.place_outline(rect, 4)
+        }
     }
 
     #[cfg(test)]
-    pub(crate) fn handle(&self) -> Option<HWND> {
-        self.window.as_ref().map(|window| window.0)
+    pub(crate) fn handles(&self) -> (Option<HWND>, Option<HWND>) {
+        (self.incoming.as_ref().map(|w| w.0), self.returned.as_ref().map(|w| w.0))
     }
 }

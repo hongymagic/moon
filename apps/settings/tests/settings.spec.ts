@@ -409,6 +409,12 @@ async function open(
         id: message.id,
         ok: true,
         result: {
+          return_rect:
+            message.params.zone === "center"
+              ? host.desktop.windows.find(
+                  (w) => w.id === (message.params.source as { id: string }).id,
+                )!.rect
+              : undefined,
           rect:
             message.params.zone === "center"
               ? target
@@ -3806,6 +3812,9 @@ test("Overview previews each changed zone once and commits only the final swap",
     await move(x, y);
     await expect.poll(() => drops(host, true).at(-1)?.params.zone).toBe(zone);
     await expect(page.locator(".tile-landing")).toBeVisible();
+    await expect(page.locator(".tile-return")).toHaveCount(
+      zone === "center" ? 1 : 0,
+    );
     if (zone === "left") {
       const bounds = await page.locator(".tile-landing").evaluate((node) => {
         const s = (node as HTMLElement).style;
@@ -3818,6 +3827,11 @@ test("Overview previews each changed zone once and commits only the final swap",
   expect(await page.locator(".tile-landing").boundingBox()).toEqual(
     await page
       .getByRole("button", { name: "Arrange Research browser" })
+      .boundingBox(),
+  );
+  expect(await page.locator(".tile-return").boundingBox()).toEqual(
+    await page
+      .getByRole("button", { name: "Arrange Project notes" })
       .boundingBox(),
   );
   expect(drops(host, true)).toHaveLength(5);
@@ -3885,6 +3899,86 @@ test("Overview coalesces slow cross-workspace previews and cancels cleanly on Es
   );
 });
 
+test("Pointer and keyboard show both swap destinations across unequal workspaces", async ({
+  page,
+}) => {
+  const host = await open(page);
+  host.desktop.workspaces[1]!.bounds = {
+    x: -1440,
+    y: 80,
+    width: 1440,
+    height: 900,
+  };
+  host.desktop.windows[2]!.rect = { ...host.desktop.workspaces[1]!.bounds };
+  await navigate(page, "Overview");
+  const move = await beginTileDrag(page, "Second project");
+  await move(0.5, 0.5);
+  const frames = async () => {
+    await expect(page.locator(".tile-landing")).toBeVisible();
+    await expect(page.locator(".tile-return")).toBeVisible();
+    return Promise.all(
+      [".tile-landing", ".tile-return"].map((selector) =>
+        page.locator(selector).evaluate((node) => {
+          const s = (node as HTMLElement).style;
+          return [
+            s.left,
+            s.top,
+            s.width,
+            s.height,
+            getComputedStyle(node).outlineStyle,
+          ];
+        }),
+      ),
+    );
+  };
+  const pointer = await frames();
+  expect(pointer).toEqual([
+    ["0%", "0%", "100%", "100%", "solid"],
+    ["0%", "0%", "50%", "100%", "dashed"],
+  ]);
+  await expect(
+    page.locator('.workspace-card[data-workspace="1"] .tile-return'),
+  ).toBeVisible();
+  await expect(
+    page.locator('.workspace-card[data-workspace="2"] .tile-landing'),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await expect(page.locator(".tile-landing,.tile-return")).toHaveCount(0);
+  expect(drops(host, false)).toHaveLength(0);
+  const source = page.getByRole("button", {
+    name: "Options for Project notes",
+  });
+  const openPreview = async () => {
+    await source.press("Enter");
+    await page.getByText("Swap or split tiles", { exact: true }).press("Enter");
+    await page.getByLabel("Destination tile").selectOption("9007199254740995");
+    await expect(page.getByRole("dialog").getByRole("status")).toHaveText(
+      "Project notes moves to the filled tile on workspace 2. Second project moves to the outlined tile on workspace 1.",
+    );
+    expect(await frames()).toEqual(pointer);
+  };
+  await openPreview();
+  await expect(page.locator(".tile-editor .workspace-canvas")).toHaveCount(2);
+  expect(
+    (await page.locator(".tile-return").boundingBox())!.height,
+  ).toBeGreaterThan(40);
+  await page.screenshot({
+    path: "../../target/settings-polish/swap-pair.png",
+    animations: "disabled",
+  });
+  await page.keyboard.press("Escape");
+  await expect(source).toBeFocused();
+  expect(drops(host, false)).toHaveLength(0);
+  await openPreview();
+  const last = drops(host, true).at(-1)!.params;
+  await page.getByRole("button", { name: "Apply layout" }).press("Enter");
+  await expect(source).toBeFocused();
+  expect(drops(host, false).map((m) => m.params)).toEqual([
+    { ...last, preview: false },
+  ]);
+});
+
 test("Keyboard tile placement previews a guarded split, blocks stale commits and restores focus", async ({
   page,
 }) => {
@@ -3904,6 +3998,7 @@ test("Keyboard tile placement previews a guarded split, blocks stale commits and
   await expect(page.getByRole("status")).toHaveText(
     "Place Project notes above Second project on workspace 2.",
   );
+  await expect(page.locator(".tile-return")).toHaveCount(0);
   await expect(confirm).toBeEnabled();
   await page.screenshot({
     path: "../../target/settings-polish/keyboard-placement.png",

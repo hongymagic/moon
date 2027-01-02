@@ -1468,6 +1468,7 @@ button.window-preview {
 button.window-preview:active:not(:disabled) {
   transform: none;
 }
+.tile-return,
 .tile-landing {
   pointer-events: none;
   position: absolute;
@@ -1476,8 +1477,25 @@ button.window-preview:active:not(:disabled) {
   outline-offset: -3px;
   background: color-mix(in srgb, var(--accent) 18%, transparent);
 }
+.tile-landing.tile-swap {
+  outline-style: solid;
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.tile-return {
+  background: transparent;
+}
+.tile-previews {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.tile-pane {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .tile-editor .workspace-canvas {
-  margin: 16px auto 0;
+  margin: 6px auto 0;
 }
 .tile-editor p {
   margin-bottom: 8px;
@@ -1696,6 +1714,7 @@ button.window-preview:active:not(:disabled) {
     border-color: Highlight;
   }
   .workspace-card.drop-target,
+  .tile-return,
   .tile-landing {
     outline-color: Highlight;
   }

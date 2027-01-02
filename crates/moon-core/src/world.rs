@@ -325,6 +325,23 @@ pub struct Plan {
     pub launch: Vec<String>,
     pub control: Option<Control>,
 }
+
+impl Plan {
+    /// Use the placements after the edit, including any reflow and rounding.
+    /// A split only highlights the incoming tile. A swap also displaces its peer.
+    pub fn drop_frames(
+        &self,
+        id: WindowId,
+        target: WindowId,
+        zone: DropZone,
+    ) -> Option<(Rect, Option<Rect>)> {
+        let frame = |id| self.placements.iter().find(|p| p.id == id).map(|p| p.rect);
+        let incoming = frame(id)?;
+        let other = frame(target)?;
+        Some((incoming, (zone == DropZone::Center).then_some(other)))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Transition {
     pub world: World,
@@ -2139,6 +2156,36 @@ commands = [{commands}]
             DropZone::at(Rect::new(i32::MAX, 0, 1, 1), Point::new(i32::MAX, 0)),
             Some(DropZone::Center)
         );
+    }
+
+    #[test]
+    fn drop_frames_preview_matches_both_committed_placements_across_displays() {
+        let mut w = World::new(Config::default(), vec![monitor(1, 0), monitor(2, -1920)]).unwrap();
+        for n in 1..=3 {
+            let mut info = window(n);
+            if n == 3 {
+                info.monitor = MonitorId(2);
+                info.rect.x -= 1920;
+            }
+            apply(&mut w, Event::WindowAdded(info));
+        }
+        let id = WindowId(1);
+        let target = WindowId(3);
+        apply(&mut w, Event::TileDrop { id: WindowId(2), target: id, zone: DropZone::Top });
+        let before = w.clone();
+        let placed = |plan: &Plan, id| plan.placements.iter().find(|p| p.id == id).unwrap().rect;
+        assert_ne!(placed(&w.plan(), id).height, placed(&w.plan(), target).height);
+        for zone in [DropZone::Center, DropZone::Left] {
+            let preview = reduce(&w, Event::TileDrop { id, target, zone }).unwrap();
+            let (incoming, returned) = preview.plan.drop_frames(id, target, zone).unwrap();
+            let committed = reduce(&w, Event::TileDrop { id, target, zone }).unwrap().world.plan();
+            assert_eq!(incoming, placed(&committed, id));
+            assert_eq!(returned, (zone == DropZone::Center).then(|| placed(&committed, target)));
+            assert_eq!(w, before);
+        }
+        apply(&mut w, Event::WindowRemoved(target));
+        assert_eq!(w.plan().drop_frames(id, target, DropZone::Center), None);
+        assert!(reduce(&w, Event::TileDrop { id, target, zone: DropZone::Center }).is_err());
     }
 
     #[test]

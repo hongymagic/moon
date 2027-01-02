@@ -138,12 +138,15 @@ a keyboard-accessible action.
 
 Drag a tile or its row handle over another tile. Drop in the center to exchange
 their slots, or use the nearest outer quarter to place the source above, below,
-left or right of the target. The outline shows the source's planned frame after
-the previous slot closes. Dropping on blank space in a different workspace
+left or right of the target. A filled frame shows where the dragged window
+will land and a dashed outline marks the other window's destination. A split
+shows only the incoming frame after the previous slot closes. Dropping on blank space in a different workspace
 still moves the window there. Escape cancels a drag.
 
 For keyboard placement, open **Options → Swap or split tiles**, choose a
-destination and placement, review the outline and select **Apply layout**.
+destination and placement, then review the two destinations before selecting
+**Apply layout**. The preview names both windows and their workspaces. Escape
+closes the dialog without changing either tile.
 Both preview and commit use the same layout calculation. Moon rechecks the
 desktop revision and the identities of both windows before applying. A change
 to either window can require refreshing Overview. A successful edit supports
@@ -151,7 +154,7 @@ one-step Undo. Restore minimized windows and leave fullscreen before arranging
 them. Floating windows, games and application dialogs cannot be drop targets.
 
 Enable `tile-drag = true` under General to use a title-bar drag on the desktop.
-The native outline follows the pointer over other visible tiles, including
+The native preview shows a fill and a hollow return frame for swaps, including
 those on a second display. Keep the pointer away from the Windows Snap edges.
 Moon skips drags that resize the window, lose foreground or cannot be confirmed
 as a pointer move. Native dragging requires Moon's desktop surfaces and defaults
