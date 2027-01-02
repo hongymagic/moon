@@ -27,6 +27,18 @@ impl World {
         limits
     }
 
+    pub(super) fn fits_minimums(&self, ws: WorkspaceId, tree: &Tree) -> bool {
+        let monitor = self.monitor(self.workspaces[ws.index()].monitor).expect("live monitor");
+        let gaps = self.config.gaps_for(ws.index(), &monitor.name);
+        let gap = (f64::from(gaps.inner) * monitor.scale).round() as i32;
+        let mut visible = Cow::Borrowed(tree);
+        self.exclude_unavailable(ws, &mut visible);
+        let limits = self.layout_minimums(&self.workspaces[ws.index()]);
+        visible.layout(self.tiling_area(ws), gap).into_iter().all(|(id, rect)| {
+            limits.get(&id).is_none_or(|min| min.width <= rect.width && min.height <= rect.height)
+        })
+    }
+
     pub fn tile_minimum(&self, id: WindowId) -> Option<Size> {
         self.minimums.get(&id).copied()
     }
@@ -194,6 +206,24 @@ mod tests {
         apply(&mut w, Event::MinimumReleased(WindowId(3)));
         assert_eq!(rect(&w, 1).width, 600);
         assert_eq!(rect(&w, 2).width, 600);
+    }
+
+    #[test]
+    fn share_presets_skip_refused_sizes_and_preserve_history_when_no_other_size_fits() {
+        let mut w = fixture();
+        refuse(&mut w, 1, 720);
+        w.set_focus(Some(WindowId(1)));
+        let cycle = || Event::Command(Command::CycleShare(Axis::Horizontal));
+        apply(&mut w, cycle());
+        assert_eq!(rect(&w, 1).width, 800);
+        let before = w.clone();
+        apply(&mut w, cycle());
+        assert_eq!(before.workspaces[0].tree, w.workspaces[0].tree);
+        let mut history = crate::desktop::LayoutUndo::default();
+        assert!(!history.record(&before, &w, "Cycle"));
+        apply(&mut w, Event::MinimumReleased(WindowId(1)));
+        apply(&mut w, cycle());
+        assert_eq!(rect(&w, 1).width, 400);
     }
 
     #[test]
