@@ -10,6 +10,8 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use moon_core::{
+    config::KeyChord,
+    desktop::HistoryStep,
     geometry::Rect,
     ids::WindowId,
     world::{self, Control, Event, Placement, Plan, WindowInfo, World},
@@ -37,7 +39,7 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommandSource {
-    Keyboard,
+    Keyboard { chord: KeyChord, repeated: bool },
     User,
     Hook,
 }
@@ -593,6 +595,7 @@ fn run_session(
                     }
                     Intake::Platform(PlatformEvent::Commands {
                         chord,
+                        repeated,
                         commands,
                         received,
                         foreground,
@@ -601,8 +604,14 @@ fn run_session(
                         if daemon.hooks.desktop().current() != Some(desktop_generation) {
                             continue;
                         }
-                        let shortcut =
-                            Shortcut { chord, commands, received, foreground, desktop_generation };
+                        let shortcut = Shortcut {
+                            chord,
+                            repeated,
+                            commands,
+                            received,
+                            foreground,
+                            desktop_generation,
+                        };
                         if workspace_shortcuts::is_absolute_workspace(
                             &daemon.world.config,
                             &shortcut.commands,
@@ -864,7 +873,10 @@ impl Daemon {
                 &shortcut.commands,
             )
         });
-        match self.run_commands(shortcut.commands.to_vec(), CommandSource::Keyboard) {
+        match self.run_commands(
+            shortcut.commands.to_vec(),
+            CommandSource::Keyboard { chord: shortcut.chord, repeated: shortcut.repeated },
+        ) {
             Err(error) => self.report(error),
             Ok(())
                 if !self.quit
@@ -1130,7 +1142,7 @@ impl Daemon {
         };
         let transition = world::reduce(&self.world, event).map_err(anyhow::Error::msg)?;
         let revision = transition.world.revision;
-        let result = self.commit_edit(transition, kind, started, label);
+        let result = self.commit_edit(transition, kind, started, label, None);
         if invalidates_undo && self.world.revision == revision {
             self.undo.clear();
             self.undo_births.clear();
@@ -1143,6 +1155,7 @@ impl Daemon {
         kind: &'static str,
         started: Instant,
         label: Option<&str>,
+        resize: Option<(KeyChord, bool)>,
     ) -> Result<()> {
         let before = label.map(|_| self.world.clone());
         let revision = transition.world.revision;
@@ -1151,9 +1164,8 @@ impl Daemon {
         // Keep the inverse for that committed edit, never for a failed journal write.
         if self.world.revision == revision
             && let (Some(before), Some(label)) = (before, label)
-            && self.undo.record(&before, &self.world, label)
         {
-            self.undo_births = self
+            let births: BTreeMap<_, _> = self
                 .world
                 .windows
                 .keys()
@@ -1161,6 +1173,14 @@ impl Daemon {
                     self.journal.windows.get(id).map(|original| (*id, original.process_birth))
                 })
                 .collect();
+            if births != self.undo_births {
+                self.undo.clear();
+            }
+            if self.undo.record_edit(&before, &self.world, label, resize) {
+                self.undo_births = births;
+            } else if self.undo.is_empty() {
+                self.undo_births.clear();
+            }
         }
         result
     }
@@ -1311,7 +1331,7 @@ impl Daemon {
             self.undo.clear();
         }
         self.undo.reconcile(&transition.world);
-        if self.undo.status(&transition.world, false).label.is_none() {
+        if self.undo.is_empty() {
             self.undo_births.clear();
         }
         let workspace_changed = self.world.active != transition.world.active;
@@ -2067,14 +2087,23 @@ impl Daemon {
                 Control::CheatSheet => self.cheatsheet()?,
                 Control::Settings => crate::open_settings(&self.options)?,
                 Control::Overview => crate::open_settings_page(&self.options, Some("overview"))?,
-                Control::Undo => self.undo_layout()?,
+                Control::Undo => self.history_step(HistoryStep::Undo)?,
+                Control::Redo => self.history_step(HistoryStep::Redo)?,
             }
         }
         Ok(())
     }
-    fn flush_resizes(&mut self, pending: &mut Option<(world::Transition, Instant)>) -> Result<()> {
+    fn flush_resizes(
+        &mut self,
+        pending: &mut Option<(world::Transition, Instant)>,
+        source: CommandSource,
+    ) -> Result<()> {
         if let Some((transition, started)) = pending.take() {
-            self.commit_edit(transition, "command", started, Some("Resize window"))?;
+            let gesture = match source {
+                CommandSource::Keyboard { chord, repeated } => Some((chord, repeated)),
+                _ => None,
+            };
+            self.commit_edit(transition, "command", started, Some("Resize window"), gesture)?;
         }
         Ok(())
     }
@@ -2133,7 +2162,7 @@ impl Daemon {
                 if !self.desktop_active() {
                     bail!("Windows session is suspended");
                 }
-                self.flush_resizes(&mut pending)?;
+                self.flush_resizes(&mut pending, source)?;
                 let path = config_path(&self.options);
                 if !path.exists() {
                     if let Some(parent) = path.parent() {
@@ -2153,7 +2182,7 @@ impl Daemon {
                 Err(error) => {
                     // Earlier valid commands retain their effects when a later
                     // command fails to parse, as with the unbatched path.
-                    self.flush_resizes(&mut pending)?;
+                    self.flush_resizes(&mut pending, source)?;
                     return Err(anyhow::Error::msg(error));
                 }
             };
@@ -2164,13 +2193,17 @@ impl Daemon {
                 if command == Command::CheatSheet {
                     // A reference window never edits the layout, advances its
                     // revision, interrupts a drag or reapplies window positions.
-                    self.flush_resizes(&mut pending)?;
+                    self.flush_resizes(&mut pending, source)?;
                     self.cheatsheet()?;
                     continue;
                 }
-                if command == Command::Undo {
-                    self.flush_resizes(&mut pending)?;
-                    self.undo_layout()?;
+                if matches!(command, Command::Undo | Command::Redo) {
+                    self.flush_resizes(&mut pending, source)?;
+                    self.history_step(if command == Command::Undo {
+                        HistoryStep::Undo
+                    } else {
+                        HistoryStep::Redo
+                    })?;
                     continue;
                 }
                 if let Command::Workspace(name) = &command
@@ -2181,17 +2214,18 @@ impl Daemon {
                     && self.world.games.foreground.is_none()
                     && !foreground_is_prompt()
                 {
-                    self.flush_resizes(&mut pending)?;
+                    self.flush_resizes(&mut pending, source)?;
                     self.launch_workspace(name)?;
                     continue;
                 }
                 let needs_foreground = command == Command::Close
-                    || (source == CommandSource::Keyboard && keyboard_targets_window(&command));
+                    || (matches!(source, CommandSource::Keyboard { .. })
+                        && keyboard_targets_window(&command));
                 if needs_foreground
                     && (self.world.focused.is_none()
                         || self.world.focused != platform::foreground())
                 {
-                    self.flush_resizes(&mut pending)?;
+                    self.flush_resizes(&mut pending, source)?;
                     bail!("No managed window is in the foreground");
                 }
                 if matches!(&command, Command::Resize { .. }) {
@@ -2201,17 +2235,17 @@ impl Daemon {
                     match world::reduce(current, Event::Command(command)) {
                         Ok(transition) => pending = Some((transition, started)),
                         Err(error) => {
-                            self.flush_resizes(&mut pending)?;
+                            self.flush_resizes(&mut pending, source)?;
                             return Err(anyhow::Error::msg(error));
                         }
                     }
                 } else {
-                    self.flush_resizes(&mut pending)?;
+                    self.flush_resizes(&mut pending, source)?;
                     self.commit(Event::Command(command), "command")?;
                 }
             }
         }
-        self.flush_resizes(&mut pending)
+        self.flush_resizes(&mut pending, source)
     }
     fn reload(&mut self) -> Result<()> {
         let path = config_path(&self.options);
@@ -3029,7 +3063,12 @@ impl Daemon {
                 }
                 moon_core::protocol::RequestAction::Undo { generation, revision } => {
                     self.check_desktop_guard(&generation, &revision)?;
-                    self.undo_layout()?;
+                    self.history_step(HistoryStep::Undo)?;
+                    Ok(Value::Null)
+                }
+                moon_core::protocol::RequestAction::Redo { generation, revision } => {
+                    self.check_desktop_guard(&generation, &revision)?;
+                    self.history_step(HistoryStep::Redo)?;
                     Ok(Value::Null)
                 }
                 moon_core::protocol::RequestAction::Control { generation, revision, action } => {
@@ -3199,15 +3238,15 @@ impl Daemon {
         }
         Ok(id)
     }
-    fn undo_layout(&mut self) -> Result<()> {
+    fn history_step(&mut self, step: HistoryStep) -> Result<()> {
         self.check_interactive_action()?;
-        let transition = self.undo.transition(&self.world).map_err(anyhow::Error::msg)?;
+        let transition = self.undo.step(&self.world, step).map_err(anyhow::Error::msg)?;
         // Recheck every affected native lifetime before restoring a saved layout.
         let checked = self.world.windows.iter().try_for_each(|(&id, window)| -> Result<()> {
             let original =
                 self.journal.windows.get(&id).context("Original window identity is unavailable")?;
             if self.undo_births.get(&id) != Some(&original.process_birth) {
-                bail!("Window lifetime changed; the layout cannot be undone");
+                bail!("Window lifetime changed. Layout history is unavailable.");
             }
             self.check_target(&moon_core::protocol::WindowTarget {
                 id: id.0.to_string(),
@@ -3224,8 +3263,7 @@ impl Daemon {
         let revision = transition.world.revision;
         let result = self.commit_transition(transition, "command", Instant::now());
         if self.world.revision == revision {
-            self.undo.clear();
-            self.undo_births.clear();
+            self.undo.committed(step);
         }
         result
     }
