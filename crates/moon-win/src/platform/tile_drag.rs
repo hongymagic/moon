@@ -67,7 +67,7 @@ impl Sample {
     }
 }
 
-fn in_move_loop(thread: u32, id: WindowId) -> bool {
+pub(super) fn in_move_loop(thread: u32, id: WindowId) -> bool {
     let mut info =
         GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
     unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()

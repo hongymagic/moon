@@ -1395,7 +1395,8 @@ type PlacementHistory = {
   mode_source: "unknown" | "tiled" | "dialog" | "rule";
   mode_rule: number | null;
   workspace_change: "manual" | "workspace-removed" | "workspace-launch" | null;
-  mode_change: "manual" | "placement-refused" | "dialog" | null;
+  mode_change:
+    "manual" | "placement-refused" | "size-conflict" | "dialog" | null;
 };
 type DesktopWindow = {
   id: string;
@@ -1415,6 +1416,7 @@ type DesktopWindow = {
     floating: boolean;
     fullscreen: boolean;
     suspended: boolean;
+    minimum?: { width: number; height: number };
     can_drop?: boolean;
     pinned?: boolean;
     scratchpad?: boolean;
@@ -2445,6 +2447,20 @@ function paintDesktop(): void {
           `${window.process}${window.state.borrowed_on || window.state.floating || window.state.pinned || window.state.scratchpad ? " · " + describeWindow(window) : ""}${window.state.fullscreen ? " · Fullscreen" : ""}${window.state.suspended ? " · Unavailable" : ""}`,
         ),
       );
+      if (
+        !window.state.floating &&
+        !window.state.suspended &&
+        members.some((item) => item.state.minimum)
+      ) {
+        const size = el(
+          "span",
+          "note tile-size",
+          `${window.rect.width} × ${window.rect.height} px`,
+        );
+        size.id = `tile-size-${window.id}`;
+        copy.append(size);
+        activate.setAttribute("aria-describedby", size.id);
+      }
       activate.append(copy);
       if (!activate.disabled && !hidden)
         jumpTargets.push({
@@ -2626,6 +2642,17 @@ function placementDetails(window: DesktopWindow): HTMLDetailsElement {
         "Positions and rule numbers refer to the configuration Moon used when it first managed this window.",
       ),
     );
+  if (window.state.minimum) {
+    const { width, height } = window.state.minimum;
+    const limits = [
+      width ? `${width} px wide` : "",
+      height ? `${height} px tall` : "",
+    ].filter(Boolean);
+    add(
+      "Temporary split",
+      `This window needs at least ${limits.join(" and ")}. Moon kept your split proportions for when the limit goes away.`,
+    );
+  }
   if (history?.workspace_change) {
     const changes = {
       manual: "A move command changed the workspace.",
@@ -2641,6 +2668,8 @@ function placementDetails(window: DesktopWindow): HTMLDetailsElement {
       manual: `A command set the window to ${window.state.floating ? "float" : "tile"}.`,
       "placement-refused":
         "Moon switched to floating after the window repeatedly failed to fit its tile.",
+      "size-conflict":
+        "Size conflict. Moon switched to floating because the window could not fit beside its neighbours or refused the adjusted size.",
       dialog: "Moon later recognized an application dialog.",
     };
     add("Last layout change", changes[history.mode_change]);

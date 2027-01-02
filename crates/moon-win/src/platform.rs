@@ -1037,6 +1037,56 @@ pub fn window_rect(id: WindowId) -> Result<Rect> {
     }
 }
 
+/// Native resizing also occurs with Moon's tile-drag feature switched off.
+pub fn moving_or_sizing(id: WindowId) -> bool {
+    let thread = unsafe { GetWindowThreadProcessId(hwnd(id), None) };
+    thread != 0 && tile_drag::in_move_loop(thread, id)
+}
+
+/// Consult the application's tracking size only for a verified refusal.
+/// This cross-process system message is marshalled by Windows. A timeout
+/// or unsupported query must never imply that a constraint has disappeared.
+pub fn minimum_frame(id: WindowId) -> Option<moon_core::geometry::Size> {
+    let process = process_id(id);
+    if process == 0 || process == std::process::id() {
+        return None;
+    }
+    let mut limits = MINMAXINFO::default();
+    let mut outer = RECT::default();
+    let frame = window_rect(id).ok()?;
+    unsafe {
+        GetWindowRect(hwnd(id), &mut outer).ok()?;
+        let dpi = GetDpiForWindow(hwnd(id)).max(1);
+        limits.ptMinTrackSize = POINT {
+            x: GetSystemMetricsForDpi(SM_CXMINTRACK, dpi),
+            y: GetSystemMetricsForDpi(SM_CYMINTRACK, dpi),
+        };
+        limits.ptMaxTrackSize = POINT {
+            x: GetSystemMetricsForDpi(SM_CXMAXTRACK, dpi),
+            y: GetSystemMetricsForDpi(SM_CYMAXTRACK, dpi),
+        };
+        if SendMessageTimeoutW(
+            hwnd(id),
+            WM_GETMINMAXINFO,
+            WPARAM(0),
+            LPARAM((&raw mut limits) as isize),
+            SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            20,
+            None,
+        )
+        .0 == 0
+            || process_id(id) != process
+        {
+            return None;
+        }
+    }
+    let border = rect(outer);
+    Some(moon_core::geometry::Size {
+        width: limits.ptMinTrackSize.x.saturating_sub(border.width - frame.width).max(0),
+        height: limits.ptMinTrackSize.y.saturating_sub(border.height - frame.height).max(0),
+    })
+}
+
 pub fn place(id: WindowId, target: Rect) -> Result<()> {
     place_if(id, target, || true)
 }
@@ -2297,6 +2347,23 @@ pub fn run_test_windows(count: usize) -> Result<()> {
         lparam: LPARAM,
     ) -> LRESULT {
         match message {
+            // Only the disposable testwin fixture handles this property.
+            // Model both a declared tracking limit and an enforced resize.
+            WM_GETMINMAXINFO | WM_WINDOWPOSCHANGING if lparam.0 != 0 => unsafe {
+                let value = GetPropW(handle, windows::core::w!("MoonTest.MinimumWidth")).0 as usize;
+                if (1..=65535).contains(&value) {
+                    if message == WM_GETMINMAXINFO {
+                        let limits = &mut *(lparam.0 as *mut MINMAXINFO);
+                        limits.ptMinTrackSize.x = value as i32;
+                        return LRESULT(0);
+                    }
+                    let position = &mut *(lparam.0 as *mut WINDOWPOS);
+                    if !position.flags.contains(SWP_NOSIZE) {
+                        position.cx = position.cx.max(value as i32);
+                    }
+                }
+                DefWindowProcW(handle, message, wparam, lparam)
+            },
             WM_WINDOWPOSCHANGED if PLACEMENT_TIMING.load(Ordering::Relaxed) => {
                 // The entry timestamp precedes its rectangle read; the existing
                 // post-default timestamp follows its read. This bracket includes

@@ -152,6 +152,17 @@ mod tests {
             let restored = reduce(&w, Event::PlacementRejected(refused)).unwrap().world;
             assert_eq!(restored.borrowed_window(), None);
             assert_eq!(restored.plan(), original.plan());
+            let restored = reduce(
+                &w,
+                Event::TileSizeRefused {
+                    id: refused,
+                    minimum: TileMinimum { size: Size { width: 2000, height: 0 }, reported: true },
+                },
+            )
+            .unwrap()
+            .world;
+            assert_eq!(restored.borrowed_window(), None);
+            assert_eq!(restored.plan(), original.plan());
         }
         assert!(reduce(&w, action(WindowAction::Float)).is_err());
         assert!(reduce(&w, Event::Command(Command::Move(Direction::Left))).is_err());

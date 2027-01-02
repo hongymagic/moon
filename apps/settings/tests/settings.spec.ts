@@ -4824,6 +4824,47 @@ test("bundled icon bytes preload on General before opening the first picker", as
   );
 });
 
+test("Overview shows adjusted sizes and explains a refused split", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [editor, browser] = host.desktop.windows;
+  Object.assign(editor!.state, { minimum: { width: 720, height: 0 } });
+  editor!.rect.width = 720;
+  browser!.rect.x = 730;
+  browser!.rect.width = 480;
+  await navigate(page, "Overview");
+  const notes = page.getByRole("button", { name: "Activate Project notes" });
+  await expect(notes).toHaveAccessibleDescription("720 × 1080 px");
+  await expect(
+    page.getByRole("button", { name: "Activate Research browser" }),
+  ).toHaveAccessibleDescription("480 × 1080 px");
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("Why this window is here").click();
+  await expect(dialog).toContainText("at least 720 px wide");
+  await expect(dialog).toContainText("kept your split proportions");
+  await page.keyboard.press("Escape");
+  Object.assign(browser!, { placement: { mode_change: "size-conflict" } });
+  browser!.state.floating = true;
+  Object.assign(editor!.state, { minimum: undefined });
+  await page.getByRole("button", { name: "Refresh windows" }).click();
+  await expect(page.locator(".tile-size")).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "Options for Research browser" })
+    .click();
+  await dialog.getByText("Why this window is here").click();
+  await expect(dialog).toContainText("Size conflict");
+  await expect(dialog).toContainText("refused the adjusted size");
+  await page.screenshot({
+    path: "../../target/settings-polish/size-conflict.png",
+    animations: "disabled",
+  });
+  expect(host.calls.filter((c) => c.method === "window-action")).toHaveLength(
+    0,
+  );
+  expect(saveCalls(host)).toHaveLength(0);
+});
 test("Jump labels select identical titles in visual order and preserve guarded identities", async ({
   page,
 }) => {

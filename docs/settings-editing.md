@@ -134,6 +134,20 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
+### When an app needs a larger tile
+
+After three settled size refusals, Moon tries a temporary split adjustment
+with an adjacent branch. Overview shows the resulting tile sizes. For example,
+if two tiles have 1,200 pixels after gaps, an app that needs 720 pixels can
+leave its neighbour 480. Your saved proportions stay intact. If the app still
+refuses the frame or the windows cannot fit together, Moon floats the refusing
+window. Open **Options → Why this window is here** to see the size conflict.
+
+When the app reports a lower minimum or accepts a smaller frame, Moon uses
+your original proportions again. For apps that change their limit silently,
+**Balance** clears the temporary sizes and requests equal shares. Moon ignores
+position-only errors when deciding how much space to give an app.
+
 ### Jump by label
 
 In **Overview**, type to filter the windows or leave the search blank. Press

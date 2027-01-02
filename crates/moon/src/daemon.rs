@@ -1,4 +1,5 @@
 mod drag;
+mod fit;
 mod update;
 
 use crate::{
@@ -84,7 +85,7 @@ struct Daemon {
     quit: bool,
     restart: bool,
     provider_config: Sender<moon_core::config::Config>,
-    refusals: BTreeMap<WindowId, u8>,
+    refusals: BTreeMap<WindowId, crate::frame_fit::Refusals>,
     placement_started: BTreeMap<WindowId, Instant>,
     pending_input: VecDeque<Instant>,
     workspace_shortcuts: WorkspaceShortcuts,
@@ -2379,6 +2380,9 @@ impl Daemon {
         if self.world.windows.contains_key(&id) && !self.owns_native_window(id) {
             self.commit(Event::WindowRemoved(id), "stale-window")?;
         }
+        if matches!(kind, 0x000a | 0x000b) {
+            self.refusals.remove(&id);
+        }
         if self.drag_event(id, kind)? {
             return Ok(());
         }
@@ -2700,6 +2704,7 @@ impl Daemon {
             }
             for placement in self.world.plan().placements {
                 if self.drag.source() == Some(placement.id) {
+                    self.refusals.remove(&placement.id);
                     continue;
                 }
                 if !placement.visible {
@@ -2726,41 +2731,8 @@ impl Daemon {
                     self.reconcile_dialog_frame(&placement);
                     continue;
                 }
-                if let Ok(actual) = platform::window_rect(placement.id) {
-                    let target = placement.rect;
-                    if !frames_match(actual, target) {
-                        // SetWindowPos posts to another thread. Maintenance may
-                        // run in the same turn; an unsettled move is not a refusal.
-                        if self
-                            .placement_started
-                            .get(&placement.id)
-                            .is_some_and(|started| started.elapsed() < Duration::from_millis(100))
-                        {
-                            continue;
-                        }
-                        let attempts = self.refusals.entry(placement.id).or_default();
-                        *attempts += 1;
-                        if *attempts >= 3 {
-                            self.diagnostics.failed(
-                                self.world.revision,
-                                Some(placement.id),
-                                "frame-refused",
-                            );
-                            self.commit(
-                                Event::PlacementRejected(placement.id),
-                                "placement-refused",
-                            )?;
-                            self.refusals.remove(&placement.id);
-                        } else {
-                            platform::place_if(placement.id, target, || {
-                                self.desktop_active() && self.owns_native_window(placement.id)
-                            })?;
-                            self.placement_started.insert(placement.id, Instant::now());
-                        }
-                    } else {
-                        self.refusals.remove(&placement.id);
-                        self.placement_started.remove(&placement.id);
-                    }
+                if self.reconcile_tile(&placement)? {
+                    break;
                 }
             }
         }

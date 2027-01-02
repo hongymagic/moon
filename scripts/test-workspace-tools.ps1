@@ -49,6 +49,43 @@ function Test-WorkspaceDrop([long]$Source,[long]$Destination,[string]$Zone) {
     }
 }
 
+function Test-TileMinimum([long]$First, [long]$Second) {
+    Assert-HelperIdentity $First
+    Assert-HelperIdentity $Second
+    $before = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+    $pair = @(Invoke-Moon query windows | Where-Object visible)
+    $a = $pair | Where-Object { $_.id -eq $First }
+    $b = $pair | Where-Object { $_.id -eq $Second }
+    if ($pair.Count -ne 2 -or !$a -or !$b -or $b.rect.width -lt 220) { throw 'Expected two ordinary tiles for the size fixture.' }
+    $outer = [MoonIntegrationNative]::Outer($First)
+    $gain = 48
+    $width = $outer.Right - $outer.Left + $gain
+    $key = 'MoonTest.MinimumWidth'
+    if (![MoonIntegrationNative]::SetPropW([IntPtr]$First,$key,[IntPtr]$width)) { throw 'Cannot set the test minimum.' }
+    try {
+        if (![MoonIntegrationNative]::SetWindowPos([IntPtr]$First,[IntPtr]::Zero,0,0,$width,($outer.Bottom-$outer.Top),0x16)) {
+            throw 'Could not request the larger helper frame.'
+        }
+        Wait-Until -Description 'one refusal series and a temporary split' -Condition {
+            $tiles = @(Invoke-Moon query windows | Where-Object visible)
+            $wide = $tiles | Where-Object { $_.id -eq $First }
+            $narrow = $tiles | Where-Object { $_.id -eq $Second }
+            $wide -and $narrow -and !$wide.floating -and !$narrow.floating -and
+                $wide.rect.width -eq ($a.rect.width + $gain) -and $narrow.rect.width -eq ($b.rect.width - $gain)
+        }
+        Wait-WorkspaceLayout
+    } finally {
+        Assert-HelperIdentity $First
+        [void][MoonIntegrationNative]::RemovePropW([IntPtr]$First,$key)
+    }
+    # Do not move either window. Moon must detect the relaxed minimum.
+    Wait-Until -Description 'original proportions after removing the minimum' -Condition {
+        (@(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress) -eq $before
+    }
+    Wait-WorkspaceLayout
+    Record-Pass 'size refusal changes only two native widths and releasing the minimum restores the original frames'
+}
+
 function Test-WorkspaceTools {
     Wait-WorkspaceLayout
     $tiles = @(Invoke-Moon query windows | Sort-Object { $_.rect.x })
@@ -112,6 +149,7 @@ function Test-WorkspaceTools {
     Wait-WorkspaceLayout
 
     foreach ($id in @($b,$c,$d)) {
+        if ($id -eq $d) { Test-TileMinimum $a $d }
         $null = Invoke-Moon window $id move-to-workspace 2
         Wait-WorkspaceLayout
     }
