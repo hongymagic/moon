@@ -367,6 +367,29 @@ pub struct Plan {
     pub launch: Vec<String>,
     pub control: Option<Control>,
 }
+/// Final frames from one speculative layout. Keep `rect` for older IPC clients.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct DropFrames {
+    pub rect: Rect,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_rect: Option<Rect>,
+}
+
+impl Plan {
+    pub fn drop_frames(
+        &self,
+        source: WindowId,
+        target: WindowId,
+        zone: DropZone,
+    ) -> Option<DropFrames> {
+        let frame = |id| self.placements.iter().find(|p| p.id == id).map(|p| p.rect);
+        Some(DropFrames {
+            rect: frame(source)?,
+            return_rect: if zone == DropZone::Center { Some(frame(target)?) } else { None },
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Transition {
     pub world: World,
@@ -2465,6 +2488,50 @@ commands = [{commands}]
         assert_eq!(frame(&swapped.plan, 3), b);
         assert_eq!(swapped.plan.focus, Some(WindowId(2)));
         assert_eq!(swapped.world.app_workspaces, w.app_workspaces);
+    }
+
+    #[test]
+    fn a_swap_previews_both_unequal_frames_in_their_own_monitor_coordinates() {
+        let mut other = monitor(2, -1280);
+        other.bounds.width = 1280;
+        other.work_area.width = 1280;
+        other.scale = 1.5;
+        let mut w = World::new(Config::default(), vec![monitor(1, 0), other]).unwrap();
+        for id in 1..=3 {
+            let mut info = window(id);
+            if id == 3 {
+                info.monitor = MonitorId(2);
+                info.rect.x = -900;
+            }
+            apply(&mut w, Event::WindowAdded(info));
+        }
+        let (source, target) = (WindowId(1), WindowId(3));
+        let original = w.clone();
+        let event = Event::TileDrop { id: source, target, zone: DropZone::Center };
+        let preview = reduce(&w, event.clone()).unwrap().plan;
+        let frames = preview.drop_frames(source, target, DropZone::Center).unwrap();
+        assert!(frames.rect.x < 0 && frames.return_rect.unwrap().x >= 0);
+        assert_ne!(frames.rect.width, frames.return_rect.unwrap().width);
+        assert_eq!(original, w);
+        let mut closed = w.clone();
+        apply(&mut closed, Event::WindowRemoved(target));
+        let reflow = closed.plan();
+        assert!(reflow.drop_frames(source, target, DropZone::Center).is_none());
+        assert!(reduce(&closed, event.clone()).is_err());
+        assert_eq!(closed.plan(), reflow);
+        apply(&mut w, event);
+        let actual = w.plan();
+        let frame = |id| actual.placements.iter().find(|p| p.id == id).unwrap().rect;
+        assert_eq!(frames.rect, frame(source));
+        assert_eq!(frames.return_rect, Some(frame(target)));
+        assert!(serde_json::to_value(frames).unwrap().get("return_rect").is_some());
+        let split =
+            reduce(&original, Event::TileDrop { id: source, target, zone: DropZone::Right })
+                .unwrap()
+                .plan;
+        let single = split.drop_frames(source, target, DropZone::Right).unwrap();
+        assert_eq!(single.return_rect, None);
+        assert!(serde_json::to_value(single).unwrap().get("return_rect").is_none());
     }
 
     #[test]
