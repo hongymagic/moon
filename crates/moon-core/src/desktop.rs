@@ -59,6 +59,8 @@ pub struct CatalogWindow {
     pub process: String,
     pub class: String,
     pub workspace: String,
+    /// Zero-based position in this workspace's split tree, independent of HWND order.
+    pub tile_index: Option<usize>,
     pub monitor_id: String,
     pub rect: Rect,
     pub state: WindowStatus,
@@ -160,7 +162,11 @@ pub fn catalog(
         workspaces: Vec::new(),
         windows: Vec::new(),
     };
+    let mut tile_indices = BTreeMap::new();
     for workspace in world.workspaces.iter().take(256) {
+        for (index, id) in workspace.tree.windows().into_iter().enumerate() {
+            tile_indices.insert(id, index);
+        }
         let Some(monitor) = world.monitor(workspace.monitor) else { continue };
         catalog.workspaces.push(CatalogWorkspace {
             name: workspace.name.clone(),
@@ -262,6 +268,7 @@ pub fn catalog(
             process: bounded(&window.info.process, &mut catalog.truncated),
             class: bounded(&window.info.class, &mut catalog.truncated),
             workspace: workspace.name.clone(),
+            tile_index: tile_indices.get(&id).copied(),
             monitor_id: workspace.monitor.0.to_string(),
             rect,
             state: WindowStatus {
@@ -564,6 +571,18 @@ mod tests {
     }
     fn births(world: &World) -> BTreeMap<WindowId, u64> {
         world.windows.keys().map(|&id| (id, 134391580679147114 + id.0)).collect()
+    }
+
+    #[test]
+    fn catalog_reports_tree_order_and_omits_floating_windows_from_it() {
+        let world = action(&fixture(), 2, WindowAction::Float).world;
+        let world = action(&world, 3, WindowAction::Focus).world;
+        let world = reduce(&world, Event::Command(Command::Move(Direction::Left))).unwrap().world;
+        let status = LayoutUndo::default().status(&world, false);
+        let view = catalog(&world, &births(&world), "test".into(), false, status);
+        let order: Vec<_> =
+            view.windows.iter().map(|item| (item.id.as_str(), item.tile_index)).collect();
+        assert_eq!(order, [("1", Some(1)), ("2", None), ("3", Some(0))]);
     }
 
     #[test]

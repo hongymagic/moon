@@ -379,6 +379,24 @@ fn pin_and_scratchpad_follow_workspace_changes_without_stealing_activation() -> 
 }
 
 #[test]
+fn capture_reads_a_live_local_image_and_rejects_stale_window_owners() -> Result<()> {
+    use crate::runtime::{process_birth, workspace_app_available, workspace_app_path};
+    on_private_desktop(|f| {
+        let id = f.ids[0];
+        let pid = process_id(id);
+        let birth = process_birth(pid)?;
+        let path = workspace_app_path(id, pid, birth).expect("live local fixture");
+        assert!(workspace_app_available(&path));
+        assert_eq!(moon_core::config::launch_process(&path), process_name(pid)?.to_lowercase());
+        assert!(workspace_app_path(id, pid, birth + 1).is_none());
+        assert!(workspace_app_path(id, 0, birth).is_none());
+        assert!(workspace_app_path(WindowId(0), pid, birth).is_none());
+        assert!(!workspace_app_available(r"\\server\tools\editor.exe"));
+        Ok(())
+    })
+}
+
+#[test]
 fn launch_slots_follow_arrivals_and_release_the_last_reservation_on_timeout() -> Result<()> {
     use crate::surfaces::LaunchPreviews;
     use moon_core::{

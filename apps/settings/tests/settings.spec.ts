@@ -40,6 +40,8 @@ type Host = {
   libraryEdits?: unknown[];
   importDocument?: string | null;
   workspaceApp?: string | null;
+  capturedApps?: (string | null)[];
+  checkedApps?: boolean[];
   fileGate?: Promise<void>;
   desktopGate?: Promise<void>;
   tilePreviewGate?: Promise<void>;
@@ -379,6 +381,19 @@ async function open(
     }
     if (message.method === "location-search")
       return { id: message.id, ok: true, result: { results: host.locations } };
+    if (message.method === "capture-workspace-apps") {
+      await host.fileGate;
+      return { id: message.id, ok: true, result: host.capturedApps ?? [] };
+    }
+    if (message.method === "check-workspace-apps") {
+      await host.fileGate;
+      return {
+        id: message.id,
+        ok: true,
+        result:
+          host.checkedApps ?? (message.params.apps as string[]).map(() => true),
+      };
+    }
     if (message.method === "pick-workspace-app") {
       await host.fileGate;
       return { id: message.id, ok: true, result: host.workspaceApp ?? null };
@@ -923,6 +938,182 @@ test("Workspace apps support browsing, manual paths, reordering and atomic draft
       value: [{ name: "Play" }, { name: "Studio" }],
     },
   ]);
+});
+
+test("Capture tiled apps reviews conflicts, restores local edits and saves one workspace", async ({
+  page,
+}) => {
+  const mail = "C:\\Office\\Mail.exe";
+  const editor = "C:\\Apps\\Editor.exe";
+  const shell = "D:\\Local tools\\Shell.exe";
+  const other = { workspace: "Home", apps: [mail] };
+  const host = await open(page, {
+    workspaces: [{ name: "Work" }, { name: "Home" }],
+    "workspace-launch": [{ workspace: "Work", apps: ["C:\\Old.exe"] }, other],
+  });
+  host.capturedApps = [editor, "D:\\Editor.EXE", mail, null];
+  await navigate(page, "Workspaces");
+  const launch = page.getByRole("button", { name: "Apps on switch for Work" });
+  const dialog = page.getByRole("dialog");
+  const capture = dialog.getByRole("button", { name: "Capture tiled apps" });
+  const apply = dialog.getByRole("button", { name: "Update draft" });
+  const field = (index: number) =>
+    dialog.getByLabel(`App ${index} path`, { exact: true });
+  await launch.click();
+  expect(
+    host.calls.filter((call) => call.method === "capture-workspace-apps"),
+  ).toEqual([]);
+  await field(1).fill("D:\\Draft.exe");
+  await capture.click();
+  await expect(dialog).toContainText("Previous list · Draft");
+  await expect(dialog).toContainText(
+    "A matching app rule can send a window to another workspace",
+  );
+  await expect(field(2)).toHaveAccessibleDescription(/already in this list/);
+  await expect(field(3)).toHaveAccessibleDescription(
+    /already assigned to Home/,
+  );
+  await expect(field(4)).toHaveAccessibleDescription(/Browse for the app/);
+  await expect(apply).toBeDisabled();
+  await page.screenshot({
+    path: "../../target/settings-polish/capture-review.png",
+    animations: "disabled",
+  });
+  await dialog.getByRole("button", { name: "Restore previous list" }).click();
+  await expect(field(1)).toHaveValue("D:\\Draft.exe");
+  await apply.click();
+  await launch.click();
+  await capture.click();
+  await expect(field(1)).toHaveValue(editor);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(launch).toBeFocused();
+  await launch.click();
+  await expect(field(1)).toHaveValue("D:\\Draft.exe");
+  await capture.click();
+  await dialog.getByRole("button", { name: "Remove app 3" }).click();
+  await dialog.getByRole("button", { name: "Remove app 2" }).click();
+  await field(2).fill(shell);
+  await dialog.getByRole("button", { name: "Move app 2 up" }).click();
+  await expect(field(1)).toBeFocused();
+  await expect(field(1)).toHaveValue(shell);
+  await dialog.getByRole("button", { name: "Add app" }).click();
+  await expect(field(3)).toBeFocused();
+  await expect(dialog).not.toContainText("couldn’t read a local executable");
+  await expect(apply).toBeDisabled();
+  await dialog.getByRole("button", { name: "Remove app 3" }).click();
+  host.checkedApps = [true, false];
+  await apply.click();
+  await expect(field(2)).toBeFocused();
+  await expect(field(2)).toHaveAccessibleDescription(/local executable/);
+  host.workspaceApp = editor;
+  host.checkedApps = [true, true];
+  await dialog.getByRole("button", { name: "Browse for app 2" }).click();
+  await apply.click();
+  await expect(launch).toBeFocused();
+  expect(saveCalls(host)).toHaveLength(0);
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    {
+      op: "set",
+      path: ["workspace-launch"],
+      value: [{ workspace: "Work", apps: [shell, editor] }, other],
+    },
+  ]);
+  for (const call of host.calls.filter(
+    (c) => c.method === "capture-workspace-apps",
+  ))
+    expect(call.params).toEqual({ workspace: "Work" });
+  expect(
+    host.calls.some((call) =>
+      ["window-action", "desktop-action", "start-moon"].includes(call.method),
+    ),
+  ).toBe(false);
+});
+
+test("Capture tiled apps handles empty, unavailable and late replies without changing a draft", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await navigate(page, "Workspaces");
+  const launch = page.getByRole("button", {
+    name: "Apps on switch for 1",
+    exact: true,
+  });
+  await launch.click();
+  const dialog = page.getByRole("dialog");
+  const capture = dialog.getByRole("button", { name: "Capture tiled apps" });
+  const first = dialog.getByLabel("App 1 path");
+  await first.fill("C:\\Draft.exe");
+  await capture.click();
+  await expect(dialog).toContainText("No eligible tiles");
+  host.methodErrors["capture-workspace-apps"] = {
+    code: "io",
+    message: "Resume Moon before capturing.",
+    help: "",
+  };
+  await capture.click();
+  await expect(dialog).toContainText("Resume Moon");
+  await expect(first).toHaveValue("C:\\Draft.exe");
+  delete host.methodErrors["capture-workspace-apps"];
+  let resume!: () => void;
+  host.fileGate = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  host.capturedApps = ["D:\\Late.exe"];
+  await capture.click();
+  await expect(capture).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(launch).toBeFocused();
+  await launch.click();
+  resume();
+  await expect(first).toHaveValue("");
+  await expect(capture).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(
+    page.getByRole("button", { name: "Save changes", exact: true }),
+  ).toBeDisabled();
+});
+
+test("Capture tiled apps keeps excess rows visible and checks both limits before applying", async ({
+  page,
+}) => {
+  const workspaces = Array.from({ length: 7 }, (_, i) => ({
+    name: String(i + 1),
+  }));
+  const host = await open(page, {
+    workspaces,
+    "workspace-launch": workspaces.slice(0, 5).map(({ name }) => ({
+      workspace: name,
+      apps: Array.from({ length: 12 }, (_, j) => `C:\\App${name}-${j}.exe`),
+    })),
+  });
+  host.capturedApps = Array.from({ length: 13 }, (_, i) => `C:\\App${i}.exe`);
+  await navigate(page, "Workspaces");
+  const dialog = page.getByRole("dialog");
+  for (const [name, limit] of [
+    ["1", 12],
+    ["7", 4],
+  ] as const) {
+    await page
+      .getByRole("button", { name: `Apps on switch for ${name}`, exact: true })
+      .click();
+    await dialog.getByRole("button", { name: "Capture tiled apps" }).click();
+    await expect(dialog.getByLabel("App 13 path")).toHaveValue("C:\\App12.exe");
+    const apply = dialog.getByRole("button", { name: "Update draft" });
+    await expect(apply).toBeDisabled();
+    await expect(dialog).toContainText(`Keep up to ${limit}`);
+    await page.setViewportSize({ width: 740, height: 540 });
+    expect(
+      await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth),
+    ).toBe(true);
+    for (let index = 13; index > limit; index--)
+      await dialog
+        .getByRole("button", { name: `Remove app ${index}`, exact: true })
+        .click();
+    await expect(apply).toBeEnabled();
+    await page.keyboard.press("Escape");
+  }
 });
 
 test("Workspace apps validate full paths and unique executable names across workspaces", async ({
