@@ -1456,6 +1456,16 @@ textarea[aria-invalid="true"] {
   gap: 3px;
   padding: 4px;
 }
+.window-preview.borrowed-home {
+  border-style: dashed;
+  background: transparent;
+}
+.borrowed-window {
+  margin: 0 12px 10px;
+}
+.borrowed-window .note {
+  overflow-wrap: anywhere;
+}
 .window-preview.preview-focused {
   border-color: var(--accent);
 }

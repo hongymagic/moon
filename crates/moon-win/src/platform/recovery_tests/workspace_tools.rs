@@ -89,6 +89,40 @@ fn on_private_desktop(test: fn(&mut Fixture) -> Result<()>) -> Result<()> {
 }
 
 #[test]
+fn borrowed_tile_returns_without_disturbing_its_neighbor_or_an_unmanaged_peer() -> Result<()> {
+    use moon_core::command::WindowAction;
+    on_private_desktop(|f| {
+        let [a, b, c] = f.ids;
+        for id in f.ids {
+            f.add(id)?;
+        }
+        for id in [b, c] {
+            f.event(Event::WindowAction {
+                id,
+                action: WindowAction::MoveToWorkspace { workspace: "2".into(), follow: false },
+            })?;
+        }
+        let single = window_rect(a)?;
+        f.command("workspace 2")?;
+        let home = (window_rect(b)?, window_rect(c)?);
+        f.command("workspace 1")?;
+        let borrow = Event::WindowAction { id: b, action: WindowAction::BorrowHere };
+        f.event(borrow.clone())?;
+        f.event(Event::WindowFocused(b))?;
+        assert_eq!(f.world.current_workspace(), f.world.workspace_named("1").unwrap());
+        assert!(!window_rect(a)?.intersects(&window_rect(b)?));
+        f.event(Event::WindowAction { id: b, action: WindowAction::ReturnBorrowed })?;
+        assert_eq!(window_rect(a)?, single);
+        f.event(borrow)?;
+        f.command("workspace 2")?;
+        assert_eq!((window_rect(b)?, window_rect(c)?), home);
+        // Restore the original native placements while a loan is still active.
+        f.command("workspace 1")?;
+        f.event(Event::WindowAction { id: b, action: WindowAction::BorrowHere })
+    })
+}
+
+#[test]
 fn centered_tile_reflows_and_balance_can_be_undone_after_cycling() -> Result<()> {
     on_private_desktop(|f| {
         let [a, b, c] = f.ids;

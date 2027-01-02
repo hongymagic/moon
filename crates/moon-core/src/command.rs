@@ -186,6 +186,8 @@ pub enum WindowAction {
     GroupWith { target: crate::protocol::WindowTarget },
     RemoveFromGroup,
     SelectTab,
+    BorrowHere,
+    ReturnBorrowed,
     MoveToWorkspace { workspace: String, follow: bool },
     Float,
     Tile,
@@ -199,9 +201,12 @@ pub enum WindowAction {
 impl WindowAction {
     pub(crate) fn into_command(self) -> Option<Command> {
         Some(match self {
-            Self::Focus | Self::GroupWith { .. } | Self::RemoveFromGroup | Self::SelectTab => {
-                return None;
-            }
+            Self::Focus
+            | Self::GroupWith { .. }
+            | Self::RemoveFromGroup
+            | Self::SelectTab
+            | Self::BorrowHere
+            | Self::ReturnBorrowed => return None,
             Self::MoveToWorkspace { workspace, follow } => {
                 Command::MoveToWorkspace { workspace, follow }
             }

@@ -530,6 +530,42 @@ mod tests {
     }
 
     #[test]
+    fn switching_home_matches_the_returning_app_before_restoring_saved_splits() {
+        let mut w = fixture(&["Alpha", "Beta"]);
+        apply(&mut w, Event::WindowAdded(window(1)));
+        apply(&mut w, launch());
+        apply(&mut w, Event::WindowAdded(app(2, "Alpha")));
+        apply(&mut w, Event::WindowAdded(app(3, "Beta")));
+        apply(&mut w, Event::Command("resize width +10%".parse().unwrap()));
+        assert_ne!(rect(&w, 2).width, rect(&w, 3).width);
+        apply(&mut w, Event::Command(Command::Workspace("1".into())));
+        let control = reduce(&w, launch()).unwrap();
+        apply(
+            &mut w,
+            Event::WindowAction {
+                id: WindowId(2),
+                action: crate::command::WindowAction::BorrowHere,
+            },
+        );
+        apply(&mut w, launch());
+        assert_eq!(w.borrowed_window(), None);
+        assert_eq!(w.focused, Some(WindowId(2)));
+        assert_eq!(w.saved_layouts, control.world.saved_layouts);
+        assert_eq!(w.plan(), control.world.plan());
+    }
+
+    #[test]
+    fn loans_cannot_use_a_workspace_with_pending_launch_slots() {
+        let mut w = fixture(&["Alpha", "Beta"]);
+        apply(&mut w, Event::WindowAdded(window(1)));
+        apply(&mut w, launch());
+        assert!(!w.can_borrow(WindowId(1)));
+        apply(&mut w, Event::WindowAdded(app(2, "Alpha")));
+        apply(&mut w, Event::Command(Command::Workspace("1".into())));
+        assert!(!w.can_borrow(WindowId(2)));
+    }
+
+    #[test]
     fn launch_is_explicit_reuses_a_unique_tile_and_never_commits_placeholders() {
         let mut w = fixture(&["Alpha", "Beta"]);
         let beta = WindowId(u64::MAX);

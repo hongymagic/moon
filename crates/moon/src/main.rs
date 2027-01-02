@@ -344,6 +344,8 @@ fn window_request(words: &[String], catalog: &serde_json::Value) -> Result<serde
         [action, other] if action == "group-with" => {
             WindowAction::GroupWith { target: identify(other)? }
         }
+        [action] if action == "borrow-here" => WindowAction::BorrowHere,
+        [action] if action == "return-borrowed" => WindowAction::ReturnBorrowed,
         [action] if action == "float" => WindowAction::Float,
         [action] if action == "tile" => WindowAction::Tile,
         [action] if action == "pin" => WindowAction::Pin,
@@ -391,6 +393,7 @@ moon undo                    Undo the last deliberate layout change\n\
 moon redo                    Reapply an undone layout change\n\
 moon window ID focus|float|tile|move-to-workspace NAME [--follow]\n\
 moon window ID group-with OTHER_ID|select-tab|remove-from-group\n\
+moon window ID borrow-here|return-borrowed\n\
 moon window ID pin|unpin|scratchpad-stash|scratchpad-show|scratchpad-hide|scratchpad-release\n\
 moon pin|unpin|toggle-pin     Keep a float visible across workspaces on its monitor\n\
 moon scratchpad stash|show|hide|release|toggle\n\
@@ -510,6 +513,8 @@ mod tests {
             serde_json::json!({"type":"move-to-workspace","workspace":"Web Browsing","follow":true})
         );
         for action in [
+            "borrow-here",
+            "return-borrowed",
             "pin",
             "unpin",
             "scratchpad-stash",
@@ -521,6 +526,7 @@ mod tests {
         ] {
             let request = window_request(&["42", action].map(str::to_owned), &catalog).unwrap();
             assert_eq!(request["action"], serde_json::json!({"type":action}));
+            moon_core::protocol::Request::parse(&request.to_string()).unwrap();
         }
         let mut pair = catalog.clone();
         pair["windows"].as_array_mut().unwrap().push(

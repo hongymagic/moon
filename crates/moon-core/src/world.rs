@@ -1,4 +1,5 @@
 //! Single-writer state machine. Every OS effect is described by a Plan.
+mod borrow;
 mod launch;
 mod overlays;
 mod tabs;
@@ -183,6 +184,8 @@ pub struct World {
     pub active: BTreeMap<MonitorId, WorkspaceId>,
     pub focused: Option<WindowId>,
     pub active_monitor: MonitorId,
+    #[serde(skip)]
+    loan: Option<borrow::Loan>,
     pub paused: bool,
     #[serde(default)]
     pub native_fullscreen: Option<(WindowId, MonitorId)>,
@@ -413,6 +416,7 @@ impl World {
             active,
             focused: None,
             active_monitor,
+            loan: None,
             paused: false,
             native_fullscreen: None,
             fullscreen_presenters: BTreeMap::new(),
@@ -445,7 +449,8 @@ impl World {
     }
     /// Logical visibility independent of native minimization and game suspension.
     pub fn window_visible(&self, window: &WindowState) -> bool {
-        window.pinned
+        self.borrowed_window() == Some(window.info.id)
+            || window.pinned
             || (window.scratchpad.is_none_or(|s| s.shown)
                 && self.workspace_visible(window.workspace)
                 && self.active_tab(window.info.id) == window.info.id)
@@ -786,8 +791,10 @@ impl World {
                 continue;
             }
             let (layout, _) = self.planned_tiles(workspace, monitor);
-            for (&id, window) in
-                self.windows.iter().filter(|(_, w)| w.workspace == workspace.id && !w.suspended)
+            for (&id, window) in self
+                .windows
+                .iter()
+                .filter(|(_, w)| self.displayed_workspace(w) == workspace.id && !w.suspended)
             {
                 if self.games.sessions.contains_key(&id) {
                     continue;
@@ -820,15 +827,19 @@ impl World {
         workspace: &Workspace,
         monitor: &Monitor,
     ) -> (BTreeMap<WindowId, Rect>, Vec<Rect>) {
-        let gaps = self.config.gaps_for(workspace.id.index(), &monitor.name);
-        let gap = (f64::from(gaps.inner) * monitor.scale).round() as i32;
-        let area = self.tiling_area(workspace.id);
         // Compose the same complete tree that will receive arriving windows.
         // Removing a minimized sibling first can collapse a nested split and
         // change how much room is reserved for the rest of that group.
         let mut tree = Cow::Borrowed(&workspace.tree);
         let pending = self.project_reservations(workspace.id, &mut tree);
         self.exclude_unavailable(workspace.id, &mut tree);
+        self.project_loan(workspace.id, &mut tree);
+        if tree.is_empty() {
+            return Default::default();
+        }
+        let gaps = self.config.gaps_for(workspace.id.index(), &monitor.name);
+        let gap = (f64::from(gaps.inner) * monitor.scale).round() as i32;
+        let area = self.tiling_area(workspace.id);
         let cap = self.config.single_window_max_width;
         let area = if cap > 0 && tree.len() == 1 {
             area.centered(Size {
@@ -862,13 +873,18 @@ impl World {
                 .is_some_and(|w| self.games.covers(self.workspaces[w.workspace.index()].monitor))
     }
     pub fn can_drop(&self, id: WindowId) -> bool {
-        self.can_manage(id) && !self.windows[&id].floating && self.active_tab(id) == id
+        self.borrowed_window() != Some(id)
+            && self.can_manage(id)
+            && !self.windows[&id].floating
+            && self.active_tab(id) == id
     }
     pub fn can_pin(&self, id: WindowId) -> bool {
-        self.can_manage(id) && self.windows[&id].scratchpad.is_none()
+        self.borrowed_window() != Some(id)
+            && self.can_manage(id)
+            && self.windows[&id].scratchpad.is_none()
     }
     pub fn can_stash(&self, id: WindowId) -> bool {
-        self.can_manage(id) && !self.windows[&id].pinned
+        self.borrowed_window() != Some(id) && self.can_manage(id) && !self.windows[&id].pinned
     }
     fn layout_eligible(&self, window: &WindowState) -> bool {
         !window.app_dialog
@@ -885,6 +901,9 @@ impl World {
             })
     }
     fn exclude_unavailable(&self, workspace: WorkspaceId, tree: &mut Cow<'_, Tree>) {
+        if tree.is_empty() {
+            return;
+        }
         // Keep the saved slot, but give desktop siblings its space and skip it
         // during directional navigation while the game owns its window.
         for (&id, window) in &self.windows {
@@ -969,10 +988,14 @@ impl World {
     fn set_focus(&mut self, id: Option<WindowId>) {
         let id = id.filter(|id| self.windows.get(id).is_some_and(|w| !w.suspended));
         self.focused = id;
+        let borrowed = self.borrowed_window();
         if let Some(id) = id
             && let Some(window) = self.windows.get_mut(&id)
         {
             window.last_focus = self.revision;
+            if borrowed == Some(id) {
+                return;
+            }
             let workspace = &mut self.workspaces[window.workspace.index()];
             workspace.focused = Some(id);
             self.active_monitor = workspace.monitor;
@@ -1028,6 +1051,10 @@ impl World {
             })
     }
     fn switch_workspace(&mut self, id: WorkspaceId) {
+        // Apps on switch must see the returning tile before matching its saved slots.
+        if self.loan.is_some_and(|loan| loan.host != id) {
+            self.end_loan();
+        }
         let monitor = self.workspaces[id.index()].monitor;
         self.active.insert(monitor, id);
         self.active_monitor = monitor;
@@ -1177,7 +1204,9 @@ impl World {
         }
         // Tree order for tiles, then stable WindowId order for floats. Recency
         // changes on every focus event, so sorting by it would trap a cycle.
-        let mut order = self.workspaces[workspace.index()].tree.windows();
+        let mut tree = Cow::Borrowed(&self.workspaces[workspace.index()].tree);
+        self.project_loan(workspace, &mut tree);
+        let mut order = tree.windows();
         order.extend(self.windows.iter().filter_map(|(&id, window)| {
             (window.floating
                 && self.window_visible(window)
@@ -1224,6 +1253,19 @@ impl World {
         target: Option<WindowId>,
     ) -> Result<(), String> {
         let focused = target.or(self.focused);
+        if focused.is_some()
+            && focused == self.borrowed_window()
+            && command.layout_label().is_some()
+            && !matches!(
+                command,
+                Command::Balance
+                    | Command::ScratchpadShow
+                    | Command::ScratchpadHide
+                    | Command::ScratchpadToggle
+            )
+        {
+            return Err("Return the borrowed window before changing its layout".into());
+        }
         match command {
             Command::FocusNext | Command::FocusPrevious => {
                 self.cycle_focus(command == Command::FocusPrevious);
@@ -1231,8 +1273,10 @@ impl World {
             Command::Focus(direction) => {
                 let neighbor = focused.and_then(|id| {
                     let window = &self.windows[&id];
-                    let mut tree = Cow::Borrowed(&self.workspaces[window.workspace.index()].tree);
-                    self.exclude_unavailable(window.workspace, &mut tree);
+                    let workspace = self.displayed_workspace(window);
+                    let mut tree = Cow::Borrowed(&self.workspaces[workspace.index()].tree);
+                    self.exclude_unavailable(workspace, &mut tree);
+                    self.project_loan(workspace, &mut tree);
                     tree.neighbor(id, direction, &|id| self.windows[&id].last_focus)
                 });
                 if let Some(next) = neighbor {
@@ -1472,6 +1516,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
         Event::LaunchWorkspace(_)
             | Event::WindowAction {
                 action: crate::command::WindowAction::Focus
+                    | crate::command::WindowAction::BorrowHere
                     | crate::command::WindowAction::ScratchpadShow
                     | crate::command::WindowAction::MoveToWorkspace { follow: true, .. },
                 ..
@@ -1607,6 +1652,17 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             next.fullscreen_presenters = presenters;
             next.games = games;
         }
+        // A temporary split may be too small for either app. Try the
+        // unmodified layout before changing any permanent tile to a float.
+        Event::PlacementRejected(id)
+            if next.loan.is_some_and(|loan| {
+                next.windows
+                    .get(&id)
+                    .is_some_and(|w| !w.floating && next.displayed_workspace(w) == loan.host)
+            }) =>
+        {
+            next.end_loan();
+        }
         Event::PlacementRejected(id) => {
             if let Some(window) = next.windows.get_mut(&id)
                 && !window.floating
@@ -1643,6 +1699,13 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
                     }
                 }
                 WindowAction::SelectTab => next.select_tab(id)?,
+                WindowAction::BorrowHere => next.borrow_here(id)?,
+                WindowAction::ReturnBorrowed => {
+                    if next.borrowed_window() != Some(id) {
+                        return Err("This window is no longer borrowed. Refresh Overview.".into());
+                    }
+                    next.end_loan();
+                }
                 WindowAction::Focus => {
                     next.focus_window(id);
                 }
@@ -1657,6 +1720,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             }
         }
         Event::ConfigChanged(config) => {
+            next.end_loan();
             let mut rebuilt = World::with_previous(*config, next.monitors.clone(), Some(&next))?;
             rebuilt.disconnected_workspaces.retain(|name, _| {
                 rebuilt.config.workspaces.iter().find(|w| &w.name == name).is_some_and(|new| {
@@ -1728,10 +1792,20 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
         }
         Event::MonitorsChanged(monitors) => {
             validate_monitors(&monitors)?;
+            if let Some(loan) = next.loan {
+                let home = next.windows[&loan.id].workspace;
+                if [home, loan.host]
+                    .iter()
+                    .any(|ws| !monitors.iter().any(|m| m.id == next.workspaces[ws.index()].monitor))
+                {
+                    next.end_loan();
+                }
+            }
             next.update_monitors(world, monitors)?;
         }
     }
     next.detach_unavailable_tabs();
+    next.reconcile_loan();
     if edit
         || (!world.config.workspace_launch.is_empty()
             && world.tab_groups != next.tab_groups

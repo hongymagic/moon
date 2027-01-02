@@ -176,7 +176,7 @@ impl Request {
                 Some(
                     "focus" | "float" | "tile" | "pin" | "unpin" | "scratchpad-stash"
                     | "scratchpad-show" | "scratchpad-hide" | "scratchpad-release" | "select-tab"
-                    | "remove-from-group",
+                    | "remove-from-group" | "borrow-here" | "return-borrowed",
                 ) => &["type"],
                 Some("group-with") => &["type", "target"],
                 Some("move-to-workspace") => &["type", "workspace", "follow"],
