@@ -105,6 +105,47 @@ function Test-WorkspaceTabs([long]$Editor,[long]$Browser,[long]$Terminal) {
     Record-Pass 'one grouped tile cycles in place and Undo restores the neighboring windows'
 }
 
+function Test-TileShare([long]$Source, [long]$Neighbor) {
+    foreach ($axis in @('width','height')) {
+        if ($axis -eq 'height') {
+            $catalog = Invoke-Moon query desktop
+            $result = Invoke-PublicRequest @{
+                version=1; id='share'; method='tile-drop'; generation=$catalog.generation; revision=$catalog.revision
+                source=(Get-WorkspaceTarget $catalog $Source)
+                target=(Get-WorkspaceTarget $catalog $Neighbor)
+                zone='top'; preview=$false
+            }
+            if (!$result.ok) { throw "Could not create a vertical split. $($result.error)" }
+            Wait-WorkspaceLayout
+        }
+        $null = Invoke-Moon window $Source focus
+        Wait-Until -Description 'focus on tile for resizing' -Condition { (Invoke-Moon query world).focused -eq $Source }
+        $null = Invoke-Moon balance
+        Wait-WorkspaceLayout
+        foreach ($expected in @((2/3), (1/3), 0.5)) {
+            $before = @(Invoke-Moon query windows | Where-Object visible | Sort-Object id)
+            $null = Invoke-Moon cycle-share $axis
+            Wait-WorkspaceLayout
+            $tiles = @(Invoke-Moon query windows | Where-Object visible)
+            $first = ($tiles | Where-Object id -eq $Source).rect.$axis
+            $second = ($tiles | Where-Object id -eq $Neighbor).rect.$axis
+            if ($tiles.Count -ne 2 -or $first -le 0 -or $second -le 0 -or
+                [Math]::Abs($first - $expected * ($first + $second)) -gt 1) {
+                throw "Unexpected $axis after cycling the focused tile."
+            }
+        }
+        $other = if ($axis -eq 'width') { 'height' } else { 'width' }
+        $null = Invoke-Moon cycle-share $other
+        $null = Invoke-Moon undo
+        Wait-WorkspaceLayout
+        $after = @(Invoke-Moon query windows | Where-Object visible | Sort-Object id)
+        if (($before | ConvertTo-Json -Depth 8 -Compress) -ne ($after | ConvertTo-Json -Depth 8 -Compress)) {
+            throw "Undo lost the previous $axis after a no-op on the other axis."
+        }
+    }
+    Record-Pass 'tile width and height cycle through thirds and half with one-step Undo'
+}
+
 function Test-WorkspaceTools {
     Wait-WorkspaceLayout
     $tiles = @(Invoke-Moon query windows | Sort-Object { $_.rect.x })
@@ -211,10 +252,13 @@ function Test-WorkspaceTools {
     Wait-WorkspaceLayout
     Test-WorkspaceTabs $a $c $b
 
-    foreach ($id in @($b,$c,$d)) {
+    foreach ($id in @($c,$d)) {
         $null = Invoke-Moon window $id move-to-workspace 2
         Wait-WorkspaceLayout
     }
+    Test-TileShare $a $b
+    $null = Invoke-Moon window $b move-to-workspace 2
+    Wait-WorkspaceLayout
     Test-WorkspaceDrop $a $b 'center'
     Record-Pass 'both swap destinations match unequal cross-workspace frames and Undo restores all four windows'
     $alone = @(Invoke-Moon query windows | Where-Object visible)

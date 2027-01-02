@@ -570,10 +570,10 @@ fn both_swap_previews_survive_a_loan_and_a_history_round_trip() -> Result<()> {
             action: WindowAction::MoveToWorkspace { workspace: "2".into(), follow: false },
         })?;
         f.event(Event::WindowFocused(a))?;
-        f.event(Event::Command(Command::Resize { axis: Axis::Horizontal, delta: 0.1 }))?;
+        f.event(Event::Command(Command::CycleShare(Axis::Horizontal)))?;
         let original = (window_rect(a)?, window_rect(b)?);
         let usable = f64::from(original.0.width + original.1.width);
-        assert!(original.0.width.abs_diff((usable * 0.6).round() as i32) <= 1);
+        assert!(original.0.width.abs_diff((usable * (2.0 / 3.0)).round() as i32) <= 1);
         assert!(!visible_on_screen(c, &f.world.monitors));
         let before = f.world.clone();
         let swap = Event::TileDrop { id: a, target: b, zone: DropZone::Center };

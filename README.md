@@ -48,11 +48,14 @@ and `moon focus previous` to cycle through tiled windows in layout order, then
 floating windows. The cycle wraps on the current workspace and skips minimized
 windows and games. Bind these actions under **Settings → Shortcuts**.
 
-Bind `cycle-share width` or `cycle-share height` in **Settings → Shortcuts**.
-The focused branch grows to the next preset in its nearest split on that axis.
-From half it moves to two thirds, then wraps to one third. The other branches
-keep their proportions. Moon skips presets that would make a sibling too small.
-If none fits, the split and Undo stay unchanged.
+Use `moon cycle-share width` to give the focused tile one third, half or two
+thirds of its nearest horizontal split. `moon cycle-share height` does the
+same vertically. Each press picks the next larger size, wrapping after two
+thirds. Moon keeps the proportions of neighboring tiles and skips sizes
+that would shrink one below its minimum. If Apps on switch is still opening
+apps here, wait for the outlines to clear. With no eligible split, nothing
+changes and **Ctrl + Alt + Z** still undoes your previous edit. Bind these
+actions under **Settings → Shortcuts**.
 
 On a wide display, set **General → Maximum width for a single tile** to a value
 from 320 to 16,384 logical pixels. Moon centers a lone tile, including when
@@ -65,6 +68,8 @@ single-window-max-width = 1200
 
 [bindings]
 "alt+ctrl+b" = ["balance"]
+"alt+ctrl+w" = ["cycle-share width"]
+"alt+ctrl+e" = ["cycle-share height"]
 "alt+ctrl+n" = ["focus next"]
 "alt+ctrl+p" = ["focus previous"]
 ```

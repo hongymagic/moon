@@ -168,7 +168,8 @@ impl Command {
         Some(match self {
             Self::Move(_) => "Move window",
             Self::Resize { .. } => "Resize window",
-            Self::CycleShare(_) => "Cycle split share",
+            Self::CycleShare(Axis::Horizontal) => "Cycle tile width",
+            Self::CycleShare(Axis::Vertical) => "Cycle tile height",
             Self::Balance => "Balance layout",
             Self::ToggleDirection | Self::Direction(_) => "Change split direction",
             Self::ToggleFloating | Self::SetFloating | Self::SetTiling => "Change floating state",
@@ -282,15 +283,25 @@ mod tests {
     }
 
     #[test]
+    fn cycle_share_requires_one_axis() {
+        assert_eq!("cycle-share width".parse(), Ok(Command::CycleShare(Axis::Horizontal)));
+        assert_eq!("cycle-share height".parse(), Ok(Command::CycleShare(Axis::Vertical)));
+        for command in [
+            "cycle-share",
+            "cycle-share bigger",
+            "cycle-share area",
+            "cycle-share width 50%",
+            "cycle-share width 25%",
+        ] {
+            assert!(command.parse::<Command>().is_err());
+        }
+    }
+
+    #[test]
     fn workspace_navigation_and_balance_accept_only_their_own_arguments() {
         assert_eq!("focus next".parse(), Ok(Command::FocusNext));
         assert_eq!("focus previous".parse(), Ok(Command::FocusPrevious));
         assert_eq!("focus prev".parse(), Ok(Command::FocusPrevious));
-        assert_eq!("cycle-share width".parse(), Ok(Command::CycleShare(Axis::Horizontal)));
-        assert_eq!("cycle-share height".parse(), Ok(Command::CycleShare(Axis::Vertical)));
-        for text in ["cycle-share", "cycle-share area", "cycle-share width 25%"] {
-            assert!(text.parse::<Command>().is_err());
-        }
         assert_eq!("balance".parse(), Ok(Command::Balance));
         for text in ["focus next next", "move next", "focus --direction prev", "balance all"] {
             assert!(text.parse::<Command>().is_err(), "{text}");

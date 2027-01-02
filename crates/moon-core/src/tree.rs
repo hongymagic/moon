@@ -467,50 +467,68 @@ impl Tree {
         }
     }
 
-    /// Cycles the focused branch's share along `axis` through the presets
-    /// 1/3, 1/2 and 2/3, preserving the relative shares of every sibling.
-    /// Returns false (without mutating) when no preset fits the split.
-    pub fn cycle_share(&mut self, window: WindowId, axis: Axis) -> bool {
-        let Some((target, parent)) = self.resize_target(window, axis, None) else {
-            return false;
-        };
-        let children = self.children(parent).to_vec();
-        let index = self.index_in_parent(target);
-        let mut shares: Vec<f64> = children.iter().map(|&child| self.node(child).share).collect();
-        let current = shares[index];
-        let others_sum = shares.iter().sum::<f64>() - current;
-        if others_sum <= SHARE_EPSILON {
-            return false;
-        }
+    /// Cycle within the nearest visible split. Keep hidden slots at their saved
+    /// weights, since removing them for layout normalizes the remaining shares.
+    pub(crate) fn cycle_share(
+        &mut self,
+        window: WindowId,
+        axis: Axis,
+        available: &dyn Fn(WindowId) -> bool,
+        fits: impl Fn(&Self) -> bool,
+    ) -> bool {
         const PRESETS: [f64; 3] = [1.0 / 3.0, 0.5, 2.0 / 3.0];
-
-        let fits = |preset: f64| -> bool {
-            let factor = (1.0 - preset) / others_sum;
-            shares
-                .iter()
-                .enumerate()
-                .all(|(i, &share)| i == index || share * factor >= MIN_SHARE - f64::EPSILON)
+        let Some(mut target) = self.leaves.get(&window).copied() else { return false };
+        let siblings = loop {
+            let Some(parent) = self.node(target).parent else { return false };
+            if self.axis(parent) == axis {
+                let others: Vec<_> = self
+                    .children(parent)
+                    .iter()
+                    .copied()
+                    .filter(|&node| {
+                        node != target
+                            && self
+                                .recent_visible_leaf(node, &|id| available(id).then_some(0))
+                                .is_some()
+                    })
+                    .map(|node| (node, self.node(node).share))
+                    .collect();
+                if !others.is_empty() {
+                    break others;
+                }
+            }
+            target = parent;
         };
-
-        let preset =
-            PRESETS.into_iter().find(|&p| p > current + SHARE_EPSILON && fits(p)).or_else(|| {
-                PRESETS.into_iter().find(|&p| fits(p) && (p - current).abs() > SHARE_EPSILON)
-            });
-        let Some(preset) = preset else {
-            return false;
-        };
-
-        let factor = (1.0 - preset) / others_sum;
-        shares[index] = preset;
-        for (i, share) in shares.iter_mut().enumerate() {
-            if i != index {
-                *share *= factor;
+        let others: f64 = siblings.iter().map(|&(_, share)| share).sum();
+        let old = self.node(target).share;
+        let visible = old + others;
+        let current = old / visible;
+        let start = PRESETS.partition_point(|&v| v <= current + SHARE_EPSILON);
+        for &preset in PRESETS[start..].iter().chain(&PRESETS[..start]) {
+            let next = preset * visible;
+            let scale = (visible - next) / others;
+            // Clamping individual siblings would change their relative sizes.
+            if (preset - current).abs() <= SHARE_EPSILON
+                || next + SHARE_EPSILON < old.min(MIN_SHARE)
+                || siblings
+                    .iter()
+                    .any(|&(_, share)| share * scale + SHARE_EPSILON < share.min(MIN_SHARE))
+            {
+                continue;
+            }
+            self.node_mut(target).share = next;
+            for &(node, share) in &siblings {
+                self.node_mut(node).share = share * scale;
+            }
+            if fits(self) {
+                return true;
+            }
+            self.node_mut(target).share = old;
+            for &(node, share) in &siblings {
+                self.node_mut(node).share = share;
             }
         }
-        for (&child, &share) in children.iter().zip(&shares) {
-            self.node_mut(child).share = share;
-        }
-        true
+        false
     }
 
     /// Grows or shrinks a window along `axis` by `delta`, a fraction of the
@@ -1460,20 +1478,90 @@ mod tests {
     }
 
     #[test]
+    fn cycle_share_uses_the_next_larger_preset_then_wraps() {
+        let mut tree = tree_with(2);
+        for expected in [667, 333, 500, 667] {
+            assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
+            assert_eq!(rect_of(&tree, 1).width, expected);
+            tree.check().unwrap();
+        }
+        assert!(tree.resize(window(1), Axis::Horizontal, -0.25, None));
+        assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
+        assert_eq!(rect_of(&tree, 1).width, 500);
+        tree.toggle_direction(Some(window(2)));
+        tree.insert(window(3), Some(window(2)));
+        let untouched = rect_of(&tree, 1);
+        for expected in [400, 200, 300] {
+            assert!(tree.cycle_share(window(3), Axis::Vertical, &|_| true, |_| true));
+            assert_eq!(rect_of(&tree, 3).height, expected);
+            assert_eq!(rect_of(&tree, 1), untouched);
+            tree.check().unwrap();
+        }
+    }
+
+    #[test]
+    fn cycle_share_preserves_gaps_and_sibling_proportions_across_nested_splits() {
+        let mut tree = tree_with(3);
+        for (anchor, id) in [(1, 4), (3, 5)] {
+            tree.toggle_direction(Some(window(anchor)));
+            tree.insert(window(id), Some(window(anchor)));
+        }
+        tree.resize(window(5), Axis::Vertical, 0.1, None);
+        tree.resize(window(3), Axis::Horizontal, 0.1, Some(Side::Before));
+        let before = tree.layout(AREA, 8);
+        let widths =
+            |rects: &[(WindowId, Rect)]| f64::from(rects[2].1.width) / f64::from(rects[3].1.width);
+        assert!(tree.cycle_share(window(4), Axis::Horizontal, &|_| true, |_| true));
+        let after = tree.layout(AREA, 8);
+        assert_eq!(after[0].1.width, 492);
+        assert_eq!(after[1].1.width, 492);
+        assert!((widths(&before) - widths(&after)).abs() < 0.005);
+        for ((id, a), (next, b)) in before.iter().zip(&after) {
+            assert_eq!((id, a.y, a.height), (next, b.y, b.height));
+        }
+        for (left, right) in [(0, 2), (2, 3)] {
+            assert_eq!(after[left].1.x + after[left].1.width + 8, after[right].1.x);
+        }
+        assert_eq!(after[3].1.x + after[3].1.width, AREA.width);
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn cycle_share_skips_too_small_siblings_and_preserves_exact_no_ops() {
+        let mut tree = tree_with(10);
+        for expected in [333, 500, 333] {
+            assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
+            assert_eq!(rect_of(&tree, 1).width, expected);
+            tree.check().unwrap();
+        }
+        for count in [1, 13, 15, 24] {
+            let mut tree = tree_with(count);
+            if count == 13 {
+                assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
+            }
+            let before = tree.clone();
+            for axis in [Axis::Horizontal, Axis::Vertical] {
+                assert!(!tree.cycle_share(window(1), axis, &|_| true, |_| true));
+                assert_eq!(tree, before);
+            }
+        }
+    }
+
+    #[test]
     fn cycle_share_walks_through_thirds_and_halves() {
         let mut tree = tree_with(2);
         assert_eq!(rect_of(&tree, 1).width, 500);
 
-        assert!(tree.cycle_share(window(1), Axis::Horizontal));
+        assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
         assert!(rect_of(&tree, 1).width > rect_of(&tree, 2).width);
 
-        assert!(tree.cycle_share(window(1), Axis::Horizontal));
+        assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
         assert!(rect_of(&tree, 1).width < rect_of(&tree, 2).width);
 
-        assert!(tree.cycle_share(window(1), Axis::Horizontal));
+        assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
         assert_eq!(rect_of(&tree, 1).width, 500);
 
-        assert!(!tree.cycle_share(window(1), Axis::Vertical));
+        assert!(!tree.cycle_share(window(1), Axis::Vertical, &|_| true, |_| true));
         tree.check().unwrap();
     }
 
@@ -1482,7 +1570,7 @@ mod tests {
         let mut tree = tree_with(20);
         let before = tree.clone();
 
-        assert!(!tree.cycle_share(window(1), Axis::Horizontal));
+        assert!(!tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
 
         assert_eq!(tree, before);
         tree.check().unwrap();
@@ -1497,7 +1585,7 @@ mod tests {
         let layout = |tree: &Tree| tree.layout(area, 10);
         let before = layout(&tree);
         assert_eq!((before[0].1.width, before[1].1.width), (460, 340));
-        assert!(tree.cycle_share(window(4), Axis::Horizontal));
+        assert!(tree.cycle_share(window(4), Axis::Horizontal, &|_| true, |_| true));
         let after = layout(&tree);
         assert_eq!(
             after,
@@ -1509,7 +1597,7 @@ mod tests {
             ]
         );
         for expected in [407, 203, 305] {
-            assert!(tree.cycle_share(window(4), Axis::Vertical));
+            assert!(tree.cycle_share(window(4), Axis::Vertical, &|_| true, |_| true));
             let next = layout(&tree);
             assert_eq!(next[..2], after[..2]);
             assert_eq!(next[3].1.height, expected);
@@ -1523,7 +1611,7 @@ mod tests {
     fn cycle_skips_two_thirds_if_seven_siblings_cannot_share_the_rest() {
         let mut tree = tree_with(8);
         for expected in [333, 500, 333] {
-            assert!(tree.cycle_share(window(1), Axis::Horizontal));
+            assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
             assert_eq!(rect_of(&tree, 1).width, expected);
             tree.check().unwrap();
         }

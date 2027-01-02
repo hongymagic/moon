@@ -187,11 +187,8 @@ fn describe(command: &Command, after: Option<&World>) -> String {
             *delta,
             after.is_some(),
         ),
-        CycleShare(axis) => format!(
-            "{} tile {}",
-            verb("Cycle", "Cycled"),
-            if *axis == Axis::Horizontal { "width" } else { "height" }
-        ),
+        CycleShare(Axis::Horizontal) => verb("Cycle tile width", "Changed tile width").into(),
+        CycleShare(Axis::Vertical) => verb("Cycle tile height", "Changed tile height").into(),
         Balance => verb("Balance layout", "Balanced layout").into(),
         ToggleDirection => match after {
             None => "Switch split direction",
