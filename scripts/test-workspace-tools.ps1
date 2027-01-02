@@ -65,15 +65,32 @@ function Test-WorkspaceTools {
     Wait-Until -Description 'next tile in layout order' -Condition { (Invoke-Moon query world).focused -eq $c }
     $null = Invoke-Moon focus previous
     Wait-Until -Description 'previous tile in layout order' -Condition { (Invoke-Moon query world).focused -eq $b }
+    $original = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
     $null = Invoke-Moon resize width '+5%'
     Wait-WorkspaceLayout
     $unequal = Invoke-Moon query windows | ForEach-Object { $_.rect.width } | Measure-Object -Maximum -Minimum
     if ($unequal.Maximum - $unequal.Minimum -le 2) { throw 'Fixture resize did not change the split.' }
+    $resized = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
     $null = Invoke-Moon balance
     Wait-WorkspaceLayout
     $sizes = Invoke-Moon query windows | ForEach-Object { $_.rect.width } | Measure-Object -Maximum -Minimum
     if ($sizes.Maximum - $sizes.Minimum -gt 2) { throw 'Balance left unequal tiles.' }
     Record-Pass 'workspace-local cycling and balance match the native layout'
+
+    $balanced = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+    foreach ($edit in @(
+        @{command='undo'; expected=$resized}
+        @{command='undo'; expected=$original}
+        @{command='redo'; expected=$resized}
+        @{command='redo'; expected=$balanced}
+    )) {
+        $null = Invoke-Moon $edit.command
+        Wait-WorkspaceLayout
+        $current = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+        if ($current -ne $edit.expected) { throw "Layout history failed to restore all four positions after $($edit.command)." }
+    }
+    if ((Invoke-Moon query undo).redo_label) { throw 'Redo stayed available past the newest edit.' }
+    Record-Pass 'two Undo and two Redo operations restore the four native frames in order'
 
     $report = Invoke-Moon query report
     if ($report.windows.Count -ne 4 -or $report.mismatches -ne 0 -or $report.unavailable -ne 0 -or $report.switch_pending) {

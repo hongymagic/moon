@@ -44,6 +44,7 @@ pub enum Command {
     Settings,
     Overview,
     Undo,
+    Redo,
     Mode(String),
     Exec(String),
     Ignore,
@@ -148,6 +149,7 @@ impl FromStr for Command {
             ["settings"] => Ok(Self::Settings),
             ["overview" | "window-search"] => Ok(Self::Overview),
             ["undo" | "layout-undo"] => Ok(Self::Undo),
+            ["redo" | "layout-redo"] => Ok(Self::Redo),
             ["mode", name] => Ok(Self::Mode((*name).into())),
             ["ignore"] => Ok(Self::Ignore),
             ["exec" | "shell-exec", ..] if words.len() > 1 => Ok(Self::Exec(args.into())),
@@ -156,7 +158,7 @@ impl FromStr for Command {
     }
 }
 
-/// Deliberate layout edits eligible for the single in-memory undo checkpoint.
+/// Deliberate layout edits eligible for in-memory layout history.
 impl Command {
     pub fn layout_label(&self) -> Option<&'static str> {
         Some(match self {
