@@ -43,6 +43,44 @@ pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+/// PID and creation time cannot distinguish two windows of the same process
+/// that reuse a handle. A property belongs to one native window lifetime.
+pub struct ScratchpadIdentity {
+    id: WindowId,
+    key: Vec<u16>,
+}
+
+impl ScratchpadIdentity {
+    pub fn attach(id: WindowId) -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let key = wide(&format!(
+            "Moon.Scratchpad.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // A nonzero sentinel keeps both the name and process memory private.
+        unsafe {
+            SetPropW(hwnd(id), PCWSTR(key.as_ptr()), Some(HANDLE(std::ptr::dangling_mut())))?;
+        }
+        Ok(Self { id, key })
+    }
+
+    pub fn current(&self) -> bool {
+        unsafe { GetPropW(hwnd(self.id), PCWSTR(self.key.as_ptr())).0 == std::ptr::dangling_mut() }
+    }
+}
+
+impl Drop for ScratchpadIdentity {
+    fn drop(&mut self) {
+        if self.current() {
+            unsafe {
+                let _ = RemovePropW(hwnd(self.id), PCWSTR(self.key.as_ptr()));
+            }
+        }
+    }
+}
+
 /// A process-wide cached activation factory can outlive the last apartment
 /// and point into an unloaded DLL when a later desktop starts. Acquire a
 /// scoped factory and let callers retain only their own settings instance.

@@ -284,6 +284,21 @@ have no live thumbnail. Showing a window on a different workspace leaves
 the app's remembered destination intact. Restore minimized windows before
 using these actions. Games, fullscreen windows and app dialogs are excluded.
 
+To reach one stashed window directly, open its **Options** in Overview.
+Enter a **Scratchpad name** such as `Build shell` and choose **Save name**.
+Then choose **Shortcuts → Add shortcut → Show or hide a named scratchpad
+window** and enter the same name. The command is `scratchpad toggle Build shell`.
+It hides any other scratchpad window and shows this one here. Press again
+to hide it. The unnamed command still rotates through the stash.
+
+Names are unique ignoring case. Use up to 32 letters, numbers, spaces,
+hyphens or underscores. A name appears in Overview and its search results.
+Use `moon window ID scratchpad-name Build shell` to set or change it, or
+`moon window ID scratchpad-clear-name` to remove it. Releasing or closing
+the window frees the name. A saved shortcut survives a Moon restart. Name
+the window again to use it. An unavailable name reports an error and leaves
+other windows alone.
+
 Hover over a workspace button to see its layout. Once the preview opens,
 move along the row to compare workspaces. The outline marks the focused
 window. Tiles show app icons or initials and, when space allows, app names.

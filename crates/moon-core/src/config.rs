@@ -619,6 +619,7 @@ impl Config {
                     | Command::ScratchpadShow
                     | Command::ScratchpadHide
                     | Command::ScratchpadToggle
+                    | Command::ScratchpadToggleNamed(_)
                     | Command::ScratchpadRelease
                         if window_rule =>
                     {
@@ -1181,6 +1182,7 @@ startup = ['recent-workspace', 'move-workspace left']
             "scratchpad show",
             "scratchpad hide",
             "scratchpad toggle",
+            "scratchpad toggle terminal",
             "scratchpad release",
         ] {
             assert!(rule(name).unwrap_err().to_string().contains("interactive window command"));

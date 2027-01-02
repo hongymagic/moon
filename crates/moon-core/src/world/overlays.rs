@@ -59,6 +59,7 @@ impl World {
         let window = self.windows.get_mut(&id).unwrap();
         window.pinned = false;
         window.scratchpad = None;
+        window.scratchpad_name = None;
         true
     }
 
@@ -83,7 +84,7 @@ impl World {
         }
     }
 
-    pub(super) fn shown_scratchpad(&self) -> Option<WindowId> {
+    pub fn shown_scratchpad(&self) -> Option<WindowId> {
         self.windows.iter().find_map(|(&id, w)| w.scratchpad.is_some_and(|s| s.shown).then_some(id))
     }
 
@@ -104,6 +105,38 @@ impl World {
         if !self.can_stash(id) || self.windows[&id].scratchpad.is_none() {
             return Err("This scratchpad window is unavailable".into());
         }
+        Ok(())
+    }
+
+    fn scratchpad_by_name(&self, name: &str) -> Option<WindowId> {
+        let wanted = name.to_lowercase();
+        self.windows.iter().find_map(|(&id, window)| {
+            window
+                .scratchpad_name
+                .as_ref()
+                .is_some_and(|value| value.to_lowercase() == wanted)
+                .then_some(id)
+        })
+    }
+
+    pub fn named_scratchpad(&self, name: &str) -> Result<WindowId, String> {
+        crate::command::validate_scratchpad_name(name)?;
+        self.scratchpad_by_name(name).ok_or_else(|| {
+            format!("Scratchpad “{name}” is unavailable. Name a stashed window in Overview.")
+        })
+    }
+
+    pub(super) fn set_scratchpad_name(&mut self, id: WindowId, name: String) -> Result<(), String> {
+        self.check_scratchpad(id)?;
+        if !name.is_empty() {
+            crate::command::validate_scratchpad_name(&name)?;
+            if self.scratchpad_by_name(&name).is_some_and(|other| other != id) {
+                return Err(format!(
+                    "Another scratchpad window already uses “{name}”. Choose a different name."
+                ));
+            }
+        }
+        self.windows.get_mut(&id).unwrap().scratchpad_name = (!name.is_empty()).then_some(name);
         Ok(())
     }
 
@@ -162,7 +195,9 @@ impl World {
                 return Err("End game mode before releasing a scratchpad window here".into());
             }
             self.place_overlay(id, self.current_workspace());
-            self.windows.get_mut(&id).unwrap().scratchpad = None;
+            let window = self.windows.get_mut(&id).unwrap();
+            window.scratchpad = None;
+            window.scratchpad_name = None;
             self.choose_floating(id, false);
         }
         Ok(())
