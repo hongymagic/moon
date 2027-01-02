@@ -238,11 +238,7 @@ pub fn catalog(
         });
         let mut rules = Vec::new();
         for (index, rule) in world.config.rules.iter().enumerate() {
-            if !rule
-                .matches
-                .iter()
-                .any(|m| m.matches(&window.info.process, &window.info.class, &window.info.title))
-            {
+            if !rule.applies_to(&window.info.process, &window.info.class, &window.info.title) {
                 continue;
             }
             if rules.len() == 16 {
@@ -1007,6 +1003,7 @@ mod tests {
         )
         .world;
         world.config.rules.push(crate::config::Rule {
+            enabled: true,
             game_mode: None,
             commands: vec!["set-floating".into()],
             matches: vec![

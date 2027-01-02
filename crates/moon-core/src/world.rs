@@ -517,7 +517,7 @@ impl World {
     fn window_commands(&self, info: &WindowInfo) -> Result<Vec<RuleCommand>, String> {
         let mut commands = Vec::new();
         for (index, rule) in self.config.rules.iter().enumerate() {
-            if rule.matches.iter().any(|m| m.matches(&info.process, &info.class, &info.title)) {
+            if rule.applies_to(&info.process, &info.class, &info.title) {
                 for text in &rule.commands {
                     for command in self.config.commands(text)? {
                         commands.push(RuleCommand { number: index + 1, command });
@@ -2108,6 +2108,59 @@ mod tests {
         *world = reduce(world, event).unwrap().world;
     }
 
+    #[test]
+    fn disabling_the_middle_rule_changes_new_admissions_and_current_matches_only() {
+        use crate::desktop::{LayoutUndo, catalog};
+        let config = |enabled: bool| {
+            Config::load(&format!(
+                r#"
+[[rules]]
+commands=['move-to-workspace 2']
+matches=[{{process={{equals='ToggleFixture'}}}}]
+[[rules]]
+enabled={enabled}
+commands=['move-to-workspace 3','set-floating']
+game-mode='always'
+matches=[{{process={{equals='ToggleFixture'}}}}]
+[[rules]]
+commands=[]
+matches=[{{process={{equals='ToggleFixture'}}}}]
+"#
+            ))
+            .unwrap()
+        };
+        let mut w = World::new(config(true), vec![monitor(1, 0)]).unwrap();
+        let add =
+            |id| Event::WindowAdded(WindowInfo { process: "ToggleFixture".into(), ..window(id) });
+        let count = w.config.rules.len();
+        let disabled = config(false);
+        apply(&mut w, add(1));
+        let placement = w.windows[&WindowId(1)].placement;
+        assert_eq!(placement.workspace_rule, Some(count - 1));
+        assert_eq!(placement.initial_workspace, Some(3));
+        assert!(w.windows[&WindowId(1)].floating);
+        apply(&mut w, Event::ConfigChanged(Box::new(disabled)));
+        apply(&mut w, add(2));
+        let status = LayoutUndo::default().status(&w, false);
+        let births = [(WindowId(1), 111), (WindowId(2), 222)].into();
+        let live = catalog(&w, &births, "test".into(), false, status);
+        for item in &live.windows {
+            assert_eq!(
+                item.rules.iter().map(|r| r.index).collect::<Vec<_>>(),
+                [count - 3, count - 1]
+            );
+        }
+        assert_eq!(live.windows[0].placement, placement);
+        assert_eq!(live.windows[0].workspace, "3");
+        assert!(live.windows[0].state.floating);
+        assert_eq!(live.windows[1].workspace, "2");
+        assert!(!live.windows[1].state.floating);
+        assert!(w.config.game_rule("ToggleFixture", "", "").is_none());
+        apply(&mut w, Event::ConfigChanged(Box::new(config(true))));
+        apply(&mut w, add(3));
+        assert_eq!(w.windows[&WindowId(3)].placement.workspace_rule, Some(count - 1));
+        assert!(w.windows[&WindowId(3)].floating);
+    }
     #[test]
     fn pin_does_not_select_its_home_workspace_on_focus_reload_or_unpin() {
         let mut w = world();

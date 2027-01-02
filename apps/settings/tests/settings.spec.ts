@@ -735,6 +735,159 @@ test("startup: ready follows a usable error page and retry never resends it", as
   expect(await readyNotifications(page)).toHaveLength(1);
 });
 
+test("App rules turn off independently, retain editing and discard without changing the desktop", async ({
+  page,
+}) => {
+  const rules = [
+    {
+      commands: ["move-to-workspace 3"],
+      matches: [{ process: { equals: "Notes" } }],
+    },
+    { ...personalRule, "game-mode": "always" },
+    { commands: ["ignore"], matches: [{ process: { equals: "Meeting" } }] },
+  ];
+  const host = await open(page, { rules });
+  await navigate(page, "Rules");
+  const toggle = page.getByRole("checkbox", {
+    name: "Enabled for rule 2",
+    exact: true,
+  });
+  const save = page.getByRole("button", { name: "Save changes", exact: true });
+  await expect(toggle).toBeChecked();
+  await toggle.focus();
+  await toggle.press("Space");
+  await expect(toggle).not.toBeChecked();
+  await expect(toggle).toBeFocused();
+  await expect(toggle).toHaveAccessibleDescription(/skip this rule/);
+  await toggle.evaluate((node) => node.scrollIntoView({ block: "center" }));
+  await toggle.focus();
+  await page.screenshot({
+    path: "../../target/settings-polish/disabled-rule.png",
+    animations: "disabled",
+  });
+  await expect(
+    page.getByLabel("Game mode", { exact: true }).nth(1),
+  ).toBeEnabled();
+  await expect(
+    page.getByRole("checkbox", { name: "Enabled for rule 1" }),
+  ).toBeChecked();
+  await toggle.check();
+  await expect(save).toBeDisabled();
+  await toggle.uncheck();
+  await page.getByRole("button", { name: "Undo last change" }).click();
+  await expect(toggle).toBeChecked();
+  await toggle.uncheck();
+  await page.getByRole("button", { name: "Discard", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Discard changes", exact: true })
+    .click();
+  await expect(toggle).toBeChecked();
+  expect(saveCalls(host)).toHaveLength(0);
+  await toggle.uncheck();
+  await page.getByText("View the rules Moon provides", { exact: true }).click();
+  await expect(
+    page.getByRole("checkbox", { name: /Enabled for rule/ }),
+  ).toHaveCount(3);
+  await navigate(page, "Overview");
+  await navigate(page, "Rules");
+  await expect(toggle).not.toBeChecked();
+  expect(
+    host.calls.filter((call) =>
+      ["window-action", "desktop-action", "save"].includes(call.method),
+    ),
+  ).toHaveLength(0);
+  await save.click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    {
+      op: "set",
+      path: ["rules"],
+      value: [rules[0], { ...rules[1], enabled: false }, rules[2]],
+    },
+  ]);
+});
+
+test("A saved disabled rule opens unchecked and keeps its matches when enabled again", async ({
+  page,
+}) => {
+  const disabled = { ...personalRule, enabled: false, "game-mode": "never" };
+  const host = await open(page, { rules: [disabled] });
+  await page.setViewportSize({ width: 740, height: 540 });
+  await navigate(page, "Rules");
+  const toggle = page.getByRole("checkbox", { name: "Enabled for rule 1" });
+  await expect(toggle).not.toBeChecked();
+  await expect(toggle).toHaveAccessibleDescription(/Moon skips this rule/);
+  await expect(page.getByLabel("Game mode", { exact: true })).toHaveValue(
+    "never",
+  );
+  await toggle.check();
+  await expect(toggle).toHaveAccessibleDescription(/turn this rule back on/);
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    { op: "set", path: ["rules"], value: [{ ...disabled, enabled: true }] },
+  ]);
+});
+
+test("Removing a disabled rule does not change the saved status of the next row", async ({
+  page,
+}) => {
+  await open(page, {
+    rules: [
+      { ...personalRule, enabled: false },
+      { commands: ["pin"], matches: [{ process: { equals: "Mail" } }] },
+    ],
+  });
+  await navigate(page, "Rules");
+  await page
+    .getByRole("button", { name: "Remove", exact: true })
+    .first()
+    .click();
+  const toggle = page.getByRole("checkbox", { name: "Enabled for rule 1" });
+  await expect(toggle).toBeChecked();
+  await expect(toggle).toHaveAccessibleDescription("");
+  await toggle.uncheck();
+  await expect(toggle).toHaveAccessibleDescription(/skip this rule/);
+});
+
+test("Overview points to disabled rules with equivalent handwritten settings", async ({
+  page,
+}) => {
+  const host = await open(page, {
+    rules: [
+      {
+        enabled: false,
+        matches: [{ process: { equals: "CODE.EXE" } }],
+        commands: ["move-to-workspace 1"],
+      },
+      {
+        matches: [{ process: { equals: "Code" } }],
+        enabled: false,
+        "game-mode": "always",
+      },
+    ],
+  });
+  await navigate(page, "Overview");
+  for (const [action, index] of [
+    ["workspace", 1],
+    ["game", 2],
+  ] as const) {
+    await page
+      .getByRole("button", { name: "Options for Project notes" })
+      .click();
+    await page.getByRole("button", { name: "Create app rule" }).click();
+    await page.getByLabel("Rule behavior").selectOption(action);
+    await page.getByRole("button", { name: "Add rule to draft" }).click();
+    await expect(
+      page.getByText(`Rule ${index} is disabled. Turn it on in App rules.`),
+    ).toBeVisible();
+  }
+  await expect(
+    page.getByRole("button", { name: "Save changes", exact: true }),
+  ).toBeDisabled();
+  expect(saveCalls(host)).toHaveLength(0);
+});
+
 test("sequential rule edits retain commands and every matcher in the submitted personal overlay", async ({
   page,
 }) => {

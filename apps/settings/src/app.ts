@@ -434,7 +434,13 @@ function queueEdit(path: Path, value: Json): void {
     ancestor?.op === "reset"
       ? loaded.snapshot.defaults
       : loaded.snapshot.config;
-  if (JSON.stringify(value) !== JSON.stringify(get(baseline, path)))
+  // The editor writes only personal rules. Comparing them to the merged
+  // list would leave a pending edit after a checkbox is toggled twice.
+  const prior =
+    path.length === 1 && path[0] === "rules"
+      ? array(loaded.snapshot.overrides.rules)
+      : get(baseline, path);
+  if (JSON.stringify(value) !== JSON.stringify(prior))
     edits.push(
       value === null
         ? { op: "reset", path }
@@ -3480,6 +3486,36 @@ function windowDetails(window: DesktopWindow): void {
 }
 const asciiFold = (text: string) =>
   text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+// Overview creates one exact process match and one behavior. A hand-written
+// rule can use an unquoted workspace name or omit an empty command list.
+function matchesOverviewRule(
+  entry: Json,
+  process: string,
+  action: string,
+  workspace: string,
+): boolean {
+  const rule = object(entry);
+  const matches = array(rule.matches);
+  const condition = object(matches[0]);
+  const app = object(condition.process);
+  if (
+    matches.length !== 1 ||
+    Object.keys(condition).length !== 1 ||
+    Object.keys(app).length !== 1 ||
+    typeof app.equals !== "string" ||
+    asciiFold(app.equals.replace(/\.exe$/i, "")) !==
+      asciiFold(process.replace(/\.exe$/i, ""))
+  )
+    return false;
+  const behavior = commonRuleAction(array(rule.commands));
+  if (action === "game")
+    return rule["game-mode"] === "always" && behavior.action === "default";
+  if (rule["game-mode"] !== undefined) return false;
+  return (
+    behavior.action === (action === "float" ? "set-floating" : action) &&
+    (action !== "workspace" || behavior.workspace === workspace)
+  );
+}
 function createWindowRule(selected: DesktopWindow): void {
   if (!desktop || !settingsAvailable) return;
   const windows = desktop.windows;
@@ -3582,12 +3618,20 @@ function createWindowRule(selected: DesktopWindow): void {
           matches: [{ process: { equals: app.value } }],
         };
         const rules = personalRules();
-        if (
-          rules.some(
-            (existing) => JSON.stringify(existing) === JSON.stringify(rule),
-          )
-        ) {
-          toast("This personal rule is already in your draft.");
+        const duplicate = rules.findIndex((existing) =>
+          matchesOverviewRule(
+            existing,
+            app.value,
+            action.value,
+            workspace.value,
+          ),
+        );
+        if (duplicate >= 0) {
+          toast(
+            object(rules[duplicate]).enabled === false
+              ? `Rule ${duplicate + 1} is disabled. Turn it on in App rules.`
+              : "This personal rule is already in your draft.",
+          );
           close();
           return;
         }
@@ -5937,6 +5981,14 @@ function libraryDraft() {
 }
 function renderRules(): void {
   const rules = personalRules();
+  // Removing a row shifts the following rules. Only reuse the saved state
+  // when the rest of the rule still matches.
+  const signature = (entry: Json) => {
+    const { enabled: _enabled, ...content } = object(entry);
+    return JSON.stringify(content);
+  };
+  const savedRules = array(loaded.snapshot.overrides.rules);
+  const signatures = savedRules.map(signature);
   const toolbar = el("div", "toolbar");
   function addRule(game: boolean): void {
     stage(
@@ -5983,8 +6035,38 @@ function renderRules(): void {
     const rule = object(entry);
     const card = el("div", "card list-card");
     const head = el("div", "list-head");
+    const toggle = el("label", "rule-toggle");
+    const enabled = el("input");
+    enabled.type = "checkbox";
+    enabled.checked = rule.enabled !== false;
+    enabled.setAttribute("aria-label", `Enabled for rule ${index + 1}`);
+    const status = el("p", "note rule-status");
+    status.id = `rule-status-${index}`;
+    status.setAttribute("aria-live", "polite");
+    enabled.setAttribute("aria-describedby", status.id);
+    const key = signature(entry);
+    const saved = object(
+      savedRules[signatures[index] === key ? index : signatures.indexOf(key)],
+    );
+    const describe = () => {
+      status.hidden = enabled.checked && saved.enabled !== false;
+      status.textContent = enabled.checked
+        ? saved.enabled === false
+          ? "Save changes to turn this rule back on."
+          : ""
+        : saved.enabled === false
+          ? "Moon skips this rule. You can still edit it."
+          : "Save changes to skip this rule’s commands and game setting.";
+    };
+    enabled.addEventListener("change", () => {
+      update({ enabled: enabled.checked });
+      describe();
+    });
+    describe();
+    toggle.append(enabled, document.createTextNode("Enabled"));
     head.append(
       el("h3", "", `Rule ${index + 1}`),
+      toggle,
       button(
         "Remove",
         () => {
@@ -5997,11 +6079,13 @@ function renderRules(): void {
         "quiet danger",
       ),
     );
-    card.append(head);
+    card.append(head, status);
     const update = (changed: Obj) => {
       const next = clone(personalRules());
       const value = { ...object(next[index]), ...changed };
       if (value["game-mode"] === null) delete value["game-mode"];
+      if (changed.enabled === true && saved.enabled === undefined)
+        delete value.enabled;
       next[index] = value;
       stage(["rules"], next);
       const commandInput = card.querySelector<HTMLTextAreaElement>("textarea");
@@ -6812,7 +6896,7 @@ const searchIndex: [
   [
     "Rules",
     "App rules",
-    "process class title match regex floating workspace ignore game gaming fullscreen passthrough",
+    "process class title match regex floating workspace ignore game gaming fullscreen passthrough enabled disable turn off",
   ],
   [
     "General",

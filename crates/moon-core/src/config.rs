@@ -184,6 +184,9 @@ fn weather_interval() -> u32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Rule {
+    /// Apply this rule's commands and game override. Disabled rules are still validated.
+    #[serde(default = "enabled")]
+    pub enabled: bool,
     /// Overrides automatic detection for windows matched by this rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_mode: Option<GameRule>,
@@ -325,6 +328,11 @@ fn validate_launches(rows: &[WorkspaceLaunch], names: &BTreeSet<&String>) -> Res
     }
     Ok(())
 }
+impl Rule {
+    pub fn applies_to(&self, process: &str, class: &str, title: &str) -> bool {
+        self.enabled && self.matches.iter().any(|m| m.matches(process, class, title))
+    }
+}
 impl WindowMatch {
     pub fn matches(&self, process: &str, class: &str, title: &str) -> bool {
         self.process.as_ref().is_none_or(|m| m.matches_process(process))
@@ -457,9 +465,10 @@ impl Config {
         }
     }
     pub fn game_rule(&self, process: &str, class: &str, title: &str) -> Option<GameRule> {
-        self.rules.iter().rev().find_map(|rule| {
-            rule.game_mode.filter(|_| rule.matches.iter().any(|m| m.matches(process, class, title)))
-        })
+        self.rules
+            .iter()
+            .rev()
+            .find_map(|rule| rule.game_mode.filter(|_| rule.applies_to(process, class, title)))
     }
     pub fn validate(&self) -> Result<(), String> {
         if !["dark", "light", "system"].contains(&self.theme.as_str()) {
@@ -1165,6 +1174,51 @@ startup = ['recent-workspace', 'move-workspace left']
         config.validate().unwrap();
         config.workspace_launch[0].apps.push(r"D:\Extra.exe".into());
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn disabled_rules_keep_their_position_validate_and_fall_back_to_the_last_enabled_game_rule() {
+        let source = r#"
+[[rules]]
+game-mode = "always"
+matches = [{process={equals="TestApp"}}]
+[[rules]]
+enabled = false
+game-mode = "never"
+commands = ["move-to-workspace 3"]
+matches = [{process={equals="TestApp"}}]
+"#;
+        let config = Config::load(source).unwrap();
+        let count = Config::default().rules.len();
+        assert_eq!(config.rules.len(), count + 2);
+        assert!(config.rules[count].enabled);
+        assert!(!config.rules[count + 1].enabled);
+        assert_eq!(config.game_rule("TestApp", "", ""), Some(GameRule::Always));
+        let enabled = Config::load(&source.replace("false", "true")).unwrap();
+        assert_eq!(enabled.game_rule("TestApp", "", ""), Some(GameRule::Never));
+        for invalid in [
+            source.replace("workspace 3", "workspace Missing"),
+            source.replace("move-to-workspace 3", "unknown-command"),
+            source.replace("enabled = false", "enabled = 0"),
+            source.replace("enabled = false", "enabled = false\nunknown = true"),
+            source.replace(
+                "commands = [\"move-to-workspace 3\"]\nmatches = [{process={equals=\"TestApp\"}}]",
+                "matches = [{title={regex='['}}]",
+            ),
+        ] {
+            assert!(Config::load(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn disabling_a_personal_copy_leaves_the_builtin_assignment_active() {
+        let source = "[[rules]]\nenabled=false\ncommands=['move-to-workspace 1']\nmatches=[{process={equals='Arc'}}]";
+        let config = Config::load(source).unwrap();
+        let builtin = Config::default();
+        assert_eq!(config.rules[..builtin.rules.len()], builtin.rules);
+        assert!(!config.rules.last().unwrap().enabled);
+        let matches = config.rules.iter().filter(|rule| rule.applies_to("Arc", "", "")).count();
+        assert_eq!(matches, 1);
     }
 
     #[test]

@@ -1843,6 +1843,24 @@ button.window-preview:active:not(:disabled) {
   font-family: ui-monospace, monospace;
   font-size: 12px;
 }
+.rule-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  padding: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.rule-toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.rule-status {
+  margin: 0 0 16px;
+}
 .replace-label {
   display: flex !important;
   align-items: center;

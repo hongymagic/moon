@@ -710,6 +710,53 @@ apps = ['D:\Mail.exe'] # keep this mail entry
         assert_eq!(updated.config.workspaces[0].gaps.as_ref().unwrap().outer, 48);
     }
     #[test]
+    fn toggling_one_personal_rule_preserves_comments_and_order_across_reopen() {
+        for source in [
+            r#"[[rules]] # first
+commands=['pin']
+matches=[{process={equals='A'}}]
+[[rules]] # middle
+# Keep this override here.
+enabled = true # user note
+commands=['set-floating'] # geometry
+[[rules.matches]]
+process={equals='B'} # app
+[[rules]] # last
+commands=['ignore']
+matches=[{process={equals='C'}}]
+"#,
+            r#"rules = [
+ {commands=['pin'],matches=[{process={equals='A'}}]},
+ {enabled = true, commands=['set-floating'],matches=[{process={equals='B'}}]}, # middle
+ {commands=['ignore'],matches=[{process={equals='C'}}]}
+]
+"#,
+        ] {
+            let toggle = |source: &str, enabled: bool| {
+                let mut rows = Snapshot::load(Some(source)).unwrap().overrides["rules"].clone();
+                rows[1]["enabled"] = json!(enabled);
+                prepare_update(Some(source), Some(source), &[edit(json!(["rules"]), rows)]).unwrap()
+            };
+            let disabled = toggle(source, false);
+            assert_eq!(disabled.source, source.replace("enabled = true", "enabled = false"));
+            assert_eq!(toggle(&disabled.source, true).source, source);
+        }
+        let source = "[[rules]] # existing\ncommands=['set-floating'] # keep\nmatches=[{process={equals='Editor'}}]\n";
+        let updated = prepare_update(
+            Some(source),
+            Some(source),
+            &[edit(json!(["rules", 0, "enabled"]), json!(false))],
+        )
+        .unwrap();
+        assert!(updated.source.contains("commands=['set-floating'] # keep"));
+        assert!(!updated.config.rules.last().unwrap().enabled);
+        assert_eq!(
+            Snapshot::load(Some(&updated.source)).unwrap().overrides["rules"][0]["enabled"],
+            false
+        );
+    }
+
+    #[test]
     fn personal_rules_are_distinct_and_reset_cannot_remove_built_ins() {
         let source = "[[rules]] # personal\ncommands=['set-floating']\nmatches=[{process={equals='Fixture'}}]\n";
         let snapshot = Snapshot::load(Some(source)).unwrap();
