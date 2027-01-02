@@ -125,6 +125,11 @@ Actions validate
 the daemon generation, revision and window process birth before applying.
 The compact General overview continues to transmit counts only.
 
+In **Options**, type part of an action name in **Filter actions**. Choose a
+match with the arrow keys and press Enter. **Move window** focuses the workspace
+picker first. Press Escape to clear the action filter, then Escape again to
+return to the window. The main window search keeps its text.
+
 Live thumbnails are DWM resources owned by the Settings window. Up to 32 fully
 visible slots are registered on demand, released when leaving Overview or losing
 foreground, and refreshed after geometry changes. Protected or unavailable

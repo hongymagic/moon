@@ -2006,6 +2006,7 @@ async function actOnWindow(
   snapshot: Desktop,
   window: DesktopWindow,
   action: WindowAction,
+  fromOptions = false,
 ): Promise<void> {
   if (desktopBusy || busy || confirmationOpen) return;
   let dismissed = false;
@@ -2014,6 +2015,27 @@ async function actOnWindow(
   clearPreviews();
   paintDesktop();
   try {
+    // Options can remain open over a desktop refresh. Recheck the original
+    // identity before sending it. The daemon checks again when committing.
+    if (fromOptions) {
+      const live = await request<Desktop>("desktop");
+      if (
+        live.generation !== snapshot.generation ||
+        live.revision !== snapshot.revision ||
+        live.paused ||
+        live.session_suspended ||
+        !live.windows.some(
+          (w) =>
+            w.id === window.id &&
+            w.process_id === window.process_id &&
+            w.process_birth === window.process_birth &&
+            !w.state.suspended,
+        )
+      )
+        throw new Error(
+          "Desktop changed. Refresh windows and choose the window again.",
+        );
+    }
     if (action.type === "tile-drop")
       await dropTile(snapshot, window, action, false);
     else
@@ -2604,6 +2626,110 @@ function tileEditor(
   editor.addEventListener("toggle", preview);
   return editor;
 }
+function actionSearch(
+  container: HTMLDialogElement,
+  onClose: () => void,
+  unavailable: string,
+): HTMLElement {
+  const rows = Array.from(
+    container.querySelectorAll<HTMLElement>("[data-action]"),
+  );
+  const filter = el("div", "action-search");
+  const input = el("input", "search");
+  input.type = "search";
+  input.setAttribute("aria-label", "Filter actions");
+  const status = el("p", "note");
+  input.placeholder = "Filter actions";
+  input.autocomplete = "off";
+  status.setAttribute("aria-live", "polite");
+  filter.append(input, status);
+  let selected = -1;
+  const visibleRows = () => rows.filter((row) => !row.hidden);
+  const controlFor = (row: HTMLElement) =>
+    row.matches("button")
+      ? row
+      : row.querySelector<HTMLElement>("select,button,summary")!;
+  function describe() {
+    const visible = visibleRows();
+    const row = visible[selected];
+    for (const item of rows)
+      item.classList.toggle("action-current", item === row);
+    const choice = row ?? (visible.length === 1 ? visible[0] : undefined);
+    const hint = choice ? controlFor(choice) : undefined;
+    const reason = hint?.matches(":disabled")
+      ? hint.title ||
+        unavailable ||
+        "This action is unavailable for this window."
+      : "";
+    status.textContent = !visible.length
+      ? `No actions match. ${unavailable || "Try a different name."}`
+      : choice
+        ? [
+            choice.dataset.action,
+            reason ||
+              (hint instanceof HTMLSelectElement
+                ? "Press Enter to focus the workspace picker."
+                : "Press Enter to select."),
+          ].join(". ")
+        : unavailable || "Use the arrow keys to choose an action.";
+  }
+  const updateRows = () => {
+    const query = input.value.trim().toLowerCase();
+    selected = -1;
+    for (const row of rows) {
+      const label = row.dataset.action || "";
+      row.hidden = !label.toLowerCase().includes(query);
+    }
+    describe();
+  };
+
+  input.addEventListener("input", updateRows);
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey)
+      return;
+    const visible = visibleRows();
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!visible.length) return;
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      selected =
+        selected < 0
+          ? step > 0
+            ? 0
+            : visible.length - 1
+          : (selected + visible.length + step) % visible.length;
+      describe();
+      visible[selected]!.scrollIntoView({ block: "nearest" });
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const row =
+        selected < 0 && visible.length === 1 ? visible[0] : visible[selected];
+      if (!row || event.repeat) return;
+      const control = controlFor(row);
+      if (control.matches(":disabled")) {
+        selected = visible.indexOf(row);
+        describe();
+      } else if (control instanceof HTMLSelectElement) {
+        control.focus();
+      } else {
+        control.focus();
+        control.click();
+      }
+    }
+  });
+  container.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.isComposing || event.defaultPrevented)
+      return;
+    event.preventDefault();
+    if (input.value) {
+      input.value = "";
+      updateRows();
+      input.focus();
+    } else onClose();
+  });
+  updateRows();
+  return filter;
+}
 function windowDetails(window: DesktopWindow): void {
   const snapshot = desktop;
   if (!snapshot) return;
@@ -2623,31 +2749,41 @@ function windowDetails(window: DesktopWindow): void {
       choices.append(option);
     }
     choices.value = window.workspace;
-    const move = button("Move window", () => {
-      const name = choices.value;
+    const runAction = (action: WindowAction) => {
       close();
-      return actOnWindow(snapshot, window, {
+      return actOnWindow(snapshot, window, action, true);
+    };
+    const move = button("Move window", () => {
+      return runAction({
         type: "move-to-workspace",
-        workspace: name,
+        workspace: choices.value,
         follow: false,
       });
     });
     const toggle = button(
       window.state.floating ? "Tile window" : "Float window",
       () => {
-        close();
-        return actOnWindow(snapshot, window, {
+        return runAction({
           type: window.state.floating ? "tile" : "float",
         });
       },
     );
-    move.disabled = toggle.disabled =
-      snapshot.paused ||
-      snapshot.session_suspended ||
-      window.state.suspended ||
-      !!desktopError;
+    const unavailable = snapshot.paused
+      ? "Resume Moon to change windows."
+      : snapshot.session_suspended
+        ? "Resume the Windows session to change windows."
+        : window.state.suspended
+          ? "Restore this window to change it."
+          : desktopError
+            ? "Refresh windows before trying again."
+            : "";
+    choices.disabled = move.disabled = toggle.disabled = !!unavailable;
     const controls = el("div", "actions");
-    controls.append(choices, move);
+    const moveGroup = el("div", "actions");
+    moveGroup.dataset.action = move.textContent!;
+    moveGroup.append(choices, move);
+    controls.append(moveGroup);
+    toggle.dataset.action = toggle.textContent!;
     if (!window.state.scratchpad) controls.append(toggle);
     if (!hiddenScratchpad(window)) dialog.append(controls);
     const { pinned, scratchpad, scratchpad_shown, can_pin, can_stash } =
@@ -2670,10 +2806,8 @@ function windowDetails(window: DesktopWindow): void {
       available: boolean,
     ) => {
       const group = el("div", "window-tool");
-      const run = button(label, () => {
-        close();
-        return actOnWindow(snapshot, window, { type });
-      });
+      group.dataset.action = label;
+      const run = button(label, () => runAction({ type }));
       run.disabled = move.disabled || !available;
       const hint = el("span", "note", detail);
       hint.id = `description-${type}`;
@@ -2727,7 +2861,10 @@ function windowDetails(window: DesktopWindow): void {
     }
     if (tools.childElementCount) dialog.append(tools);
     const editor = tileEditor(snapshot, window, close);
-    if (editor) dialog.append(editor);
+    if (editor) {
+      editor.dataset.action = editor.querySelector("summary")!.textContent!;
+      dialog.append(editor);
+    }
     dialog.append(placementDetails(window));
     const rules = el("details");
     rules.append(
@@ -2778,8 +2915,12 @@ function windowDetails(window: DesktopWindow): void {
           "Fix the saved settings before creating a rule. Live window controls remain available.",
         ),
       );
+    createRule.dataset.action = createRule.textContent!;
+    if (createRule.disabled)
+      createRule.title = "Fix the saved settings to create a rule.";
     actions.append(button("Close", close), createRule);
     dialog.append(actions);
+    dialog.querySelector("p")!.after(actionSearch(dialog, close, unavailable));
   });
 }
 const asciiFold = (text: string) =>
