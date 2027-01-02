@@ -1711,6 +1711,17 @@ button.window-preview:active:not(:disabled) {
   margin: 18px 0;
   overflow-wrap: anywhere;
 }
+.scratchpad-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px 12px;
+  margin-block: 16px;
+}
+.scratchpad-editor .note {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
 .window-options-dialog > h2,
 .window-options-dialog > .note {
   overflow-wrap: anywhere;
@@ -1878,6 +1889,24 @@ button.window-preview:active:not(:disabled) {
   padding: 10px;
   font-family: ui-monospace, monospace;
   font-size: 12px;
+}
+.rule-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  padding: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.rule-toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.rule-status {
+  margin: 0 0 16px;
 }
 .replace-label {
   display: flex !important;

@@ -313,6 +313,11 @@
           },
           "type": "array"
         },
+        "enabled": {
+          "default": true,
+          "description": "Apply this rule's commands and game override. Disabled rules are still validated.",
+          "type": "boolean"
+        },
         "game-mode": {
           "anyOf": [
             {

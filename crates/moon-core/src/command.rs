@@ -30,6 +30,7 @@ pub enum Command {
     ScratchpadShow,
     ScratchpadHide,
     ScratchpadToggle,
+    ScratchpadToggleNamed(String),
     ScratchpadRelease,
     Workspace(String),
     MoveToWorkspace { workspace: String, follow: bool },
@@ -50,6 +51,20 @@ pub enum Command {
     Mode(String),
     Exec(String),
     Ignore,
+}
+
+pub fn validate_scratchpad_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name != name.trim()
+        || name.chars().count() > 32
+        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+    {
+        return Err(
+            "Use 1 to 32 letters, numbers, spaces, hyphens or underscores for the scratchpad name."
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 impl FromStr for Command {
@@ -73,6 +88,10 @@ impl FromStr for Command {
         let (first_arg, remaining) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
         let remaining = remaining.trim_start();
         match (verb, first_arg) {
+            ("scratchpad", "toggle") if !remaining.is_empty() => {
+                validate_scratchpad_name(remaining)?;
+                return Ok(Self::ScratchpadToggleNamed(remaining.into()));
+            }
             ("workspace", _) if !args.is_empty() => {
                 return Ok(Self::Workspace(workspace_name(args)));
             }
@@ -175,9 +194,10 @@ impl Command {
             Self::ToggleFloating | Self::SetFloating | Self::SetTiling => "Change floating state",
             Self::Pin | Self::Unpin | Self::TogglePin => "Change pin",
             Self::ScratchpadStash => "Stash window",
-            Self::ScratchpadShow | Self::ScratchpadHide | Self::ScratchpadToggle => {
-                "Change scratchpad visibility"
-            }
+            Self::ScratchpadShow
+            | Self::ScratchpadHide
+            | Self::ScratchpadToggle
+            | Self::ScratchpadToggleNamed(_) => "Change scratchpad visibility",
             Self::ScratchpadRelease => "Release scratchpad window",
             Self::ToggleFullscreen => "Change fullscreen state",
             Self::MoveToWorkspace { .. } => "Move window to workspace",
@@ -205,6 +225,7 @@ pub enum WindowAction {
     ScratchpadShow,
     ScratchpadHide,
     ScratchpadRelease,
+    ScratchpadName { name: String },
 }
 impl WindowAction {
     pub(crate) fn into_command(self) -> Option<Command> {
@@ -214,6 +235,7 @@ impl WindowAction {
             | Self::ReturnBorrowed
             | Self::Ungroup
             | Self::RememberPlacement
+            | Self::ScratchpadName { .. }
             | Self::ForgetPlacement => return None,
             Self::MoveToWorkspace { workspace, follow } => {
                 Command::MoveToWorkspace { workspace, follow }
@@ -262,11 +284,24 @@ mod tests {
         ] {
             assert_eq!(input.parse::<Command>().unwrap(), expected);
             assert!(expected.layout_label().is_some());
-            assert!(format!("{input} extra").parse::<Command>().is_err());
+            if expected != Command::ScratchpadToggle {
+                assert!(format!("{input} extra").parse::<Command>().is_err());
+            }
         }
         assert!("scratchpad".parse::<Command>().is_err());
     }
 
+    #[test]
+    fn named_scratchpad_shortcuts_accept_a_single_bounded_name() {
+        assert_eq!(
+            "scratchpad toggle Build ログ".parse(),
+            Ok(Command::ScratchpadToggleNamed("Build ログ".into()))
+        );
+        for name in ["", " x", "x ", "a;b", "x\ny", "x\ty", &"x".repeat(33)] {
+            assert!(validate_scratchpad_name(name).is_err());
+        }
+        assert!("scratchpad toggle a/b".parse::<Command>().is_err());
+    }
     #[test]
     fn validates_percentages_and_arguments() {
         assert!("resize width NaN%".parse::<Command>().is_err());

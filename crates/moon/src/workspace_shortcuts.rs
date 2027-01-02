@@ -26,6 +26,16 @@ pub struct WorkspaceShortcuts {
     next_dispatch: Option<Instant>,
 }
 
+/// Decide after leaving the native hook so aliases use the active configuration.
+/// Repeating only part of a multi-command shortcut could change its target.
+pub fn repeats(config: &Config, commands: &[String]) -> bool {
+    !commands.iter().any(|text| {
+        config.commands(text).is_ok_and(|expanded| {
+            expanded.iter().any(|command| matches!(command, Command::ScratchpadToggleNamed(_)))
+        })
+    })
+}
+
 pub fn is_absolute_workspace(config: &Config, commands: &[String]) -> bool {
     commands.len() == 1
         && config
@@ -76,6 +86,15 @@ mod tests {
         world::{self, Event, Monitor, WindowInfo, World},
     };
 
+    #[test]
+    fn holding_a_named_scratchpad_binding_only_toggles_once_including_aliases() {
+        let mut config = Config::default();
+        config.aliases.insert("shell".into(), vec!["scratchpad toggle Build".into()]);
+        assert!(!repeats(&config, &["scratchpad toggle Build".into()]));
+        assert!(!repeats(&config, &["workspace 2".into(), "shell".into()]));
+        assert!(repeats(&config, &["resize width +2%".into()]));
+        assert!(repeats(&config, &["scratchpad show".into()]));
+    }
     fn shortcut(name: &str, received: Instant) -> Shortcut {
         Shortcut {
             repeated: false,

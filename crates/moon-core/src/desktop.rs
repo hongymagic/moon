@@ -99,6 +99,8 @@ pub struct WindowStatus {
     pub pinned: bool,
     pub scratchpad: bool,
     pub scratchpad_shown: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scratchpad_name: Option<String>,
     pub focused: bool,
     pub visible: bool,
     pub floating: bool,
@@ -236,11 +238,7 @@ pub fn catalog(
         });
         let mut rules = Vec::new();
         for (index, rule) in world.config.rules.iter().enumerate() {
-            if !rule
-                .matches
-                .iter()
-                .any(|m| m.matches(&window.info.process, &window.info.class, &window.info.title))
-            {
+            if !rule.applies_to(&window.info.process, &window.info.class, &window.info.title) {
                 continue;
             }
             if rules.len() == 16 {
@@ -328,6 +326,7 @@ pub fn catalog(
                     .flatten(),
                 pinned: window.pinned,
                 scratchpad: window.scratchpad.is_some(),
+                scratchpad_name: window.scratchpad_name.clone(),
                 scratchpad_shown: window.scratchpad.is_some_and(|s| s.shown),
                 focused: world.focused == Some(id),
                 visible: placement.is_some_and(|p| p.visible) && !session_suspended,
@@ -722,6 +721,9 @@ impl LayoutUndo {
             window.floating = saved.floating;
             window.pinned = saved.pinned;
             window.scratchpad = saved.scratchpad;
+            if window.scratchpad.is_none() {
+                window.scratchpad_name = None;
+            }
             window.explicit_floating = saved.explicit_floating;
             // Undo requests a native move. A dialog's current HWND can still
             // be at the position being undone until that request is acknowledged.
@@ -1001,6 +1003,7 @@ mod tests {
         )
         .world;
         world.config.rules.push(crate::config::Rule {
+            enabled: true,
             game_mode: None,
             commands: vec!["set-floating".into()],
             matches: vec![

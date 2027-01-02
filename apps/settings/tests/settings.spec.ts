@@ -97,6 +97,7 @@ function desktopFixture() {
       pinned: false,
       scratchpad: false,
       scratchpad_shown: false,
+      scratchpad_name: undefined as string | undefined,
     },
     rules: [
       {
@@ -732,6 +733,159 @@ test("startup: ready follows a usable error page and retry never resends it", as
     page.getByRole("heading", { name: "General", exact: true }),
   ).toBeVisible();
   expect(await readyNotifications(page)).toHaveLength(1);
+});
+
+test("App rules turn off independently, retain editing and discard without changing the desktop", async ({
+  page,
+}) => {
+  const rules = [
+    {
+      commands: ["move-to-workspace 3"],
+      matches: [{ process: { equals: "Notes" } }],
+    },
+    { ...personalRule, "game-mode": "always" },
+    { commands: ["ignore"], matches: [{ process: { equals: "Meeting" } }] },
+  ];
+  const host = await open(page, { rules });
+  await navigate(page, "Rules");
+  const toggle = page.getByRole("checkbox", {
+    name: "Enabled for rule 2",
+    exact: true,
+  });
+  const save = page.getByRole("button", { name: "Save changes", exact: true });
+  await expect(toggle).toBeChecked();
+  await toggle.focus();
+  await toggle.press("Space");
+  await expect(toggle).not.toBeChecked();
+  await expect(toggle).toBeFocused();
+  await expect(toggle).toHaveAccessibleDescription(/skip this rule/);
+  await toggle.evaluate((node) => node.scrollIntoView({ block: "center" }));
+  await toggle.focus();
+  await page.screenshot({
+    path: "../../target/settings-polish/disabled-rule.png",
+    animations: "disabled",
+  });
+  await expect(
+    page.getByLabel("Game mode", { exact: true }).nth(1),
+  ).toBeEnabled();
+  await expect(
+    page.getByRole("checkbox", { name: "Enabled for rule 1" }),
+  ).toBeChecked();
+  await toggle.check();
+  await expect(save).toBeDisabled();
+  await toggle.uncheck();
+  await page.getByRole("button", { name: "Undo last change" }).click();
+  await expect(toggle).toBeChecked();
+  await toggle.uncheck();
+  await page.getByRole("button", { name: "Discard", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Discard changes", exact: true })
+    .click();
+  await expect(toggle).toBeChecked();
+  expect(saveCalls(host)).toHaveLength(0);
+  await toggle.uncheck();
+  await page.getByText("View the rules Moon provides", { exact: true }).click();
+  await expect(
+    page.getByRole("checkbox", { name: /Enabled for rule/ }),
+  ).toHaveCount(3);
+  await navigate(page, "Overview");
+  await navigate(page, "Rules");
+  await expect(toggle).not.toBeChecked();
+  expect(
+    host.calls.filter((call) =>
+      ["window-action", "desktop-action", "save"].includes(call.method),
+    ),
+  ).toHaveLength(0);
+  await save.click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    {
+      op: "set",
+      path: ["rules"],
+      value: [rules[0], { ...rules[1], enabled: false }, rules[2]],
+    },
+  ]);
+});
+
+test("A saved disabled rule opens unchecked and keeps its matches when enabled again", async ({
+  page,
+}) => {
+  const disabled = { ...personalRule, enabled: false, "game-mode": "never" };
+  const host = await open(page, { rules: [disabled] });
+  await page.setViewportSize({ width: 740, height: 540 });
+  await navigate(page, "Rules");
+  const toggle = page.getByRole("checkbox", { name: "Enabled for rule 1" });
+  await expect(toggle).not.toBeChecked();
+  await expect(toggle).toHaveAccessibleDescription(/Moon skips this rule/);
+  await expect(page.getByLabel("Game mode", { exact: true })).toHaveValue(
+    "never",
+  );
+  await toggle.check();
+  await expect(toggle).toHaveAccessibleDescription(/turn this rule back on/);
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    { op: "set", path: ["rules"], value: [{ ...disabled, enabled: true }] },
+  ]);
+});
+
+test("Removing a disabled rule does not change the saved status of the next row", async ({
+  page,
+}) => {
+  await open(page, {
+    rules: [
+      { ...personalRule, enabled: false },
+      { commands: ["pin"], matches: [{ process: { equals: "Mail" } }] },
+    ],
+  });
+  await navigate(page, "Rules");
+  await page
+    .getByRole("button", { name: "Remove", exact: true })
+    .first()
+    .click();
+  const toggle = page.getByRole("checkbox", { name: "Enabled for rule 1" });
+  await expect(toggle).toBeChecked();
+  await expect(toggle).toHaveAccessibleDescription("");
+  await toggle.uncheck();
+  await expect(toggle).toHaveAccessibleDescription(/skip this rule/);
+});
+
+test("Overview points to disabled rules with equivalent handwritten settings", async ({
+  page,
+}) => {
+  const host = await open(page, {
+    rules: [
+      {
+        enabled: false,
+        matches: [{ process: { equals: "CODE.EXE" } }],
+        commands: ["move-to-workspace 1"],
+      },
+      {
+        matches: [{ process: { equals: "Code" } }],
+        enabled: false,
+        "game-mode": "always",
+      },
+    ],
+  });
+  await navigate(page, "Overview");
+  for (const [action, index] of [
+    ["workspace", 1],
+    ["game", 2],
+  ] as const) {
+    await page
+      .getByRole("button", { name: "Options for Project notes" })
+      .click();
+    await page.getByRole("button", { name: "Create app rule" }).click();
+    await page.getByLabel("Rule behavior").selectOption(action);
+    await page.getByRole("button", { name: "Add rule to draft" }).click();
+    await expect(
+      page.getByText(`Rule ${index} is disabled. Turn it on in App rules.`),
+    ).toBeVisible();
+  }
+  await expect(
+    page.getByRole("button", { name: "Save changes", exact: true }),
+  ).toBeDisabled();
+  expect(saveCalls(host)).toHaveLength(0);
 });
 
 test("sequential rule edits retain commands and every matcher in the submitted personal overlay", async ({
@@ -4009,6 +4163,77 @@ test("Window action search opens the original workspace and tile controls before
   ).toEqual([{ type: "move-to-workspace", workspace: "2", follow: false }]);
 });
 
+test("Window action search opens the group picker and scratchpad name field without submitting", async ({
+  page,
+}) => {
+  const host = await open(page);
+  for (const item of host.desktop.windows.slice(0, 2))
+    Object.assign(item.state, { can_group: true });
+  Object.assign(host.desktop.windows[2]!.state, {
+    scratchpad: true,
+    can_stash: true,
+    can_drop: false,
+    visible: false,
+  });
+  await navigate(page, "Overview");
+  const find = page.getByRole("combobox", { name: "Find an action" });
+  for (const [title, query, label] of [
+    ["Project notes", "group with", "Window to group with"],
+    ["Second project", "scratchpad name", "Scratchpad name"],
+  ] as const) {
+    const opener = page.getByRole("button", { name: `Options for ${title}` });
+    await opener.click();
+    await find.fill(query);
+    await find.press("Enter");
+    const field = page.getByLabel(label, { exact: true });
+    await expect(field).toBeFocused();
+    await field.press("Escape");
+    await expect(opener).toBeFocused();
+  }
+  expect(
+    host.calls.filter((c) =>
+      ["group-tabs", "window-action"].includes(c.method),
+    ),
+  ).toHaveLength(0);
+});
+
+test("A refreshed swap dialog restores focus only to the same window", async ({
+  page,
+}) => {
+  const host = await open(page, {}, { startPage: "Overview" });
+  const opener = page.getByRole("button", {
+    name: "Options for Project notes",
+  });
+  const reactivate = () =>
+    page.evaluate(() =>
+      (window as unknown as { moonActivated(): void }).moonActivated(),
+    );
+  for (const replaced of [false, true]) {
+    await opener.click();
+    const find = page.getByRole("combobox", { name: "Find an action" });
+    await find.fill("swap");
+    await find.press("Enter");
+    await expect(page.getByLabel("Placement", { exact: true })).toBeFocused();
+    const reads = () => host.calls.filter((c) => c.method === "desktop").length;
+    const before = reads();
+    if (replaced) {
+      host.desktop.revision = "519";
+      host.desktop.windows[0]!.process_birth = "901";
+    }
+    await reactivate();
+    await expect.poll(reads).toBeGreaterThan(before);
+    if (replaced) {
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(page.getByLabel("Find an app or window")).toBeFocused();
+    } else {
+      await expect(page.locator(".window-options").first()).toBeEnabled();
+      await page.keyboard.press("Escape");
+      await expect(opener).toBeFocused();
+    }
+  }
+  expect(drops(host, false)).toHaveLength(0);
+});
+
 test("Action search placement discards a stale Jump destination on activation", async ({
   page,
 }) => {
@@ -4367,6 +4592,119 @@ test("Pinning, scratchpad and release use guarded window actions while preservin
   await navigate(page, "General");
   await expect(page.getByLabel("Inner gap", { exact: true })).toHaveValue("27");
   expect(saveCalls(host)).toHaveLength(0);
+});
+
+test("Scratchpad names stay on the selected window, reject duplicates and filter Overview", async ({
+  page,
+}) => {
+  const host = await open(page);
+  const [shell, web] = host.desktop.windows;
+  for (const item of [shell, web])
+    Object.assign(item!.state, {
+      scratchpad: true,
+      visible: false,
+      can_pin: false,
+      can_drop: false,
+      floating: true,
+    });
+  web!.state.scratchpad_name = "Browser";
+  await navigate(page, "Overview");
+  const options = page.getByRole("button", {
+    name: "Options for Project notes",
+  });
+  await options.click();
+  const name = page.getByLabel("Scratchpad name", { exact: true });
+  const save = page.getByRole("button", { name: "Save name", exact: true });
+  for (const value of ["browser", ";", "x".repeat(33)]) {
+    await name.fill(value);
+    await expect(name).toHaveAttribute("aria-invalid", "true");
+    await expect(save).toBeDisabled();
+  }
+  expect(
+    host.calls.filter((call) => call.method === "window-action"),
+  ).toHaveLength(0);
+  await name.fill("Build shell");
+  await expect(name).toHaveAccessibleDescription(
+    /scratchpad toggle Build shell/,
+  );
+  await expect(save).toBeEnabled();
+  await page.screenshot({
+    path: "../../target/settings-polish/scratchpad-name.png",
+    animations: "disabled",
+  });
+  shell!.state.scratchpad_name = "Build shell";
+  await name.press("Enter");
+  await expect(options).toBeFocused();
+  const calls = () =>
+    host.calls.filter((call) => call.method === "window-action");
+  expect(calls().at(-1)?.params).toEqual({
+    generation: host.desktop.generation,
+    revision: host.desktop.revision,
+    target: {
+      id: shell!.id,
+      process_id: shell!.process_id,
+      process_birth: shell!.process_birth,
+    },
+    action: { type: "scratchpad-name", name: "Build shell" },
+  });
+  const search = page.getByRole("searchbox", { name: "Find an app or window" });
+  await search.fill("build shell");
+  await expect(page.locator(".desktop-window")).toHaveCount(1);
+  await expect(page.locator(".desktop-window")).toContainText("Build shell");
+  await options.click();
+  await expect(name).toHaveValue("Build shell");
+  await name.fill("");
+  shell!.state.scratchpad_name = undefined;
+  await page.getByRole("button", { name: "Clear name" }).click();
+  await expect.poll(() => calls().length).toBe(2);
+  expect(calls().at(-1)?.params.action).toEqual({
+    type: "scratchpad-name",
+    name: "",
+  });
+  expect(saveCalls(host)).toHaveLength(0);
+});
+
+test("A named scratchpad shortcut requires a valid name and saves only the toggle command", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await navigate(page, "Shortcuts");
+  await page.getByRole("button", { name: "Add shortcut" }).click();
+  await change(page, "Key chord", "alt+ctrl+t");
+  const picker = page.getByLabel("Shortcut action", { exact: true });
+  await picker.selectOption({
+    label: "Show or hide a named scratchpad window",
+  });
+  const field = page.getByRole("textbox", { name: "Scratchpad name" });
+  await expect(field).toBeFocused();
+  const add = page.getByRole("button", { name: "Add", exact: true });
+  await add.click();
+  await expect(field).toBeFocused();
+  await field.fill("Log;book");
+  await expect(field).toHaveAttribute("aria-invalid", "true");
+  await picker.selectOption("scratchpad toggle");
+  await expect(field).toHaveCount(0);
+  const commands = page.getByLabel("Commands", { exact: true });
+  await expect(commands).toHaveValue("scratchpad toggle");
+  await expect(commands).toBeEditable();
+  await picker.selectOption("named-scratchpad");
+  await field.fill("Build shell");
+  await expect(commands).toHaveValue("scratchpad toggle Build shell");
+  await expect(commands).not.toBeEditable();
+  await page.screenshot({
+    path: "../../target/settings-polish/scratchpad-binding.png",
+    animations: "disabled",
+  });
+  await add.click();
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => saveCalls(host).length).toBe(1);
+  expect(saveCalls(host)[0]?.params.edits).toEqual([
+    {
+      op: "set",
+      path: ["bindings", "alt+ctrl+t"],
+      value: ["scratchpad toggle Build shell"],
+    },
+  ]);
 });
 
 test("Searching the scratchpad summons a hidden window instead of sending focus to it", async ({

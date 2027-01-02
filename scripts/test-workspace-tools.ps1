@@ -293,6 +293,19 @@ function Test-WorkspaceTools {
     }
     $null = Invoke-Moon window $b scratchpad-stash
     Wait-WorkspaceLayout
+    $null = Invoke-Moon window $b scratchpad-name Browser
+    $null = Invoke-Moon window $c scratchpad-stash
+    Wait-WorkspaceLayout
+    $null = Invoke-Moon window $c scratchpad-name Shell
+    $catalog = Invoke-Moon query desktop
+    $duplicate = Invoke-PublicRequest @{
+        version=1; id='duplicate'; method='window'; generation=$catalog.generation; revision=$catalog.revision
+        target=(Get-WorkspaceTarget $catalog $c)
+        action=@{type='scratchpad-name'; name='browser'}
+    }
+    if ($duplicate.ok -or $duplicate.error -notmatch 'already uses') {
+        throw 'Duplicate scratchpad name was not rejected.'
+    }
     $null = Invoke-Moon workspace 1
     Wait-WorkspaceLayout
     $null = Invoke-Moon window $b scratchpad-show
@@ -301,6 +314,25 @@ function Test-WorkspaceTools {
     if ($visible.Count -ne 2 -or $visible.id -notcontains $a -or $visible.id -notcontains $b) {
         throw 'Showing a scratchpad changed the visibility of its peers.'
     }
+    $null = Invoke-Moon scratchpad toggle Shell
+    Wait-WorkspaceLayout
+    $shown = @(Invoke-Moon query desktop | Select-Object -ExpandProperty windows | Where-Object { $_.state.scratchpad_shown })
+    if ($shown.Count -ne 1 -or [long]$shown[0].id -ne $c -or $shown[0].state.scratchpad_name -ne 'Shell' -or $shown[0].workspace -ne '1') {
+        throw 'Named toggle did not replace the visible scratchpad on this workspace.'
+    }
+    $null = Invoke-Moon scratchpad toggle Shell
+    Wait-WorkspaceLayout
+    $visible = @(Invoke-Moon query windows | Where-Object visible)
+    if ($visible.Count -ne 1 -or $visible.id -notcontains $a) { throw 'Hiding the named scratchpad changed the pinned peer.' }
+    $null = Invoke-Moon window $c scratchpad-release
+    Wait-WorkspaceLayout
+    $expired = Invoke-PublicRequest @{version=1; id='released'; method='command'; commands=@('scratchpad toggle Shell')}
+    if ($expired.ok -or $expired.error -notmatch 'unavailable') { throw 'A released scratchpad name was still active.' }
+    $null = Invoke-Moon window $c move-to-workspace 2
+    Wait-WorkspaceLayout
+    $null = Invoke-Moon scratchpad toggle Browser
+    Wait-WorkspaceLayout
+    Record-Pass 'named scratchpads reject duplicates, exchange visibility, hide and expire on release'
     $null = Invoke-Moon workspace 2
     Wait-WorkspaceLayout
     $catalog = Invoke-Moon query desktop

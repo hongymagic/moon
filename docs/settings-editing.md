@@ -134,18 +134,6 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
-### Find a window action
-
-In **Overview**, open **Options** on a window. Type part of an action name
-in **Find an action**. Use the arrow keys and Enter, or click a result.
-For **Move window**, choose the destination workspace and then confirm.
-**Swap or split tiles** opens the existing placement preview.
-
-Press Escape to clear the action search. Press it again to return to the
-same window row and keep your Overview filter. If the desktop changes or
-Moon can no longer confirm the window’s identity, select **Refresh windows**
-and choose the window again.
-
 ### Jump by label
 
 In **Overview**, type to filter the windows or leave the search blank. Press
@@ -219,6 +207,32 @@ The file beside your config ending in `.placements-v1.json` stores app names
 and split details or floating dimensions. It omits titles, paths and command
 lines. The CLI actions are `moon window ID remember-placement` and
 `moon window ID forget-placement`.
+
+### Temporarily disable an app rule
+
+In **App rules**, clear **Enabled** beside a personal rule and choose
+**Save changes**. Moon skips that rule’s commands and game override.
+Later matching rules still apply. The row stays editable and is checked
+when you save, so you can turn it back on in place. **Discard** leaves
+the running rules alone. Built-in rules remain available separately.
+
+In a `[[rules]]` table, `enabled = false` disables that row. Omitting
+`enabled` or setting it to `true` enables the rule. New windows use the
+saved rules. For an existing window, **Why this window is here** keeps
+its original placement. **Rules matching this window now** shows only
+the rules that currently apply.
+
+### Find a window action
+
+In **Overview**, open **Options** on a window. Type part of an action name
+in **Find an action**. Use the arrow keys and Enter, or click a result.
+For **Move window**, choose the destination workspace and then confirm.
+**Swap or split tiles** opens the existing placement preview.
+
+Press Escape to clear the action search. Press it again to return to the
+same window row and keep your Overview filter. If the desktop changes or
+Moon can no longer confirm the window’s identity, select **Refresh windows**
+and choose the window again.
 
 ### Swap and split
 
@@ -295,6 +309,21 @@ or shows the next available window. Hidden windows remain searchable and
 have no live thumbnail. Showing a window on a different workspace leaves
 the app's remembered destination intact. Restore minimized windows before
 using these actions. Games, fullscreen windows and app dialogs are excluded.
+
+To reach one stashed window directly, open its **Options** in Overview.
+Enter a **Scratchpad name** such as `Build shell` and choose **Save name**.
+Then choose **Shortcuts → Add shortcut → Show or hide a named scratchpad
+window** and enter the same name. The command is `scratchpad toggle Build shell`.
+It hides any other scratchpad window and shows this one here. Press again
+to hide it. The unnamed command still rotates through the stash.
+
+Names are unique ignoring case. Use up to 32 letters, numbers, spaces,
+hyphens or underscores. A name appears in Overview and its search results.
+Use `moon window ID scratchpad-name Build shell` to set or change it, or
+`moon window ID scratchpad-clear-name` to remove it. Releasing or closing
+the window frees the name. A saved shortcut survives a Moon restart. Name
+the window again to use it. An unavailable name reports an error and leaves
+other windows alone.
 
 Hover over a workspace button to see its layout. Once the preview opens,
 move along the row to compare workspaces. The outline marks the focused
