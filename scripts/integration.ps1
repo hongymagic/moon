@@ -872,6 +872,11 @@ try {
     Assert-Placements
     Record-Pass 'window close reflows survivors'
 
+    $survivors = @((Invoke-Moon query desktop).windows | Where-Object { $_.state.can_group -and $_.state.visible })
+    if ($survivors.Count -lt 2) { throw 'Need two surviving tiles for the grouped recovery check.' }
+    foreach ($tile in $survivors) { Assert-HelperIdentity ([long]$tile.id) }
+    $null = Invoke-Moon window $survivors[0].id group-with $survivors[1].id
+    Assert-Placements
     $null = Invoke-Moon workspace 2
     Assert-Placements
     Wait-Until -Description 'background checkpoint reaches the committed world before snapshotting' -Condition {
@@ -894,6 +899,13 @@ try {
     $ownedDaemon = [int]$backgroundResume.process_id
     if ((State-Signature) -ne $beforeKill) { throw 'Background resume discarded the saved workspace layout' }
     Assert-Placements
+    $null = Invoke-Moon workspace 1
+    Assert-Placements
+    $resumedTabs = @((Invoke-Moon query desktop).windows | Where-Object { $_.PSObject.Properties['state'] -and $_.state.PSObject.Properties['tab'] })
+    if ($resumedTabs.Count -ne 2 -or @($resumedTabs | Where-Object { $_.state.tab.selected }).Count -ne 1) {
+        throw 'Restart failed to restore the tab group.'
+    }
+    Record-Pass 'watchdog restores every group member and background resume restores the selected tab'
     $null = Invoke-Moon exit
     Wait-Until -Description 'background resumed daemon restores on exit' -Condition { Test-OriginalsRestored }
     $ownedDaemon = $null

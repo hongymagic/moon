@@ -8,6 +8,15 @@ pub(super) struct Loan {
     anchor: Option<WindowId>,
 }
 
+impl Loan {
+    // A tab switch replaces a tree leaf without moving the tile.
+    pub(super) fn replace_anchor(&mut self, old: WindowId, new: WindowId) {
+        if self.anchor == Some(old) {
+            self.anchor = Some(new);
+        }
+    }
+}
+
 impl World {
     pub fn borrowed_window(&self) -> Option<WindowId> {
         self.loan.map(|loan| loan.id)
@@ -33,6 +42,7 @@ impl World {
         self.current_workspace() == host
             && !self.workspace_visible(home)
             && self.can_manage(id)
+            && self.tab_group(id).is_none()
             && !window.floating
             && !self.presenting_on(self.workspaces[home.index()].monitor)
             && !self.presenting_on(self.active_monitor)
