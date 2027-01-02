@@ -81,7 +81,7 @@ impl Daemon {
             // has the source in the foreground, even when crossing displays.
             transition.plan.focus = None;
             self.applied.remove(&id);
-            self.commit_edit(transition, "tile-drop", started, Some(label))?;
+            self.commit_edit(transition, "tile-drop", started, Some(label), None)?;
         }
         Ok(rect)
     }
