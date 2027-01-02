@@ -5,9 +5,14 @@ use super::{ModeChange, Scratchpad, Size, WindowId, WorkspaceId, World};
 
 impl World {
     pub(super) fn choose_floating(&mut self, id: WindowId, floating: bool) {
+        if !floating {
+            self.minimums.remove(&id);
+        }
         let window = &self.windows[&id];
         if window.floating != floating || window.explicit_floating != Some(floating) {
-            self.windows.get_mut(&id).unwrap().placement.mode_change = Some(ModeChange::Manual);
+            let placement = &mut self.windows.get_mut(&id).unwrap().placement;
+            placement.mode_change = Some(ModeChange::Manual);
+            placement.size_conflict = None;
         }
         self.set_floating(id, floating);
         let window = self.windows.get_mut(&id).unwrap();

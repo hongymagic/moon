@@ -126,6 +126,7 @@ impl Action {
                 | Command::Settings
                 | Command::CheatSheet
                 | Command::Undo
+                | Command::Redo
                 | Command::Mode(_)
                 | Command::Pause
                 | Command::Reload
@@ -178,6 +179,8 @@ fn describe(command: &Command, after: Option<&World>) -> String {
         Focus(d) => format!("{} {}", verb("Focus", "Focused"), d.name()),
         FocusNext => verb("Focus next window", "Focused next window").into(),
         FocusPrevious => verb("Focus previous", "Focused previous window").into(),
+        TabNext => verb("Next tab", "Selected next tab").into(),
+        TabPrevious => verb("Previous tab", "Selected previous tab").into(),
         Move(d) => format!("{} window {}", verb("Move", "Moved"), d.name()),
         Resize { axis, delta } => resize(
             if *axis == Axis::Horizontal { "width" } else { "height" },
@@ -255,6 +258,7 @@ fn describe(command: &Command, after: Option<&World>) -> String {
         Settings => verb("Open Settings", "Opened Settings").into(),
         Overview => verb("Find a window", "Opened Overview").into(),
         Undo => verb("Undo layout change", "Undid layout change").into(),
+        Redo => verb("Redo layout change", "Redid layout change").into(),
         Mode(mode) => format!("{} {} mode", verb("Use", "Entered"), name(mode)),
         Exec(_) => verb("Run command", "Ran command").into(),
         Ignore => verb("Ignore window", "Ignored window").into(),
@@ -339,7 +343,7 @@ impl ShortcutFeedback {
             {
                 format!("Already on workspace {}", name(workspace))
             }
-            Action::Single(Focus(_) | FocusNext | FocusPrevious)
+            Action::Single(Focus(_) | FocusNext | FocusPrevious | TabNext | TabPrevious)
                 if same_monitor && self.focus == world.focused =>
             {
                 "Focus unchanged".into()
@@ -517,7 +521,9 @@ impl ShortcutGuide {
         // Keep close/quit at the end of their groups, away from common actions.
         let mut singles: Vec<_> = bindings.into_iter().collect();
         singles.sort_by_key(|(_, action)| match action {
-            Action::Single(Command::Overview | Command::Undo | Command::CheatSheet) => 0,
+            Action::Single(
+                Command::Overview | Command::Undo | Command::Redo | Command::CheatSheet,
+            ) => 0,
             Action::Single(Command::Close | Command::Exit | Command::Restore) => 2,
             _ => 1,
         });

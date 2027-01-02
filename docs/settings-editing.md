@@ -134,20 +134,101 @@ The daemon retains no thumbnail or WebView resources. Internal pointer dragging
 works alongside the host's external-file drop restrictions; every move also has
 a keyboard-accessible action.
 
+### Jump by label
+
+In **Overview**, type to filter the windows or leave the search blank. Press
+**Tab** from the search box, then **Enter** on **Jump**. Type the label on a
+tile or its matching row to focus that window. With more than 26 targets,
+all labels use two letters. **Backspace** clears the first letter. **Escape**
+cancels without clearing the search. Letter shortcuts work only while Jump
+has focus. During Jump, labels take the place of live thumbnails.
+
+In **Options → Swap or split tiles**, **Jump to destination** lists the
+available tiles by workspace. Typing a label updates the preview. Choose
+**Apply layout** to commit it. If the desktop changes, refresh Overview and
+choose again.
+
+### When a window needs more space
+
+A window can refuse a tile because it needs more width or height. After
+three matching size refusals, Moon tries one adjustment. A 720-pixel
+minimum in a pair of 600-pixel tiles leaves 480 pixels for the neighbor.
+Overview shows the resulting sizes. The original split proportions stay
+in the layout. A live drag or a position change alone sets no minimum.
+
+Moon restores the proportions when the app accepts a smaller frame or
+lowers a minimum that Windows could confirm. For an app that does not
+report its minimum, run `moon window ID tile` to retry the original
+split. Use `moon query desktop` for the ID. If the windows cannot fit
+together or the adjusted frame is refused, Moon floats the refusing
+window. Open **Options → Why this window is here** to compare the
+requested tile and the size the app used.
+
+### Tabs in one tile
+
+To switch between a browser and a terminal beside an editor, open the terminal's
+**Options → Group with…** in Overview. Choose the browser under **Window to
+group with** and select **Group windows**. Use two available tiles on the same
+workspace after Apps on switch has finished. You can add another window by
+choosing the selected member of the group.
+
+Click a tab or use Left, Right, Home or End to focus a tab, then Enter or Space
+to select it. Windows Alt+Tab can still select each app. Bind **Next tab** and
+**Previous tab** in Shortcuts to cycle without opening Overview. Minimized
+members are skipped until restored.
+
+Drag the selected tile to move, swap or split the whole group. To separate one
+window, select its tab and use **Options → Remove from group**. The last window
+becomes a regular tile. Grouping and removing a member support Undo. Session
+recovery keeps the group. Apps on switch can also restore a saved group when
+each member matches one configured app.
+
+From a terminal, use `moon window ID group-with OTHER_ID`, `moon tab next`,
+`moon tab previous` or `moon window ID ungroup`.
+
+### Remember a placement
+
+Arrange the terminal beside an editor and select **Options → Remember this
+placement** on the terminal. Moon saves its side and share of that split. For
+a floating window, Moon saves its visible size in pixels and centers it within
+the work area when it reopens. Choose **Update placement** after rearranging
+or **Forget placement** to remove the preference. Neither changes the current
+layout or the app's workspace history.
+
+The saved split needs a neighboring tile on the same workspace. Use a single
+window of each app. If either app is ambiguous or the neighbor is unavailable
+when the app opens, Moon uses ordinary placement. A workspace assignment
+rule chooses the workspace first. The saved split applies only if the neighbor
+is there. Other rule commands and Apps on switch reservations take priority.
+Resume Moon before saving. Protected windows, dialogs, pinned windows and
+scratchpad windows cannot supply a new placement.
+
+The file beside your config ending in `.placements-v1.json` stores app names
+and split details or floating dimensions. It omits titles, paths and command
+lines. The CLI actions are `moon window ID remember-placement` and
+`moon window ID forget-placement`.
+
 ### Swap and split
 
 Drag a tile or its row handle over another tile. Drop in the center to exchange
 their slots, or use the nearest outer quarter to place the source above, below,
-left or right of the target. The outline shows the source's planned frame after
-the previous slot closes. Dropping on blank space in a different workspace
-still moves the window there. Escape cancels a drag.
+left or right of the target. For a swap, the filled tile shows where the
+dragged window will land. The hollow outline shows where the other window
+will go. Wait for both destinations before releasing. An early release
+cancels a swap. A split shows one destination after the previous slot closes.
+Dropping on blank space in a different workspace moves the window there.
+Escape cancels a drag.
 
 For keyboard placement, open **Options → Swap or split tiles**, choose a
-destination and placement, review the outline and select **Apply layout**.
-Both preview and commit use the same layout calculation. Moon rechecks the
-desktop revision and the identities of both windows before applying. A change
+destination and placement, review the preview and select **Apply layout**.
+For a swap across workspaces, each map uses that display's coordinates. The
+description names both windows, their destinations and the frame sizes in
+pixels. The `tile-drop` response includes `rect` for the source and, for
+center drops, `return_rect` for the other window. Preview and commit use the
+same layout calculation. Moon rechecks the desktop revision and the
+identities of both windows before applying. A change
 to either window can require refreshing Overview. A successful edit supports
-one-step Undo. Restore minimized windows and leave fullscreen before arranging
+Undo and Redo. Restore minimized windows and leave fullscreen before arranging
 them. Floating windows, games and application dialogs cannot be drop targets.
 
 Enable `tile-drag = true` under General to use a title-bar drag on the desktop.
@@ -156,6 +237,37 @@ those on a second display. Keep the pointer away from the Windows Snap edges.
 Moon skips drags that resize the window, lose foreground or cannot be confirmed
 as a pointer move. Native dragging requires Moon's desktop surfaces and defaults
 to off.
+
+### Layout history
+
+In Overview, choose **Undo layout** or **Redo layout**. The commands are
+`moon undo` and `moon redo`. **Ctrl + Alt + Z** still undoes a layout change.
+To assign Redo, choose **Shortcuts → Add shortcut → Redo a layout change**.
+These controls leave Settings draft edits alone.
+
+Moon keeps up to 20 edits in memory and evicts the oldest first to stay within
+an 8 MiB snapshot budget. One drag or held resize key counts as one edit.
+Moving focus leaves history intact. Editing after Undo discards the redo
+branch. A change to the managed window set, configuration, displays or
+native fullscreen state clears incompatible history. Layout history never
+launches or closes apps, and expires when Moon exits.
+
+### Borrow a tile
+
+In Overview, open **Options** on a tile from a hidden workspace and choose
+**Borrow here**. The window shares the current workspace until you leave.
+Its original tile is marked **Borrowed**. Choose **Return to 4** on the
+current workspace to send a window back to workspace 4. Its neighbors keep
+their proportions. Closing a neighbor leaves the remaining windows in place.
+
+Only one tile can be borrowed at once. Minimized windows, floats, games,
+dialogs, fullscreen windows, pins and the scratchpad are excluded. Wait
+for pending app launches on either workspace to finish. Return a borrowed
+tile before rearranging it or undoing a layout change. A reload or display
+disconnect ends the loan. The app's remembered workspace stays the same.
+
+Use `moon query desktop` to find IDs for `moon window ID borrow-here` and
+`moon window ID return-borrowed`.
 
 ### Pins and the scratchpad
 

@@ -3,6 +3,7 @@ mod update;
 
 use crate::{
     Options, config_path,
+    frame_limits::{self, Refusal, Response as FrameResponse},
     handoff::{Applied, Handoff, Target, frames_match},
     journal::{self, Journal, OriginalWindow, UpdateHandoff, WorkspaceHistory},
     load_config,
@@ -10,6 +11,8 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use moon_core::{
+    config::KeyChord,
+    desktop::HistoryStep,
     geometry::Rect,
     ids::WindowId,
     world::{self, Control, Event, Placement, Plan, WindowInfo, World},
@@ -37,7 +40,7 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommandSource {
-    Keyboard,
+    Keyboard { chord: KeyChord, repeated: bool },
     User,
     Hook,
 }
@@ -82,7 +85,8 @@ struct Daemon {
     quit: bool,
     restart: bool,
     provider_config: Sender<moon_core::config::Config>,
-    refusals: BTreeMap<WindowId, u8>,
+    refusals: BTreeMap<WindowId, Refusal>,
+    minimum_checks: BTreeMap<WindowId, Instant>,
     placement_started: BTreeMap<WindowId, Instant>,
     pending_input: VecDeque<Instant>,
     workspace_shortcuts: WorkspaceShortcuts,
@@ -424,6 +428,13 @@ fn run_session(
         WorkspaceHistory::open(config_path(&options).with_extension("app-workspaces-v1.json"));
     world.app_workspaces = history.saved.clone();
     world.saved_layouts = history.layouts.clone();
+    world.saved_placements =
+        journal::placements::read(&config_path(&options).with_extension("placements-v1.json"))
+            .unwrap_or_else(|error| {
+                eprintln!("moon: read app placements: {error:#}");
+                Default::default()
+            })
+            .into();
     let mut gaming = crate::gaming::Tracker::default();
     gaming.resume(&world.games, record.game_overrides.clone());
     let foreground = platform::foreground();
@@ -530,6 +541,7 @@ fn run_session(
         restart: false,
         provider_config,
         refusals: BTreeMap::new(),
+        minimum_checks: BTreeMap::new(),
         placement_started: BTreeMap::new(),
         pending_input: VecDeque::new(),
         workspace_shortcuts: WorkspaceShortcuts::default(),
@@ -593,6 +605,7 @@ fn run_session(
                     }
                     Intake::Platform(PlatformEvent::Commands {
                         chord,
+                        repeated,
                         commands,
                         received,
                         foreground,
@@ -601,8 +614,14 @@ fn run_session(
                         if daemon.hooks.desktop().current() != Some(desktop_generation) {
                             continue;
                         }
-                        let shortcut =
-                            Shortcut { chord, commands, received, foreground, desktop_generation };
+                        let shortcut = Shortcut {
+                            chord,
+                            repeated,
+                            commands,
+                            received,
+                            foreground,
+                            desktop_generation,
+                        };
                         if workspace_shortcuts::is_absolute_workspace(
                             &daemon.world.config,
                             &shortcut.commands,
@@ -864,7 +883,10 @@ impl Daemon {
                 &shortcut.commands,
             )
         });
-        match self.run_commands(shortcut.commands.to_vec(), CommandSource::Keyboard) {
+        match self.run_commands(
+            shortcut.commands.to_vec(),
+            CommandSource::Keyboard { chord: shortcut.chord, repeated: shortcut.repeated },
+        ) {
             Err(error) => self.report(error),
             Ok(())
                 if !self.quit
@@ -954,7 +976,7 @@ impl Daemon {
                         && !w.suspended
                         && world.window_visible(w)
                 })
-                .map_or(info.monitor, |w| world.workspaces[w.workspace.index()].monitor);
+                .map_or(info.monitor, |w| world.displayed_monitor(w));
             Event::DialogAdded { info, monitor, activate: foreground == Some(id) }
         } else {
             Event::WindowAdded(info)
@@ -1028,6 +1050,20 @@ impl Daemon {
         let mut effects = Plan::default();
         let mut changed = false;
         let kind = if startup { "adopt" } else { "discover" };
+        // Count the full batch before the first admission, including a second
+        // candidate later in z-order. Do no extra OS work without preferences.
+        let eligible = next.batch_placements(windows.iter().filter_map(|&id| {
+            if next.windows.contains_key(&id)
+                || !platform::is_manageable(id)
+                || platform::application_dialog(id)
+            {
+                return None;
+            }
+            let info = platform::window_info(id).ok()?;
+            (self.exclusion(&next, &info, foreground).is_none()
+                && next.ignoring_rule(&info).is_none())
+            .then_some(info.process)
+        }));
         for id in windows {
             if next.windows.contains_key(&id) {
                 // A resumed journal can contain a popup tiled by an older
@@ -1043,9 +1079,13 @@ impl Daemon {
                 continue;
             }
             let Ok(info) = platform::window_info(id) else { continue };
-            let Some(transition) = self.window_admission(&next, info, foreground)? else {
-                continue;
-            };
+            // Restrict recall only for this admission. A collision must never
+            // remove a preference from the catalog or the next session.
+            let original = std::mem::replace(&mut next.saved_placements, eligible.clone());
+            let admission = self.window_admission(&next, info, foreground)?;
+            next.saved_placements = original;
+            let Some(mut transition) = admission else { continue };
+            transition.world.saved_placements.clone_from(&next.saved_placements);
             next = transition.world;
             effects.close.extend(transition.plan.close);
             effects.launch.extend(transition.plan.launch);
@@ -1123,6 +1163,7 @@ impl Daemon {
         let started = Instant::now();
         let invalidates_undo = moon_core::desktop::LayoutUndo::invalidates(&event);
         let label = match &event {
+            Event::GroupTabs { .. } => Some("Group windows"),
             Event::LaunchWorkspace(_) => Some("Recall workspace layout"),
             Event::Command(command) => command.layout_label(),
             Event::WindowAction { action, .. } => action.layout_label(),
@@ -1130,7 +1171,7 @@ impl Daemon {
         };
         let transition = world::reduce(&self.world, event).map_err(anyhow::Error::msg)?;
         let revision = transition.world.revision;
-        let result = self.commit_edit(transition, kind, started, label);
+        let result = self.commit_edit(transition, kind, started, label, None);
         if invalidates_undo && self.world.revision == revision {
             self.undo.clear();
             self.undo_births.clear();
@@ -1143,6 +1184,7 @@ impl Daemon {
         kind: &'static str,
         started: Instant,
         label: Option<&str>,
+        resize: Option<(KeyChord, bool)>,
     ) -> Result<()> {
         let before = label.map(|_| self.world.clone());
         let revision = transition.world.revision;
@@ -1151,9 +1193,8 @@ impl Daemon {
         // Keep the inverse for that committed edit, never for a failed journal write.
         if self.world.revision == revision
             && let (Some(before), Some(label)) = (before, label)
-            && self.undo.record(&before, &self.world, label)
         {
-            self.undo_births = self
+            let births: BTreeMap<_, _> = self
                 .world
                 .windows
                 .keys()
@@ -1161,6 +1202,14 @@ impl Daemon {
                     self.journal.windows.get(id).map(|original| (*id, original.process_birth))
                 })
                 .collect();
+            if births != self.undo_births {
+                self.undo.clear();
+            }
+            if self.undo.record_edit(&before, &self.world, label, resize) {
+                self.undo_births = births;
+            } else if self.undo.is_empty() {
+                self.undo_births.clear();
+            }
         }
         result
     }
@@ -1204,7 +1253,7 @@ impl Daemon {
             successor: self.journal.successor,
             adopting_update: self.journal.adopting_update.clone(),
             windows: self.journal.windows.clone(),
-            world: serde_json::to_value(&transition.world)?,
+            world: serde_json::to_value(transition.world.recovery_state())?,
             app_workspaces: transition.world.app_workspaces.clone(),
             saved_layouts: transition.world.saved_layouts.clone(),
             game_overrides: self.gaming.manual.clone(),
@@ -1253,9 +1302,24 @@ impl Daemon {
         });
         let writer = self.journal_writer.as_ref().expect("writer exists until shutdown");
         writer.submit(record.clone())?;
-        if originals_changed || record.windows.len() != previous_originals {
+        let editing_preference = !std::sync::Arc::ptr_eq(
+            &self.world.saved_placements,
+            &transition.world.saved_placements,
+        ) && self.world.saved_placements
+            != transition.world.saved_placements;
+        if editing_preference || originals_changed || record.windows.len() != previous_originals {
             // Original placements must be durable before any native effect.
             writer.flush()?;
+        }
+        if editing_preference {
+            // Flush the fallible checkpoint first. Once the file is published,
+            // commit the preference without asking Windows to reapply frames.
+            transition.world.saved_placements = journal::placements::update(
+                &config_path(&self.options).with_extension("placements-v1.json"),
+                &self.world.saved_placements,
+                &transition.world.saved_placements,
+            )?
+            .into();
         }
         self.journal = record;
         let journal_us = journal_started.elapsed().as_micros();
@@ -1311,7 +1375,7 @@ impl Daemon {
             self.undo.clear();
         }
         self.undo.reconcile(&transition.world);
-        if self.undo.status(&transition.world, false).label.is_none() {
+        if self.undo.is_empty() {
             self.undo_births.clear();
         }
         let workspace_changed = self.world.active != transition.world.active;
@@ -1339,6 +1403,9 @@ impl Daemon {
             self.applied.remove(&id);
         }
         self.world = transition.world;
+        if editing_preference {
+            return self.notify_subscribers();
+        }
         if !self.launches.is_empty() {
             self.launches.reconcile(&self.world.pending_launches());
         }
@@ -1387,6 +1454,9 @@ impl Daemon {
             apply_us,
             windows: self.world.windows.len(),
         });
+        self.notify_subscribers()
+    }
+    fn notify_subscribers(&mut self) -> Result<()> {
         let revision = self.world.revision;
         if !self.subscribers.is_empty() {
             let state = serde_json::to_value(&self.world)?;
@@ -1437,9 +1507,11 @@ impl Daemon {
             // obscure a pin or briefly reveal a dismissed scratchpad.
             if [next, &self.world].iter().any(|state| {
                 state.windows.values().any(|w| {
-                    (w.pinned || w.scratchpad.is_some_and(|s| s.shown))
+                    (w.pinned
+                        || w.scratchpad.is_some_and(|s| s.shown)
+                        || state.borrowed_window() == Some(w.info.id))
                         && !w.suspended
-                        && state.workspaces[w.workspace.index()].monitor == monitor.id
+                        && state.displayed_monitor(w) == monitor.id
                 })
             }) {
                 continue;
@@ -1575,7 +1647,7 @@ impl Daemon {
                 && !self.dialog_resizes.contains_key(&id)
                 && platform::window_rect(id).is_ok_and(|frame| {
                     let window = &self.world.windows[&id];
-                    let monitor = self.world.workspaces[window.workspace.index()].monitor;
+                    let monitor = self.world.displayed_monitor(window);
                     let area =
                         self.world.monitor(monitor).expect("live workspace monitor").work_area;
                     frames_match(frame, placement.rect)
@@ -1627,10 +1699,12 @@ impl Daemon {
         }
         for placement in outgoing {
             if self.owns_native_window(placement.id) {
-                let result = platform::set_hidden_if(placement.id, true, || {
-                    self.desktop_active() && self.owns_native_window(placement.id)
-                })
-                .map(|_| ());
+                let current = || self.desktop_active() && self.owns_native_window(placement.id);
+                let result = if placement.parked_tab {
+                    platform::park_tab_if(placement.id, current)
+                } else {
+                    platform::set_hidden_if(placement.id, true, current).map(|_| ())
+                };
                 self.record_placement(placement, result.map_err(Into::into));
             }
         }
@@ -1773,8 +1847,7 @@ impl Daemon {
                 && !platform::is_minimized(id)
                 && let Some(parent_id) = managed_owner
                 && let Some(parent) = self.world.windows.get(&parent_id)
-                && let Some(monitor) =
-                    self.world.monitor(self.world.workspaces[parent.workspace.index()].monitor)
+                && let Some(monitor) = self.world.monitor(self.world.displayed_monitor(parent))
                 && platform::window_monitor(id).is_some_and(|current| current != monitor.id)
                 && platform::window_on_current_virtual_desktop(parent_id).unwrap_or(false)
             {
@@ -1847,7 +1920,7 @@ impl Daemon {
                 placement,
                 pid: original.process_id,
                 birth: original.process_birth,
-                monitor: self.world.workspaces[window.workspace.index()].monitor,
+                monitor: self.world.displayed_monitor(window),
             });
         }
         self.handoff_retry = false;
@@ -1946,7 +2019,8 @@ impl Daemon {
                 platform::is_desktop_window(id)
                     || confirmed.contains(&id)
                         && self.applied.get(&id).is_some_and(|p| p.visible)
-                        && self.world.windows[&id].workspace == self.world.windows[&focus].workspace
+                        && self.world.displayed_workspace(&self.world.windows[&id])
+                            == self.world.displayed_workspace(&self.world.windows[&focus])
             })
         {
             self.handoff_focus = None;
@@ -1969,7 +2043,7 @@ impl Daemon {
         }
         let Some(id) = platform::foreground() else { return };
         let Some(tile) = self.world.windows.get(&id) else { return };
-        let monitor = self.world.workspaces[tile.workspace.index()].monitor;
+        let monitor = self.world.displayed_monitor(tile);
         if tile.floating
             || tile.fullscreen
             || tile.app_dialog
@@ -1984,7 +2058,7 @@ impl Daemon {
         for (&pin, w) in &self.world.windows {
             if w.pinned
                 && !w.suspended
-                && self.world.workspaces[w.workspace.index()].monitor == monitor
+                && self.world.displayed_monitor(w) == monitor
                 && self.journal.windows.get(&pin).is_some_and(|original| {
                     original.process_id == w.info.process_id
                         && runtime::process_matches(original.process_id, original.process_birth)
@@ -2014,6 +2088,7 @@ impl Daemon {
             self.dialog_resizes.retain(|id, _| live.contains(id));
             self.placement_started.retain(|id, _| live.contains(id));
             self.refusals.retain(|id, _| live.contains(id));
+            self.minimum_checks.retain(|id, _| self.world.tile_minimum(*id).is_some());
             if self.handoff.is_running()
                 && (workspace_changed || self.handoff.pending.is_some() || self.handoff_retry)
             {
@@ -2067,14 +2142,23 @@ impl Daemon {
                 Control::CheatSheet => self.cheatsheet()?,
                 Control::Settings => crate::open_settings(&self.options)?,
                 Control::Overview => crate::open_settings_page(&self.options, Some("overview"))?,
-                Control::Undo => self.undo_layout()?,
+                Control::Undo => self.history_step(HistoryStep::Undo)?,
+                Control::Redo => self.history_step(HistoryStep::Redo)?,
             }
         }
         Ok(())
     }
-    fn flush_resizes(&mut self, pending: &mut Option<(world::Transition, Instant)>) -> Result<()> {
+    fn flush_resizes(
+        &mut self,
+        pending: &mut Option<(world::Transition, Instant)>,
+        source: CommandSource,
+    ) -> Result<()> {
         if let Some((transition, started)) = pending.take() {
-            self.commit_edit(transition, "command", started, Some("Resize window"))?;
+            let gesture = match source {
+                CommandSource::Keyboard { chord, repeated } => Some((chord, repeated)),
+                _ => None,
+            };
+            self.commit_edit(transition, "command", started, Some("Resize window"), gesture)?;
         }
         Ok(())
     }
@@ -2133,7 +2217,7 @@ impl Daemon {
                 if !self.desktop_active() {
                     bail!("Windows session is suspended");
                 }
-                self.flush_resizes(&mut pending)?;
+                self.flush_resizes(&mut pending, source)?;
                 let path = config_path(&self.options);
                 if !path.exists() {
                     if let Some(parent) = path.parent() {
@@ -2153,7 +2237,7 @@ impl Daemon {
                 Err(error) => {
                     // Earlier valid commands retain their effects when a later
                     // command fails to parse, as with the unbatched path.
-                    self.flush_resizes(&mut pending)?;
+                    self.flush_resizes(&mut pending, source)?;
                     return Err(anyhow::Error::msg(error));
                 }
             };
@@ -2164,13 +2248,17 @@ impl Daemon {
                 if command == Command::CheatSheet {
                     // A reference window never edits the layout, advances its
                     // revision, interrupts a drag or reapplies window positions.
-                    self.flush_resizes(&mut pending)?;
+                    self.flush_resizes(&mut pending, source)?;
                     self.cheatsheet()?;
                     continue;
                 }
-                if command == Command::Undo {
-                    self.flush_resizes(&mut pending)?;
-                    self.undo_layout()?;
+                if matches!(command, Command::Undo | Command::Redo) {
+                    self.flush_resizes(&mut pending, source)?;
+                    self.history_step(if command == Command::Undo {
+                        HistoryStep::Undo
+                    } else {
+                        HistoryStep::Redo
+                    })?;
                     continue;
                 }
                 if let Command::Workspace(name) = &command
@@ -2181,17 +2269,18 @@ impl Daemon {
                     && self.world.games.foreground.is_none()
                     && !foreground_is_prompt()
                 {
-                    self.flush_resizes(&mut pending)?;
+                    self.flush_resizes(&mut pending, source)?;
                     self.launch_workspace(name)?;
                     continue;
                 }
                 let needs_foreground = command == Command::Close
-                    || (source == CommandSource::Keyboard && keyboard_targets_window(&command));
+                    || (matches!(source, CommandSource::Keyboard { .. })
+                        && keyboard_targets_window(&command));
                 if needs_foreground
                     && (self.world.focused.is_none()
                         || self.world.focused != platform::foreground())
                 {
-                    self.flush_resizes(&mut pending)?;
+                    self.flush_resizes(&mut pending, source)?;
                     bail!("No managed window is in the foreground");
                 }
                 if matches!(&command, Command::Resize { .. }) {
@@ -2201,17 +2290,17 @@ impl Daemon {
                     match world::reduce(current, Event::Command(command)) {
                         Ok(transition) => pending = Some((transition, started)),
                         Err(error) => {
-                            self.flush_resizes(&mut pending)?;
+                            self.flush_resizes(&mut pending, source)?;
                             return Err(anyhow::Error::msg(error));
                         }
                     }
                 } else {
-                    self.flush_resizes(&mut pending)?;
+                    self.flush_resizes(&mut pending, source)?;
                     self.commit(Event::Command(command), "command")?;
                 }
             }
         }
-        self.flush_resizes(&mut pending)
+        self.flush_resizes(&mut pending, source)
     }
     fn reload(&mut self) -> Result<()> {
         let path = config_path(&self.options);
@@ -2408,7 +2497,7 @@ impl Daemon {
                             .and_then(|owner| self.managed_dialog_owner(owner))
                             .and_then(|owner| self.world.windows.get(&owner))
                             .filter(|w| self.world.window_visible(w))
-                            .map(|w| self.world.workspaces[w.workspace.index()].monitor)
+                            .map(|w| self.world.displayed_monitor(w))
                             .or(self.prompt_origin)
                             .and_then(|monitor| self.world.monitor(monitor))
                             .or_else(|| self.world.monitor(self.world.active_monitor))
@@ -2434,7 +2523,7 @@ impl Daemon {
             // An invoker and its panel can both gain focus before the pump drains
             // their ordered notifications. Use the prior visible window's monitor
             // as context only; never replay its stale focus or switch workspaces.
-            self.prompt_origin = Some(self.world.workspaces[window.workspace.index()].monitor);
+            self.prompt_origin = Some(self.world.displayed_monitor(window));
         }
         if kind == 3
             || self.world.games.sessions.contains_key(&id)
@@ -2664,7 +2753,16 @@ impl Daemon {
             }
             for placement in self.world.plan().placements {
                 if self.drag.source() == Some(placement.id) {
+                    self.refusals.remove(&placement.id);
                     continue;
+                }
+                if self
+                    .minimum_checks
+                    .get(&placement.id)
+                    .is_some_and(|last| frame_limits::probe_due(&placement, last.elapsed()))
+                    && self.release_relaxed_minimum(placement.id)?
+                {
+                    break;
                 }
                 if !placement.visible {
                     let revision = self.world.revision;
@@ -2690,41 +2788,120 @@ impl Daemon {
                     self.reconcile_dialog_frame(&placement);
                     continue;
                 }
-                if let Ok(actual) = platform::window_rect(placement.id) {
-                    let target = placement.rect;
-                    if !frames_match(actual, target) {
-                        // SetWindowPos posts to another thread. Maintenance may
-                        // run in the same turn; an unsettled move is not a refusal.
-                        if self
-                            .placement_started
-                            .get(&placement.id)
-                            .is_some_and(|started| started.elapsed() < Duration::from_millis(100))
-                        {
-                            continue;
-                        }
-                        let attempts = self.refusals.entry(placement.id).or_default();
-                        *attempts += 1;
-                        if *attempts >= 3 {
-                            self.diagnostics.failed(
-                                self.world.revision,
-                                Some(placement.id),
-                                "frame-refused",
-                            );
-                            self.commit(
-                                Event::PlacementRejected(placement.id),
-                                "placement-refused",
-                            )?;
-                            self.refusals.remove(&placement.id);
-                        } else {
-                            platform::place_if(placement.id, target, || {
-                                self.desktop_active() && self.owns_native_window(placement.id)
-                            })?;
-                            self.placement_started.insert(placement.id, Instant::now());
-                        }
-                    } else {
-                        self.refusals.remove(&placement.id);
-                        self.placement_started.remove(&placement.id);
+                let revision = self.world.revision;
+                self.check_tile_frame(&placement)?;
+                // A successful adjustment or fallback has replaced this whole plan.
+                if self.world.revision != revision {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Only limits independently confirmed by the app enter minimum_checks.
+    // A parked tab's offscreen rectangle is never a refusal or a release.
+    fn release_relaxed_minimum(&mut self, id: WindowId) -> Result<bool> {
+        let Some(limit) = self.world.tile_minimum(id) else { return Ok(false) };
+        if self.handoff_pending()
+            || self.handoff_retry
+            || self.app_owns_frame(id)
+            || self.world.presenting_on(self.world.displayed_monitor(&self.world.windows[&id]))
+            || self
+                .placement_started
+                .get(&id)
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(100))
+            || !self.owns_native_window(id)
+            || platform::moving_or_sizing(id)
+        {
+            return Ok(false);
+        }
+        self.minimum_checks.insert(id, Instant::now());
+        let released =
+            platform::minimum_frame_size(id).is_some_and(|size| frame_limits::relaxed(limit, size));
+        if !released || !self.owns_native_window(id) {
+            return Ok(false);
+        }
+        self.refusals.remove(&id);
+        self.commit(Event::MinimumReleased(id), "minimum-released")?;
+        Ok(true)
+    }
+
+    fn check_tile_frame(&mut self, placement: &Placement) -> Result<()> {
+        use moon_core::geometry::Size;
+        let id = placement.id;
+        let target = placement.rect;
+        if placement.fullscreen
+            || self.world.windows[&id].app_dialog
+            || self.world.presenting_on(
+                self.world.workspaces[self.world.windows[&id].workspace.index()].monitor,
+            )
+            || self
+                .placement_started
+                .get(&id)
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(100))
+        {
+            return Ok(());
+        }
+        let Ok(actual) = platform::window_rect(id) else {
+            self.refusals.remove(&id);
+            return Ok(());
+        };
+        let matched = frames_match(actual, target);
+        let limit = self.world.tile_minimum(id);
+        if actual.is_empty() || ((!matched || limit.is_some()) && platform::moving_or_sizing(id)) {
+            self.refusals.remove(&id);
+            return Ok(());
+        }
+
+        // A smaller window during the first placement could be a stale
+        // native frame. Only a previously accepted tile can relax this way.
+        let shrank = limit.is_some_and(|limit| {
+            !self.placement_started.contains_key(&id)
+                && frame_limits::relaxed(limit, Size { width: actual.width, height: actual.height })
+        });
+        if matched {
+            self.refusals.remove(&id);
+            self.placement_started.remove(&id);
+            return Ok(());
+        }
+
+        match self.refusals.entry(id).or_default().observe(target, actual) {
+            FrameResponse::Wait => {}
+            FrameResponse::Reposition if shrank => {}
+            FrameResponse::Reposition => {
+                platform::place_if(id, target, || {
+                    self.desktop_active() && self.owns_native_window(id)
+                })?;
+                self.placement_started.insert(id, Instant::now());
+            }
+            response => {
+                self.refusals.remove(&id);
+                if shrank {
+                    return self.commit(Event::MinimumReleased(id), "minimum-released");
+                }
+                let (event, kind) = match response {
+                    FrameResponse::Adjust(actual) => {
+                        (Event::SizeRefused { id, target, actual }, "size-refused")
                     }
+                    _ if limit.is_some()
+                        && (actual.width.abs_diff(target.width) > 1
+                            || actual.height.abs_diff(target.height) > 1) =>
+                    {
+                        let size = Size { width: actual.width, height: actual.height };
+                        (Event::SizeRefused { id, target, actual: size }, "size-refused")
+                    }
+                    _ => (Event::PlacementRejected(id), "placement-refused"),
+                };
+                self.commit(event, kind)?;
+                if self.world.windows[&id].floating {
+                    self.diagnostics.failed(self.world.revision, Some(id), "frame-refused");
+                } else if let Some(limit) = self.world.tile_minimum(id)
+                    && self.owns_native_window(id)
+                    && platform::minimum_frame_size(id)
+                        .is_some_and(|reply| frame_limits::confirms(limit, reply))
+                {
+                    self.minimum_checks.insert(id, Instant::now());
                 }
             }
         }
@@ -2763,7 +2940,7 @@ impl Daemon {
         }
         let Ok(frame) = platform::window_rect(id) else { return };
         let window = &self.world.windows[&id];
-        let monitor = self.world.workspaces[window.workspace.index()].monitor;
+        let monitor = self.world.displayed_monitor(window);
         let area = self.world.monitor(monitor).expect("live workspace monitor").work_area;
         let requested = window.requested_dialog_frame(frame, area).unwrap_or(frame);
         if frame == placement.rect && requested == frame {
@@ -3015,6 +3192,19 @@ impl Daemon {
                     self.commit(Event::WindowAction { id, action }, "command")?;
                     Ok(Value::Null)
                 }
+                moon_core::protocol::RequestAction::GroupTabs {
+                    generation,
+                    revision,
+                    source,
+                    target,
+                } => {
+                    self.check_desktop_guard(&generation, &revision)?;
+                    self.check_interactive_action()?;
+                    let source = self.check_target(&source)?;
+                    let target = self.check_target(&target)?;
+                    self.commit(Event::GroupTabs { source, target }, "command")?;
+                    Ok(Value::Null)
+                }
                 moon_core::protocol::RequestAction::TileDrop {
                     generation,
                     revision,
@@ -3024,12 +3214,17 @@ impl Daemon {
                     preview,
                 } => {
                     self.check_desktop_guard(&generation, &revision)?;
-                    let rect = self.tile_drop(&source, &target, zone, preview)?;
-                    Ok(json!({"rect":rect}))
+                    let frames = self.tile_drop(&source, &target, zone, preview)?;
+                    Ok(serde_json::to_value(frames)?)
                 }
                 moon_core::protocol::RequestAction::Undo { generation, revision } => {
                     self.check_desktop_guard(&generation, &revision)?;
-                    self.undo_layout()?;
+                    self.history_step(HistoryStep::Undo)?;
+                    Ok(Value::Null)
+                }
+                moon_core::protocol::RequestAction::Redo { generation, revision } => {
+                    self.check_desktop_guard(&generation, &revision)?;
+                    self.history_step(HistoryStep::Redo)?;
                     Ok(Value::Null)
                 }
                 moon_core::protocol::RequestAction::Control { generation, revision, action } => {
@@ -3199,15 +3394,15 @@ impl Daemon {
         }
         Ok(id)
     }
-    fn undo_layout(&mut self) -> Result<()> {
+    fn history_step(&mut self, step: HistoryStep) -> Result<()> {
         self.check_interactive_action()?;
-        let transition = self.undo.transition(&self.world).map_err(anyhow::Error::msg)?;
+        let transition = self.undo.step(&self.world, step).map_err(anyhow::Error::msg)?;
         // Recheck every affected native lifetime before restoring a saved layout.
         let checked = self.world.windows.iter().try_for_each(|(&id, window)| -> Result<()> {
             let original =
                 self.journal.windows.get(&id).context("Original window identity is unavailable")?;
             if self.undo_births.get(&id) != Some(&original.process_birth) {
-                bail!("Window lifetime changed; the layout cannot be undone");
+                bail!("Window lifetime changed. Layout history is unavailable.");
             }
             self.check_target(&moon_core::protocol::WindowTarget {
                 id: id.0.to_string(),
@@ -3224,8 +3419,7 @@ impl Daemon {
         let revision = transition.world.revision;
         let result = self.commit_transition(transition, "command", Instant::now());
         if self.world.revision == revision {
-            self.undo.clear();
-            self.undo_births.clear();
+            self.undo.committed(step);
         }
         result
     }

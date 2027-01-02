@@ -12,7 +12,7 @@
 //! created when the next window arrives. The visible behaviour is the same and
 //! invariant 1 stays simple.
 
-use crate::geometry::{Axis, Direction, Rect};
+use crate::geometry::{Axis, Direction, Rect, Size};
 use crate::ids::WindowId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -73,6 +73,20 @@ pub struct Tree {
 }
 
 impl Tree {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<Option<Node>>()
+            + self.free.capacity() * size_of::<NodeId>()
+            + self
+                .nodes
+                .iter()
+                .flatten()
+                .map(|node| match &node.kind {
+                    Kind::Split { children, .. } => children.capacity() * size_of::<NodeId>(),
+                    Kind::Leaf { .. } => 0,
+                })
+                .sum::<usize>()
+            + (self.leaves.len() * 3 + 11) * (size_of::<(WindowId, NodeId)>() + size_of::<usize>())
+    }
     pub fn new(axis: Axis) -> Self {
         let root =
             Node { parent: None, share: 1.0, kind: Kind::Split { axis, children: Vec::new() } };
@@ -325,6 +339,19 @@ impl Tree {
         true
     }
 
+    /// Keep the split hint on the shared tile when switching its occupant.
+    pub(crate) fn replace_tab(&mut self, old: WindowId, new: WindowId) -> bool {
+        let Some(&leaf) = self.leaves.get(&old) else { return false };
+        if self.contains(new) {
+            return false;
+        }
+        let Kind::Leaf { window, .. } = &mut self.node_mut(leaf).kind else { return false };
+        *window = new;
+        self.leaves.remove(&old);
+        self.leaves.insert(new, leaf);
+        true
+    }
+
     /// Replace the occupant during a swap between two workspace trees.
     pub(crate) fn replace_window(&mut self, old: WindowId, new: WindowId) -> bool {
         if self.contains(new) {
@@ -363,6 +390,67 @@ impl Tree {
         true
     }
 
+    /// Only a directly adjacent leaf is an unambiguous anchor. A subtree
+    /// would require choosing a window on the user's behalf.
+    pub(crate) fn relative_slot(&self, window: WindowId) -> Option<(WindowId, Direction, f64)> {
+        let &leaf = self.leaves.get(&window)?;
+        let axis = self.axis(self.parent_of(leaf));
+        for after in [true, false] {
+            if let Some(other) = self.sibling(leaf, !after)
+                && self.is_leaf(other)
+            {
+                let side = match (axis, after) {
+                    (Axis::Horizontal, true) => Direction::Right,
+                    (Axis::Horizontal, false) => Direction::Left,
+                    (Axis::Vertical, true) => Direction::Down,
+                    (Axis::Vertical, false) => Direction::Up,
+                };
+                return Some((self.window_of(other), side, self.node(leaf).share));
+            }
+        }
+        None
+    }
+
+    /// Removing a leaf scales its siblings proportionally. Invert that change
+    /// without consuming a direction hint on the currently focused window.
+    pub(crate) fn reopen_at(
+        &mut self,
+        new: WindowId,
+        target: WindowId,
+        side: Direction,
+        share: f64,
+    ) -> bool {
+        let Some(&anchor) = self.leaves.get(&target) else { return false };
+        if self.contains(new) || !(MIN_SHARE..=1.0 - MIN_SHARE).contains(&share) {
+            return false;
+        }
+        let parent = self.parent_of(anchor);
+        if self.axis(parent) != side.axis() {
+            if !self.split_at(target, new, side) {
+                return false;
+            }
+            self.node_mut(self.leaves[&target]).share = 1.0 - share;
+            self.node_mut(self.leaves[&new]).share = share;
+            return true;
+        }
+        let siblings = self.children(parent).to_vec();
+        if siblings
+            .iter()
+            .any(|&id| self.node(id).share * (1.0 - share) + SHARE_EPSILON < MIN_SHARE)
+        {
+            return false;
+        }
+        for sibling in siblings {
+            self.node_mut(sibling).share *= 1.0 - share;
+        }
+        let index = self.index_in_parent(anchor) + usize::from(side.is_forward());
+        let leaf = self.new_leaf(new);
+        self.node_mut(leaf).parent = Some(parent);
+        self.node_mut(leaf).share = share;
+        self.children_mut(parent).insert(index, leaf);
+        true
+    }
+
     /// Equalize siblings at every depth without changing order, axes or insertion hints.
     pub fn balance(&mut self) {
         // The arena contains every split, including the root. Visiting each edge
@@ -386,6 +474,7 @@ impl Tree {
         window: WindowId,
         axis: Axis,
         available: &dyn Fn(WindowId) -> bool,
+        fits: impl Fn(&Self) -> bool,
     ) -> bool {
         const PRESETS: [f64; 3] = [1.0 / 3.0, 0.5, 2.0 / 3.0];
         let Some(mut target) = self.leaves.get(&window).copied() else { return false };
@@ -402,6 +491,7 @@ impl Tree {
                                 .recent_visible_leaf(node, &|id| available(id).then_some(0))
                                 .is_some()
                     })
+                    .map(|node| (node, self.node(node).share))
                     .collect();
                 if !others.is_empty() {
                     break others;
@@ -409,7 +499,7 @@ impl Tree {
             }
             target = parent;
         };
-        let others: f64 = siblings.iter().map(|&node| self.node(node).share).sum();
+        let others: f64 = siblings.iter().map(|&(_, share)| share).sum();
         let old = self.node(target).share;
         let visible = old + others;
         let current = old / visible;
@@ -420,18 +510,23 @@ impl Tree {
             // Clamping individual siblings would change their relative sizes.
             if (preset - current).abs() <= SHARE_EPSILON
                 || next + SHARE_EPSILON < old.min(MIN_SHARE)
-                || siblings.iter().any(|&node| {
-                    let share = self.node(node).share;
-                    share * scale + SHARE_EPSILON < share.min(MIN_SHARE)
-                })
+                || siblings
+                    .iter()
+                    .any(|&(_, share)| share * scale + SHARE_EPSILON < share.min(MIN_SHARE))
             {
                 continue;
             }
             self.node_mut(target).share = next;
-            for &node in &siblings {
-                self.node_mut(node).share *= scale;
+            for &(node, share) in &siblings {
+                self.node_mut(node).share = share * scale;
             }
-            return true;
+            if fits(self) {
+                return true;
+            }
+            self.node_mut(target).share = old;
+            for &(node, share) in &siblings {
+                self.node_mut(node).share = share;
+            }
         }
         false
     }
@@ -506,7 +601,69 @@ impl Tree {
     /// pixels between siblings. Rectangles never overlap and stay inside
     /// `area` as long as it has at least one pixel per window in each split.
     pub fn layout(&self, area: Rect, gap: i32) -> Vec<(WindowId, Rect)> {
-        let rects = self.node_rects(area, gap);
+        self.leaf_rects(&self.node_rects(area, gap))
+    }
+
+    /// Keep the user's shares in the tree. Clamp only the rendered edges,
+    /// first reserving enough space for every sibling and its descendants.
+    pub(crate) fn constrained_layout(
+        &self,
+        area: Rect,
+        gap: i32,
+        limits: &BTreeMap<WindowId, Size>,
+    ) -> Option<Vec<(WindowId, Rect)>> {
+        if limits.is_empty() || !limits.keys().any(|&id| self.contains(id)) {
+            return Some(self.layout(area, gap));
+        }
+        let gap = gap.max(0);
+        let mut floors = vec![Size::default(); self.nodes.len()];
+        let required = self.minimum(self.root, gap, limits, &mut floors);
+        if required.width > area.width || required.height > area.height {
+            return None;
+        }
+        let mut rects = vec![None; self.nodes.len()];
+        self.place(self.root, area, gap, &mut rects, &floors);
+        Some(self.leaf_rects(&rects))
+    }
+
+    fn minimum(
+        &self,
+        id: NodeId,
+        gap: i32,
+        limits: &BTreeMap<WindowId, Size>,
+        floors: &mut [Size],
+    ) -> Size {
+        let size = match &self.node(id).kind {
+            Kind::Leaf { window, .. } => {
+                let limit = limits.get(window).copied().unwrap_or_default();
+                Size { width: limit.width.max(1), height: limit.height.max(1) }
+            }
+            Kind::Split { axis, children } => {
+                let mut total = Size::default();
+                for (index, &child) in children.iter().enumerate() {
+                    let next = self.minimum(child, gap, limits, floors);
+                    let gutter = if index == 0 { 0 } else { gap };
+                    match axis {
+                        Axis::Horizontal => {
+                            total.width =
+                                total.width.saturating_add(gutter).saturating_add(next.width);
+                            total.height = total.height.max(next.height);
+                        }
+                        Axis::Vertical => {
+                            total.height =
+                                total.height.saturating_add(gutter).saturating_add(next.height);
+                            total.width = total.width.max(next.width);
+                        }
+                    }
+                }
+                total
+            }
+        };
+        floors[id.0 as usize] = size;
+        size
+    }
+
+    fn leaf_rects(&self, rects: &[Option<Rect>]) -> Vec<(WindowId, Rect)> {
         self.windows()
             .into_iter()
             .filter_map(|window| {
@@ -708,11 +865,11 @@ impl Tree {
 
     fn node_rects(&self, area: Rect, gap: i32) -> Vec<Option<Rect>> {
         let mut rects = vec![None; self.nodes.len()];
-        self.place(self.root, area, gap.max(0), &mut rects);
+        self.place(self.root, area, gap.max(0), &mut rects, &[]);
         rects
     }
 
-    fn place(&self, id: NodeId, rect: Rect, gap: i32, rects: &mut [Option<Rect>]) {
+    fn place(&self, id: NodeId, rect: Rect, gap: i32, rects: &mut [Option<Rect>], floors: &[Size]) {
         rects[id.0 as usize] = Some(rect);
         let Kind::Split { axis, children } = &self.node(id).kind else {
             return;
@@ -724,25 +881,33 @@ impl Tree {
         let length = rect.length(*axis);
         let gap = effective_gap(length, count, gap);
         let available = (length - gap * (count - 1)).max(count);
+        let floor = |id: NodeId| {
+            floors.get(id.0 as usize).map_or(1, |size| match axis {
+                Axis::Horizontal => size.width,
+                Axis::Vertical => size.height,
+            })
+        };
+        let mut reserved =
+            if floors.is_empty() { count } else { children.iter().copied().map(floor).sum() };
         let mut cumulative = 0.0;
         let mut previous_edge = 0;
         let mut offset = rect.start(*axis);
         for (index, &child) in children.iter().enumerate() {
             cumulative += self.node(child).share;
-            let remaining = count - 1 - index as i32;
-            let edge = if remaining == 0 {
+            let minimum = floor(child);
+            reserved -= minimum;
+            let edge = if index + 1 == children.len() {
                 available
             } else {
-                // Leave at least one pixel for this child and each later one.
                 ((f64::from(available) * cumulative).round() as i32)
-                    .clamp(previous_edge + 1, available - remaining)
+                    .clamp(previous_edge + minimum, available - reserved)
             };
             let child_length = edge - previous_edge;
             let child_rect = match axis {
                 Axis::Horizontal => Rect::new(offset, rect.y, child_length, rect.height),
                 Axis::Vertical => Rect::new(rect.x, offset, rect.width, child_length),
             };
-            self.place(child, child_rect, gap, rects);
+            self.place(child, child_rect, gap, rects, floors);
             offset += child_length + gap;
             previous_edge = edge;
         }
@@ -1316,18 +1481,18 @@ mod tests {
     fn cycle_share_uses_the_next_larger_preset_then_wraps() {
         let mut tree = tree_with(2);
         for expected in [667, 333, 500, 667] {
-            assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true));
+            assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
             assert_eq!(rect_of(&tree, 1).width, expected);
             tree.check().unwrap();
         }
         assert!(tree.resize(window(1), Axis::Horizontal, -0.25, None));
-        assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true));
+        assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
         assert_eq!(rect_of(&tree, 1).width, 500);
         tree.toggle_direction(Some(window(2)));
         tree.insert(window(3), Some(window(2)));
         let untouched = rect_of(&tree, 1);
         for expected in [400, 200, 300] {
-            assert!(tree.cycle_share(window(3), Axis::Vertical, &|_| true));
+            assert!(tree.cycle_share(window(3), Axis::Vertical, &|_| true, |_| true));
             assert_eq!(rect_of(&tree, 3).height, expected);
             assert_eq!(rect_of(&tree, 1), untouched);
             tree.check().unwrap();
@@ -1346,7 +1511,7 @@ mod tests {
         let before = tree.layout(AREA, 8);
         let widths =
             |rects: &[(WindowId, Rect)]| f64::from(rects[2].1.width) / f64::from(rects[3].1.width);
-        assert!(tree.cycle_share(window(4), Axis::Horizontal, &|_| true));
+        assert!(tree.cycle_share(window(4), Axis::Horizontal, &|_| true, |_| true));
         let after = tree.layout(AREA, 8);
         assert_eq!(after[0].1.width, 492);
         assert_eq!(after[1].1.width, 492);
@@ -1365,18 +1530,18 @@ mod tests {
     fn cycle_share_skips_too_small_siblings_and_preserves_exact_no_ops() {
         let mut tree = tree_with(10);
         for expected in [333, 500, 333] {
-            assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true));
+            assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
             assert_eq!(rect_of(&tree, 1).width, expected);
             tree.check().unwrap();
         }
         for count in [1, 13, 15, 24] {
             let mut tree = tree_with(count);
             if count == 13 {
-                assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true));
+                assert!(tree.cycle_share(window(1), Axis::Horizontal, &|_| true, |_| true));
             }
             let before = tree.clone();
             for axis in [Axis::Horizontal, Axis::Vertical] {
-                assert!(!tree.cycle_share(window(1), axis, &|_| true));
+                assert!(!tree.cycle_share(window(1), axis, &|_| true, |_| true));
                 assert_eq!(tree, before);
             }
         }
