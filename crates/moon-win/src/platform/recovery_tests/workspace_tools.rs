@@ -220,6 +220,10 @@ fn observations_distinguish_invisible_states_without_exposing_window_metadata() 
 }
 
 fn check_outline(outline: HWND, frame: Rect, translucent: bool) -> Result<()> {
+    check_preview_region(outline, frame, translucent, false)
+}
+
+fn check_preview_region(outline: HWND, frame: Rect, translucent: bool, filled: bool) -> Result<()> {
     use windows::core::Owned;
 
     assert_eq!(window_rect(window_id(outline))?, frame);
@@ -236,7 +240,7 @@ fn check_outline(outline: HWND, frame: Rect, translucent: bool) -> Result<()> {
         let rgn = Owned::new(CreateRectRgn(0, 0, 0, 0));
         assert_ne!(GetWindowRgn(outline, *rgn), RGN_ERROR);
         assert!(PtInRegion(*rgn, 1, frame.height / 2).as_bool());
-        assert!(!PtInRegion(*rgn, frame.width / 2, frame.height / 2).as_bool());
+        assert_eq!(PtInRegion(*rgn, frame.width / 2, frame.height / 2).as_bool(), filled);
     }
     Ok(())
 }
@@ -285,16 +289,30 @@ fn tile_drop_outline_is_hollow_and_leaves_real_windows_in_place_until_commit() -
         assert!(TileDrag::start(a).is_none());
         for zone in [DropZone::Center, DropZone::Bottom] {
             let transition = reduce(&f.world, Event::TileDrop { id: c, target: a, zone }).unwrap();
-            let landing = transition.plan.placements.iter().find(|p| p.id == c).unwrap().rect;
+            let frames = transition.plan.drop_frames(c, a, zone).unwrap();
+            let landing = frames.rect;
             let before = f.world.clone();
             let active = unsafe { GetActiveWindow() };
-            preview.show(landing)?;
+            preview.show(frames)?;
             let outline = preview.handle().unwrap();
-            preview.show(landing)?;
+            preview.show(frames)?;
             assert_eq!(preview.handle(), Some(outline));
             check_outline(outline, landing, false)?;
+            let swap = preview.swap_handles();
+            if zone == DropZone::Center {
+                let (fill, back) = swap.unwrap();
+                check_preview_region(fill, landing, true, true)?;
+                check_outline(back, original.2, false)?;
+                assert_eq!(frames.return_rect, Some(original.2));
+            } else {
+                assert!(swap.is_none());
+            }
             assert_eq!(unsafe { GetActiveWindow() }, active);
+            assert_eq!(window_rect(f.peer)?, f.peer_frame);
             preview.hide();
+            if let Some((fill, back)) = swap {
+                assert!(!is_window(window_id(fill)) && !is_window(window_id(back)));
+            }
             assert!(!is_window(window_id(outline)));
             assert_eq!((window_rect(a)?, window_rect(b)?, window_rect(c)?), original);
             f.apply(transition)?;
@@ -529,6 +547,60 @@ fn remembered_split_reopens_on_a_fresh_handle_beside_the_same_neighbor() -> Resu
         f.event(app(reopened, "terminal")?)?;
         assert_eq!((window_rect(editor)?, window_rect(reopened)?), expected);
         assert!(!visible_on_screen(terminal, &f.world.monitors));
+        Ok(())
+    })
+}
+
+#[test]
+fn both_swap_previews_survive_a_loan_and_a_history_round_trip() -> Result<()> {
+    use moon_core::{
+        command::{Command, WindowAction},
+        desktop::HistoryStep,
+        geometry::Axis,
+        world::DropZone,
+    };
+
+    on_private_desktop(|f| {
+        let [a, b, c] = f.ids;
+        for id in f.ids {
+            f.add(id)?;
+        }
+        f.event(Event::WindowAction {
+            id: c,
+            action: WindowAction::MoveToWorkspace { workspace: "2".into(), follow: false },
+        })?;
+        f.event(Event::WindowFocused(a))?;
+        f.event(Event::Command(Command::Resize { axis: Axis::Horizontal, delta: 0.1 }))?;
+        let original = (window_rect(a)?, window_rect(b)?);
+        let usable = f64::from(original.0.width + original.1.width);
+        assert!(original.0.width.abs_diff((usable * 0.6).round() as i32) <= 1);
+        assert!(!visible_on_screen(c, &f.world.monitors));
+        let before = f.world.clone();
+        let swap = Event::TileDrop { id: a, target: b, zone: DropZone::Center };
+        let preview = reduce(&before, swap.clone())
+            .unwrap()
+            .plan
+            .drop_frames(a, b, DropZone::Center)
+            .unwrap();
+        let predicted = (preview.rect, preview.return_rect.unwrap());
+        assert_eq!(predicted, (original.1, original.0));
+        f.event(swap)?;
+        assert_eq!((window_rect(a)?, window_rect(b)?), predicted);
+
+        let mut history = LayoutUndo::default();
+        assert!(history.record(&before, &f.world, "Swap"));
+        f.event(Event::WindowAction { id: c, action: WindowAction::BorrowHere })?;
+        assert!(visible_on_screen(c, &f.world.monitors));
+        assert!(!history.status(&f.world, false).available);
+        assert!(history.step(&f.world, HistoryStep::Undo).is_err());
+        f.event(Event::WindowAction { id: c, action: WindowAction::ReturnBorrowed })?;
+        assert_eq!((window_rect(a)?, window_rect(b)?), predicted);
+        for (step, expected) in [(HistoryStep::Undo, original), (HistoryStep::Redo, predicted)] {
+            f.apply(history.step(&f.world, step).unwrap())?;
+            history.committed(step);
+            assert_eq!((window_rect(a)?, window_rect(b)?), expected);
+            assert!(!visible_on_screen(c, &f.world.monitors));
+        }
         Ok(())
     })
 }
