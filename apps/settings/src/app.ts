@@ -1387,6 +1387,44 @@ type FrameSize = { width: number; height: number };
 function frameSize({ width, height }: FrameSize): string {
   return `${width} × ${height} px`;
 }
+type SavedPlacement =
+  | {
+      type: "tile";
+      neighbor: string;
+      side: "left" | "right" | "up" | "down";
+      share: number;
+    }
+  | { type: "float"; width: number; height: number };
+
+function placementDescription(
+  saved: SavedPlacement,
+  app: string,
+  snapshot: Desktop,
+): string {
+  if (saved.type === "float")
+    return `Reopen ${app} at ${saved.width} × ${saved.height} pixels.`;
+  const side = {
+    left: "to the left of",
+    right: "to the right of",
+    up: "above",
+    down: "below",
+  }[saved.side];
+  const neighbor =
+    snapshot.windows.find(
+      (w) => w.process.toLowerCase().replace(/\.exe$/, "") === saved.neighbor,
+    )?.process ?? saved.neighbor;
+  return `Reopen ${app} ${side} ${neighbor} at ${Math.round(saved.share * 1000) / 10}% of the split.`;
+}
+function samePlacement(a: SavedPlacement, b: SavedPlacement): boolean {
+  if (a.type === "float")
+    return b.type === "float" && a.width === b.width && a.height === b.height;
+  return (
+    b.type === "tile" &&
+    a.side === b.side &&
+    a.neighbor === b.neighbor &&
+    Math.abs(a.share - b.share) < 1e-6
+  );
+}
 type PlacementHistory = {
   initial_workspace: number | null;
   initial_floating: boolean | null;
@@ -1398,7 +1436,7 @@ type PlacementHistory = {
     | "rule"
     | "workspace-launch";
   workspace_rule: number | null;
-  mode_source: "unknown" | "tiled" | "dialog" | "rule";
+  mode_source: "unknown" | "tiled" | "dialog" | "rule" | "remembered";
   mode_rule: number | null;
   workspace_change: "manual" | "workspace-removed" | "workspace-launch" | null;
   mode_change: "manual" | "placement-refused" | "dialog" | null;
@@ -1434,6 +1472,8 @@ type DesktopWindow = {
     can_borrow?: boolean;
     borrowed_on?: string | null;
     home_rect?: DesktopWindow["rect"] | null;
+    placement_candidate?: SavedPlacement;
+    remembered_placement?: SavedPlacement;
   };
   rules: {
     index: number;
@@ -1487,6 +1527,8 @@ type WindowTool =
   | "borrow-here"
   | "return-borrowed"
   | "ungroup"
+  | "remember-placement"
+  | "forget-placement"
   | "pin"
   | "unpin"
   | "scratchpad-stash"
@@ -2042,6 +2084,10 @@ function describeWindowAction(
       return `Borrowed ${window.process} from workspace ${window.workspace}.`;
     case "return-borrowed":
       return `Returned ${window.process} to workspace ${window.workspace}.`;
+    case "remember-placement":
+      return `Moon will remember this placement for ${window.process}.`;
+    case "forget-placement":
+      return `Forgot the placement for ${window.process}. Its workspace history is unchanged.`;
     case "pin":
       return `Pinned ${window.process} across workspaces on this monitor.`;
     case "unpin":
@@ -2757,6 +2803,7 @@ function placementDetails(window: DesktopWindow): HTMLDetailsElement {
   if (history?.initial_floating != null) {
     const source = {
       tiled: "Moon used the default layout.",
+      remembered: "Moon restored the placement you saved for this app.",
       dialog: "Moon recognized an application dialog.",
       rule: history.mode_rule
         ? `Rule ${history.mode_rule} set this behavior.`
@@ -3397,6 +3444,28 @@ function windowDetails(window: DesktopWindow): void {
           "scratchpad-stash",
           true,
         );
+    }
+    const { placement_candidate: candidate, remembered_placement: saved } =
+      window.state;
+    if (candidate && (!saved || !samePlacement(saved, candidate))) {
+      addTool(
+        saved ? "Update placement" : "Remember this placement",
+        placementDescription(candidate, window.process, snapshot),
+        "remember-placement",
+        true,
+      );
+    }
+    if (
+      saved &&
+      !hiddenScratchpad(window) &&
+      window.state.tab?.selected !== false
+    ) {
+      addTool(
+        "Forget placement",
+        `${placementDescription(saved, window.process, snapshot)} Workspace history stays the same.`,
+        "forget-placement",
+        true,
+      );
     }
     if (tools.childElementCount) panel.append(tools);
     const editor = tileEditor(snapshot, window, close);

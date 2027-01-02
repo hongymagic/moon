@@ -507,6 +507,33 @@ fn launch_slots_follow_arrivals_and_release_the_last_reservation_on_timeout() ->
 }
 
 #[test]
+fn remembered_split_reopens_on_a_fresh_handle_beside_the_same_neighbor() -> Result<()> {
+    use moon_core::command::WindowAction;
+    on_private_desktop(|f| {
+        let [editor, terminal, reopened] = f.ids;
+        // These private HWNDs share a test process. Supply distinct process
+        // names while using real visible frames, work area and monitor data.
+        let app = |id, name: &str| -> Result<Event> {
+            let mut info = window_info(id)?;
+            info.process = name.to_owned();
+            Ok(Event::WindowAdded(info))
+        };
+        f.event(app(editor, "editor")?)?;
+        f.event(app(terminal, "terminal")?)?;
+        f.command("resize width -10%")?;
+        f.event(Event::WindowAction { id: terminal, action: WindowAction::RememberPlacement })?;
+        let expected = (window_rect(editor)?, window_rect(terminal)?);
+        assert!(expected.0.width > expected.1.width);
+        f.event(Event::WindowRemoved(terminal))?;
+        fallback_visibility(terminal, true)?;
+        f.event(app(reopened, "terminal")?)?;
+        assert_eq!((window_rect(editor)?, window_rect(reopened)?), expected);
+        assert!(!visible_on_screen(terminal, &f.world.monitors));
+        Ok(())
+    })
+}
+
+#[test]
 fn releasing_the_parked_tabs_minimum_returns_space_without_switching_tabs() -> Result<()> {
     use moon_core::geometry::Size;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
