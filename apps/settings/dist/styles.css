@@ -1478,7 +1478,8 @@ button.window-preview {
 button.window-preview:active:not(:disabled) {
   transform: none;
 }
-.tile-landing {
+.tile-landing,
+.tile-return {
   pointer-events: none;
   position: absolute;
   border-radius: 4px;
@@ -1531,8 +1532,48 @@ button.window-preview:active:not(:disabled) {
   gap: 8px;
   overflow-wrap: anywhere;
 }
+.swap-incoming,
+.tile-return {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.swap-incoming {
+  outline-style: solid;
+  background: var(--accent-soft);
+}
+.tile-return {
+  outline: none;
+  border: 3px dashed var(--accent);
+  background: transparent;
+}
+.window-preview.swap-covered {
+  border-color: transparent;
+}
+.moving-window button.window-preview.swap-covered {
+  outline: none;
+  box-shadow: none;
+}
+.window-preview.swap-covered > * {
+  visibility: hidden;
+}
+.drop-maps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+.drop-map {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
 .tile-editor .workspace-canvas {
-  margin: 16px auto 0;
+  margin: 6px auto 0;
+  width: 100%;
 }
 .tile-editor p {
   margin-bottom: 8px;
@@ -1836,6 +1877,9 @@ button.window-preview:active:not(:disabled) {
   .workspace-card.drop-target,
   .tile-landing {
     outline-color: Highlight;
+  }
+  .tile-return {
+    border-color: Highlight;
   }
   .app-initial {
     background: Canvas;
