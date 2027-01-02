@@ -10,6 +10,8 @@ pub enum Command {
     Focus(Direction),
     FocusNext,
     FocusPrevious,
+    TabNext,
+    TabPrevious,
     Move(Direction),
     Resize { axis: Axis, delta: f64 },
     Balance,
@@ -103,6 +105,8 @@ impl FromStr for Command {
         };
         match words.as_slice() {
             ["focus", "next"] => Ok(Self::FocusNext),
+            ["tab", "next"] => Ok(Self::TabNext),
+            ["tab", "previous"] => Ok(Self::TabPrevious),
             ["focus", "previous" | "prev"] => Ok(Self::FocusPrevious),
             ["focus", d] | ["focus", "--direction", d] => Ok(Self::Focus(direction(d)?)),
             ["move", d] | ["move", "--direction", d] => Ok(Self::Move(direction(d)?)),
@@ -185,6 +189,7 @@ pub enum WindowAction {
     Focus,
     BorrowHere,
     ReturnBorrowed,
+    Ungroup,
     MoveToWorkspace { workspace: String, follow: bool },
     Float,
     Tile,
@@ -198,7 +203,7 @@ pub enum WindowAction {
 impl WindowAction {
     pub(crate) fn into_command(self) -> Option<Command> {
         Some(match self {
-            Self::Focus | Self::BorrowHere | Self::ReturnBorrowed => return None,
+            Self::Focus | Self::BorrowHere | Self::ReturnBorrowed | Self::Ungroup => return None,
             Self::MoveToWorkspace { workspace, follow } => {
                 Command::MoveToWorkspace { workspace, follow }
             }
@@ -213,6 +218,9 @@ impl WindowAction {
         })
     }
     pub fn layout_label(&self) -> Option<&'static str> {
+        if *self == Self::Ungroup {
+            return Some("Remove from group");
+        }
         self.clone().into_command()?.layout_label()
     }
 }
