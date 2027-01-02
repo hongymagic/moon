@@ -61,6 +61,13 @@ public static class MoonWorkspaceDrag {
         var info=new Gui {size=Marshal.SizeOf(typeof(Gui))};
         return thread!=0 && GetGUIThreadInfo(thread,ref info) && (info.flags&2)!=0 && info.move==hwnd;
     }
+    public static bool Filled(IntPtr window,int width,int height) {
+        var region=CreateRectRgn(0,0,0,0);
+        if(region==IntPtr.Zero) throw new Exception("Cannot allocate the region probe.");
+        try {
+            return GetWindowRgn(window,region)!=0 && PtInRegion(region,width/2,height/2);
+        } finally { DeleteObject(region); }
+    }
     public static bool OutlineWidth(IntPtr window,int height,int dpi) {
         var region=CreateRectRgn(0,0,0,0);
         if(region==IntPtr.Zero) throw new Exception("Cannot allocate the region probe.");
@@ -162,13 +169,19 @@ function Test-WorkspaceDrag([long]$Source, [long]$Target) {
                     [MoonIntegrationNative]::GetDpiForWindow([IntPtr]$source) -eq $targetDpi
                 }
             }
-            Wait-Until -Seconds 5 -Description 'daemon-owned outline exactly covers the destination before release' -Condition {
-                $outline = [MoonWorkspaceDrag]::FindWindow('moon.drop-preview', $null)
-                $outline -ne [IntPtr]::Zero -and [MoonIntegrationNative]::Owner($outline.ToInt64()) -eq $ownedDaemon -and
-                    [MoonIntegrationNative]::IsWindowVisible($outline) -and
-                    (!$MixedDpiOnly -or ([MoonIntegrationNative]::GetDpiForWindow($outline) -eq $targetDpi -and
-                        [MoonWorkspaceDrag]::OutlineWidth($outline, ($to.Bottom-$to.Top), $targetDpi))) -and
-                    (Test-EffectFrame ([MoonIntegrationNative]::Frame($outline.ToInt64())) $to)
+            Wait-Until -Seconds 5 -Description 'both swap destinations appear before release' -Condition {
+                $fill = [MoonWorkspaceDrag]::FindWindow('moon.drop-preview', $null)
+                $outline = [MoonWorkspaceDrag]::FindWindow('moon.drop-return', $null)
+                $fill -ne [IntPtr]::Zero -and $outline -ne [IntPtr]::Zero -and
+                    [MoonIntegrationNative]::Owner($fill.ToInt64()) -eq $ownedDaemon -and
+                    [MoonIntegrationNative]::Owner($outline.ToInt64()) -eq $ownedDaemon -and
+                    [MoonIntegrationNative]::IsWindowVisible($fill) -and [MoonIntegrationNative]::IsWindowVisible($outline) -and
+                    [MoonIntegrationNative]::GetDpiForWindow($outline) -eq $sourceDpi -and
+                    [MoonIntegrationNative]::GetDpiForWindow($fill) -eq $targetDpi -and
+                    [MoonWorkspaceDrag]::OutlineWidth($outline, ($from.Bottom-$from.Top), $sourceDpi) -and
+                    [MoonWorkspaceDrag]::Filled($fill, ($to.Right-$to.Left), ($to.Bottom-$to.Top)) -and
+                    (Test-EffectFrame ([MoonIntegrationNative]::Frame($outline.ToInt64())) $from) -and
+                    (Test-EffectFrame ([MoonIntegrationNative]::Frame($fill.ToInt64())) $to)
             }
             if ([MoonIntegrationNative]::GetForegroundWindow().ToInt64() -ne $source -or
                 (@(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress) -ne $before) {
@@ -177,6 +190,7 @@ function Test-WorkspaceDrag([long]$Source, [long]$Target) {
         } finally { [MoonWorkspaceDrag]::Button($false) }
         Wait-Until -Description 'release commits the swap and removes the outline' -Condition {
             [MoonWorkspaceDrag]::FindWindow('moon.drop-preview', $null) -eq [IntPtr]::Zero -and
+                [MoonWorkspaceDrag]::FindWindow('moon.drop-return', $null) -eq [IntPtr]::Zero -and
                 (Test-EffectFrame ([MoonIntegrationNative]::Frame($source)) $to) -and
                 (Test-EffectFrame ([MoonIntegrationNative]::Frame($target)) $from) -and
                 (Invoke-Moon query undo).label -eq 'Swap tiles'
