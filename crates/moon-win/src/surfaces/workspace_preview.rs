@@ -214,9 +214,16 @@ impl Layout {
         let mut tiles = world.plan().placements;
         tiles.retain(|p| {
             let window = &world.windows[&p.id];
-            window.workspace == workspace.id && !window.pinned && window.scratchpad.is_none()
+            world.displayed_workspace(window) == workspace.id
+                && !window.pinned
+                && window.scratchpad.is_none()
         });
-        tiles.sort_by_key(|p| (p.fullscreen, p.floating, Some(p.id) == workspace.focused));
+        let focus = if world.current_workspace() == workspace.id {
+            world.focused
+        } else {
+            workspace.focused
+        };
+        tiles.sort_by_key(|p| (p.fullscreen, p.floating, Some(p.id) == focus));
         // Crop the reserved bar and taskbar margins, preserving empty tiling
         // slots and the outer extents of any floating or fullscreen window.
         let source = tiles.iter().fold(world.tiling_area(workspace.id), |area, tile| {
