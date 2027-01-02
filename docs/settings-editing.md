@@ -189,6 +189,18 @@ workspace-launch = [
 ]
 ```
 
+In **Workspaces → Apps on switch**, select **Capture open tiles** to review
+ordinary tiled windows in their layout order. Each row uses the local process
+image without a window title, document path or arguments. For repeated apps,
+choose the one to keep. If another list already uses a name, resolve it here
+or cancel and edit that list separately. Browse for a local executable when
+a file is unavailable.
+
+Compare the previous list, reorder or remove entries, then choose **Update
+draft** to replace just this workspace’s list. **Restore previous list** goes
+back to the entries from before capture. **Cancel** leaves all draft settings
+untouched. Capturing, saving and restarting Moon do not start these apps.
+
 Use a full path on a local drive. Each entry must name an executable without
 arguments, up to 259 UTF-16 units. Each workspace can list up to 12 apps and
 the configuration can list up to 64. Executable names must be unique across

@@ -281,9 +281,27 @@ pub fn monitors() -> Result<Vec<Monitor>> {
 }
 
 pub fn process_name(pid: u32) -> Result<String> {
+    query_process_image(pid, |units| {
+        let leaf = units
+            .rsplit(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
+            .next()
+            .unwrap_or_default();
+        let mut name = String::from_utf16_lossy(leaf);
+        name.truncate(moon_core::config::executable_stem(&name).len());
+        name
+    })
+}
+
+/// Resolve only on an explicit Settings capture. Reject malformed names rather
+/// than turning a replacement character into a different executable path.
+pub fn process_image_path(pid: u32) -> Option<String> {
+    query_process_image(pid, String::from_utf16).ok()?.ok()
+}
+
+fn query_process_image<T>(pid: u32, decode: impl Fn(&[u16]) -> T) -> Result<T> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
-        let read_name = |buffer: &mut [u16]| -> Result<String> {
+        let read_name = |buffer: &mut [u16]| -> Result<T> {
             let mut length = buffer.len() as u32;
             QueryFullProcessImageNameW(
                 handle,
@@ -291,13 +309,7 @@ pub fn process_name(pid: u32) -> Result<String> {
                 PWSTR(buffer.as_mut_ptr()),
                 &mut length,
             )?;
-            let leaf = buffer[..length as usize]
-                .rsplit(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
-                .next()
-                .unwrap_or_default();
-            let mut name = String::from_utf16_lossy(leaf);
-            name.truncate(moon_core::config::executable_stem(&name).len());
-            Ok(name)
+            Ok(decode(&buffer[..length as usize]))
         };
         let result = match read_name(&mut [0; MAX_PATH as usize]) {
             Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {

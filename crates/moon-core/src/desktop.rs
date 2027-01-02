@@ -53,6 +53,9 @@ pub struct CatalogWorkspace {
 #[derive(Debug, Serialize)]
 pub struct CatalogWindow {
     pub id: String,
+    /// Position in the committed workspace tree, independent of window handles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tile_index: Option<usize>,
     pub process_id: String,
     pub process_birth: String,
     pub title: String,
@@ -171,6 +174,11 @@ pub fn catalog(
         });
     }
     catalog.truncated |= world.workspaces.len() > catalog.workspaces.len();
+    let tile_indices: BTreeMap<_, _> = world
+        .workspaces
+        .iter()
+        .flat_map(|ws| ws.tree.windows().into_iter().enumerate().map(|(index, id)| (id, index)))
+        .collect();
     let mut bytes = serde_json::to_vec(&catalog).expect("finite committed state").len();
     for (&id, window) in &world.windows {
         let Some(&birth) = births.get(&id) else {
@@ -256,6 +264,7 @@ pub fn catalog(
         }
         let item = CatalogWindow {
             id: id.0.to_string(),
+            tile_index: tile_indices.get(&id).copied(),
             process_id: window.info.process_id.to_string(),
             process_birth: birth.to_string(),
             title: bounded(&window.info.title, &mut catalog.truncated),
@@ -610,6 +619,32 @@ mod tests {
             world = step.world;
         }
     }
+    #[test]
+    fn catalog_reports_tree_order_after_swaps_and_excludes_floating_windows() {
+        let world = action(&fixture(), 2, WindowAction::Float).world;
+        let world = reduce(
+            &world,
+            Event::TileDrop {
+                id: WindowId(1),
+                target: WindowId(3),
+                zone: crate::world::DropZone::Center,
+            },
+        )
+        .unwrap()
+        .world;
+        let view = catalog(
+            &world,
+            &births(&world),
+            "1:1".into(),
+            false,
+            LayoutUndo::default().status(&world, false),
+        );
+        assert_eq!(
+            view.windows.iter().map(|w| w.tile_index).collect::<Vec<_>>(),
+            [Some(1), None, Some(0)]
+        );
+    }
+
     #[test]
     fn catalog_and_undo_distinguish_manual_overrides_from_admission() {
         use crate::world::{ModeChange, WorkspaceChange};

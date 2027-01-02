@@ -295,6 +295,48 @@ fn handle(call: &Call, path: &std::path::Path, custom_config: bool) -> Result<Va
         "shortcuts" | "overview" => {
             ipc_request("query", json!({"query":call.method})).map_err(IpcError::reply)
         }
+        "capture-workspace" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Capture {
+                workspace: String,
+            }
+            let capture: Capture = serde_json::from_value(call.params.clone()).map_err(failure)?;
+            let desktop =
+                ipc_request("query", json!({"query":"desktop"})).map_err(IpcError::reply)?;
+            crate::capture::rows(desktop, &capture.workspace, |target| {
+                use moon_win::{platform, runtime};
+                let (id, pid, birth) = target.numbers().ok()?;
+                let current = || {
+                    platform::process_id(id) == pid
+                        && runtime::process_matches(pid, birth).unwrap_or(false)
+                };
+                if !current() {
+                    return None;
+                }
+                let file = platform::process_image_path(pid)?;
+                (runtime::available_workspace_app(&file) && current()).then_some(file)
+            })
+            .map_err(failure)
+        }
+        "check-captured-apps" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Check {
+                apps: Vec<String>,
+            }
+            let check: Check = serde_json::from_value(call.params.clone()).map_err(failure)?;
+            if check.apps.len() > 12 {
+                return Err(failure("Choose at most 12 apps."));
+            }
+            Ok(json!(
+                check
+                    .apps
+                    .iter()
+                    .map(|app| moon_win::runtime::available_workspace_app(app))
+                    .collect::<Vec<_>>()
+            ))
+        }
         "desktop" => {
             let mut desktop =
                 ipc_request("query", json!({"query":"desktop"})).map_err(IpcError::reply)?;
