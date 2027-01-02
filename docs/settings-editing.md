@@ -143,6 +143,9 @@ placement** to replace it or **Forget placement** to clear it. Neither changes
 the app's usual workspace. You can also use `moon window ID remember-placement`
 and `moon window ID forget-placement`.
 
+If Moon adjusted a split to fit a window's minimum size, it remembers the
+displayed share rather than the underlying unadjusted proportion.
+
 This applies when you open an app independently after Moon starts. Rules and
 configured launch layouts take priority. If the app is already open or its
 neighbour is missing, ambiguous, unavailable or on another workspace, Moon
@@ -164,6 +167,22 @@ In **Options → Swap or split tiles**, **Jump to destination** lists the
 available tiles by workspace. Typing a label updates the preview. Choose
 **Apply layout** to commit it. If the desktop changes, refresh Overview and
 choose again.
+
+### When a window needs more space
+
+A window can refuse a tile because it needs more width or height. After
+three matching size refusals, Moon tries one adjustment. A 720-pixel
+minimum in a pair of 600-pixel tiles leaves 480 pixels for the neighbor.
+Overview shows the resulting sizes. The original split proportions stay
+in the layout. A live drag or a position change alone sets no minimum.
+
+Moon restores the proportions when the app accepts a smaller frame or
+lowers a minimum that Windows could confirm. For an app that does not
+report its minimum, run `moon window ID tile` to retry the original
+split. Use `moon query desktop` for the ID. If the windows cannot fit
+together or the adjusted frame is refused, Moon floats the refusing
+window. Open **Options → Why this window is here** to compare the
+requested tile and the size the app used.
 
 ### Swap and split
 

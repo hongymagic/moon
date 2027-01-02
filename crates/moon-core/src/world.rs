@@ -1,6 +1,8 @@
 //! Single-writer state machine. Every OS effect is described by a Plan.
 mod borrow;
 mod launch;
+mod minimum;
+pub use minimum::SizeConflict;
 mod overlays;
 mod placement;
 use placement::Recall;
@@ -56,6 +58,8 @@ pub struct PlacementReason {
     pub mode_rule: Option<usize>,
     pub workspace_change: Option<WorkspaceChange>,
     pub mode_change: Option<ModeChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_conflict: Option<SizeConflict>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +190,9 @@ pub struct World {
     pub active_monitor: MonitorId,
     #[serde(skip)]
     loan: Option<borrow::Loan>,
+    // A measured minimum belongs to a live window, never a saved split.
+    #[serde(skip)]
+    minimums: BTreeMap<WindowId, Size>,
     pub paused: bool,
     #[serde(default)]
     pub native_fullscreen: Option<(WindowId, MonitorId)>,
@@ -291,6 +298,12 @@ pub enum Event {
     /// Normalized process stem of a failed or expired reservation.
     LaunchFailed(String),
     PlacementRejected(WindowId),
+    SizeRefused {
+        id: WindowId,
+        target: Rect,
+        actual: Size,
+    },
+    MinimumReleased(WindowId),
     TileDrop {
         id: WindowId,
         target: WindowId,
@@ -416,6 +429,7 @@ impl World {
             focused: None,
             active_monitor,
             loan: None,
+            minimums: BTreeMap::new(),
             paused: false,
             native_fullscreen: None,
             fullscreen_presenters: BTreeMap::new(),
@@ -867,7 +881,11 @@ impl World {
         } else {
             area
         };
-        let mut layout: BTreeMap<_, _> = tree.layout(area, gap).into_iter().collect();
+        let mut layout: BTreeMap<_, _> = tree
+            .constrained_layout(area, gap, &self.minimums)
+            .unwrap_or_else(|| tree.layout(area, gap))
+            .into_iter()
+            .collect();
         let outlines = pending.into_iter().filter_map(|id| layout.remove(&id)).collect();
         (layout, outlines)
     }
@@ -1639,7 +1657,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
         }
         // A temporary split may be too small for either app. Try the
         // unmodified layout before changing any permanent tile to a float.
-        Event::PlacementRejected(id)
+        Event::PlacementRejected(id) | Event::SizeRefused { id, .. }
             if next.loan.is_some_and(|loan| {
                 next.windows
                     .get(&id)
@@ -1648,13 +1666,10 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
         {
             next.end_loan();
         }
-        Event::PlacementRejected(id) => {
-            if let Some(window) = next.windows.get_mut(&id)
-                && !window.floating
-            {
-                window.placement.mode_change = Some(ModeChange::PlacementRefused);
-                next.set_floating(id, true);
-            }
+        Event::PlacementRejected(id) => next.float_refused(id, None),
+        Event::SizeRefused { id, target, actual } => next.fit_minimum(id, target, actual),
+        Event::MinimumReleased(id) => {
+            next.minimums.remove(&id);
         }
         Event::Command(command) => next.command(command, &mut effects, None)?,
         Event::TileDrop { id, target, zone } => {
@@ -1782,6 +1797,7 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
         }
     }
     next.reconcile_loan();
+    next.reconcile_minimums(world);
     if edit {
         next.remember_edits(world);
     }

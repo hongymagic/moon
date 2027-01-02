@@ -82,11 +82,31 @@ impl World {
             let rect = w.floating_rect.clamped_within(&self.monitor(monitor)?.work_area);
             RememberedPlacement::Float { size: Size { width: rect.width, height: rect.height } }
         } else {
-            let (other, side, share) =
+            let (other, side, mut share) =
                 self.workspaces[w.workspace.index()].tree.placement_pair(id)?;
             let neighbor = self.placement_key(other)?;
             if !self.can_drop(other) || self.unique_app(&neighbor) != Some(other) {
                 return None;
+            }
+            if !self.minimums.is_empty() {
+                let workspace = &self.workspaces[w.workspace.index()];
+                let monitor = self.monitor(workspace.monitor)?;
+                let (actual, _) = self.planned_tiles(workspace, monitor);
+                let mut unconstrained = self.clone();
+                unconstrained.minimums.clear();
+                let (original, _) = unconstrained.planned_tiles(workspace, monitor);
+                let (rect, sibling) = (*actual.get(&id)?, *actual.get(&other)?);
+                if original.get(&id) != Some(&rect) || original.get(&other) != Some(&sibling) {
+                    let (length, other_length) = match side {
+                        Direction::Left | Direction::Right => (rect.width, sibling.width),
+                        Direction::Up | Direction::Down => (rect.height, sibling.height),
+                    };
+                    let total = i64::from(length) + i64::from(other_length);
+                    if length <= 0 || other_length <= 0 || total <= 0 {
+                        return None;
+                    }
+                    share = f64::from(length) / total as f64;
+                }
             }
             RememberedPlacement::Tile { neighbor, side, share }
         };
@@ -260,6 +280,32 @@ mod tests {
         apply(&mut w, edit(2, WindowAction::ReturnBorrowed));
         assert!(w.placement_candidate(WindowId(2)).is_some());
         assert!(!w.app_placements.contains_key("terminal"));
+    }
+    #[test]
+    fn remembers_the_displayed_share_when_a_minimum_adjusts_the_split() {
+        let mut w = fresh();
+        add(&mut w, 1, "Editor");
+        add(&mut w, 2, "Terminal");
+        let target = rect(&w, 1);
+        apply(
+            &mut w,
+            Event::SizeRefused {
+                id: WindowId(1),
+                target,
+                actual: Size { width: target.width + 100, height: target.height },
+            },
+        );
+        let editor = rect(&w, 1);
+        let terminal = rect(&w, 2);
+        assert!(editor.width > target.width);
+        apply(&mut w, edit(2, WindowAction::RememberPlacement));
+        let RememberedPlacement::Tile { share, .. } = w.app_placements["terminal"] else {
+            panic!("expected a tiled placement")
+        };
+        assert!(
+            (share - f64::from(terminal.width) / f64::from(editor.width + terminal.width)).abs()
+                < 1e-10
+        );
     }
     #[test]
     fn missing_ambiguous_and_unavailable_apps_never_select_an_arbitrary_window() {
