@@ -835,6 +835,11 @@ fn workspace_executable(file: &str, active: &impl Fn() -> bool) -> Option<BSTR> 
     Some(BSTR::from(name))
 }
 
+/// Settings uses the launch-time drive, resolved path and file checks without dispatch.
+pub fn available_workspace_app(file: &str) -> bool {
+    workspace_executable(file, &|| true).is_some()
+}
+
 /// Run on the workspace launch worker. Check the ticket again after apartment
 /// initialization and immediately before dispatch through the desktop shell.
 pub fn open_workspace_app(file: &str, active: impl Fn() -> bool) -> bool {
@@ -851,6 +856,18 @@ mod workspace_launch_tests {
         fs,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn capture_reads_the_current_image_using_the_same_checks_as_explicit_launch() {
+        let pid = std::process::id();
+        let image = crate::platform::process_image_path(pid).unwrap();
+        assert!(available_workspace_app(&image));
+        assert_eq!(
+            moon_core::config::launch_process(&image),
+            crate::platform::process_name(pid).unwrap().to_lowercase()
+        );
+        assert!(!available_workspace_app(&format!("{image} --flag")));
+    }
 
     #[test]
     fn local_executable_resolution_checks_file_kind_and_cancellation_without_dispatch() {

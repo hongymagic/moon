@@ -4,6 +4,8 @@
 mod actions;
 #[cfg(any(windows, test))]
 mod application;
+#[cfg(any(windows, test))]
+mod capture;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(any(windows, test))]

@@ -1759,6 +1759,16 @@ button.window-preview:active:not(:disabled) {
   max-width: none;
   overflow-wrap: anywhere;
 }
+.capture-review {
+  margin-bottom: 14px;
+}
+.capture-review details {
+  padding: 8px 0;
+}
+.launch-problem {
+  grid-column: 2 / -1;
+  overflow-wrap: anywhere;
+}
 .launch-row {
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr) auto;
