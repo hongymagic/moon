@@ -74,6 +74,9 @@ pub struct WindowStatus {
     pub can_drop: bool,
     pub can_pin: bool,
     pub can_stash: bool,
+    pub can_borrow: bool,
+    pub borrowed_on: Option<String>,
+    pub home_rect: Option<Rect>,
     pub pinned: bool,
     pub scratchpad: bool,
     pub scratchpad_shown: bool,
@@ -268,6 +271,13 @@ pub fn catalog(
                 can_drop: !session_suspended && world.can_drop(id),
                 can_pin: !session_suspended && world.can_pin(id),
                 can_stash: !session_suspended && world.can_stash(id),
+                can_borrow: !session_suspended && world.can_borrow(id),
+                borrowed_on: (world.borrowed_window() == Some(id)).then(|| {
+                    world.workspaces[world.displayed_workspace(window).index()].name.clone()
+                }),
+                home_rect: (world.borrowed_window() == Some(id))
+                    .then(|| world.home_rect(id))
+                    .flatten(),
                 pinned: window.pinned,
                 scratchpad: window.scratchpad.is_some(),
                 scratchpad_shown: window.scratchpad.is_some_and(|s| s.shown),
@@ -354,7 +364,7 @@ impl Layout {
             workspaces: world.workspaces.clone(),
             windows: world.windows.iter().map(|(&id, w)| (id, w.into())).collect(),
             active: world.active.clone(),
-            focused: world.focused,
+            focused: world.durable_focus(),
             active_monitor: world.active_monitor,
         }
     }
@@ -560,6 +570,8 @@ impl LayoutUndo {
     fn unavailable(&self, world: &World, session_suspended: bool) -> Option<&'static str> {
         if session_suspended {
             Some("Windows session is suspended")
+        } else if world.borrowed_window().is_some() {
+            Some("Return the borrowed window before changing layout history")
         } else if world.paused {
             Some("Resume Moon before changing the layout")
         } else if world.windows.values().any(|w| w.suspended) {

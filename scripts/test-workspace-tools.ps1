@@ -125,6 +125,36 @@ function Test-WorkspaceTools {
     }
     Record-Pass 'single-window width cap centers the last tile and hides three siblings'
 
+    $beforeLoan = @(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress
+    foreach ($return in @('manual','switch')) {
+        $null = Invoke-Moon window $b borrow-here
+        Wait-WorkspaceLayout
+        $null = Invoke-Moon window $b focus
+        Wait-WorkspaceLayout
+        $catalog = Invoke-Moon query desktop
+        $guest = @($catalog.windows | Where-Object { [long]$_.id -eq $b })
+        $here = @(Invoke-Moon query windows | Where-Object visible)
+        if ($catalog.active_workspace -ne '1' -or $guest.Count -ne 1 -or $guest[0].workspace -ne '2' -or
+            $guest[0].state.borrowed_on -ne '1' -or !$guest[0].state.focused -or
+            $here.Count -ne 2 -or $here.id -notcontains $a -or $here.id -notcontains $b) {
+            throw 'Borrowing a hidden window changed its home or the active workspace.'
+        }
+        if ($return -eq 'manual') {
+            $null = Invoke-Moon window $b return-borrowed
+        } else {
+            $null = Invoke-Moon workspace 2
+            Wait-WorkspaceLayout
+            $homeTiles = @(Invoke-Moon query windows | Where-Object visible)
+            if ($homeTiles.Count -ne 3 -or $homeTiles.id -contains $a) { throw 'Leaving did not return the borrowed tile.' }
+            $null = Invoke-Moon workspace 1
+        }
+        Wait-WorkspaceLayout
+        if ((@(Invoke-Moon query windows | Sort-Object id) | ConvertTo-Json -Depth 8 -Compress) -ne $beforeLoan) {
+            throw 'Returning a borrowed tile changed its neighbors or the original workspace.'
+        }
+    }
+    Record-Pass 'borrowing and focusing a hidden tile preserves its home and both return paths restore all four frames'
+
     $null = Invoke-Moon window $a pin
     Wait-WorkspaceLayout
     $null = Invoke-Moon workspace 2
