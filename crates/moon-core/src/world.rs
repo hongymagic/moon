@@ -1,4 +1,6 @@
 //! Single-writer state machine. Every OS effect is described by a Plan.
+mod borrow;
+pub use borrow::Borrowed;
 mod launch;
 mod overlays;
 
@@ -180,6 +182,8 @@ pub struct World {
     pub focused: Option<WindowId>,
     pub active_monitor: MonitorId,
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borrowed: Option<Borrowed>,
     #[serde(default)]
     pub native_fullscreen: Option<(WindowId, MonitorId)>,
     /// Visible native fullscreen presenters, including monitors without keyboard focus.
@@ -415,6 +419,7 @@ impl World {
             app_workspaces: previous.map(|world| world.app_workspaces.clone()).unwrap_or_default(),
             saved_layouts: previous.map(|world| world.saved_layouts.clone()).unwrap_or_default(),
             reservations: BTreeMap::new(),
+            borrowed: None,
             disconnected_workspaces: previous
                 .map(|world| world.disconnected_workspaces.clone())
                 .unwrap_or_default(),
@@ -438,7 +443,8 @@ impl World {
     }
     /// Logical visibility independent of native minimization and game suspension.
     pub fn window_visible(&self, window: &WindowState) -> bool {
-        window.pinned
+        self.is_borrowed(window.info.id)
+            || window.pinned
             || (window.scratchpad.is_none_or(|s| s.shown)
                 && self.workspace_visible(window.workspace))
     }
@@ -778,8 +784,10 @@ impl World {
                 continue;
             }
             let (layout, _) = self.planned_tiles(workspace, monitor);
-            for (&id, window) in
-                self.windows.iter().filter(|(_, w)| w.workspace == workspace.id && !w.suspended)
+            for (&id, window) in self
+                .windows
+                .iter()
+                .filter(|(_, w)| self.display_workspace(w) == workspace.id && !w.suspended)
             {
                 if self.games.sessions.contains_key(&id) {
                     continue;
@@ -819,6 +827,7 @@ impl World {
         let mut tree = Cow::Borrowed(&workspace.tree);
         let pending = self.project_reservations(workspace.id, &mut tree);
         self.exclude_unavailable(workspace.id, &mut tree);
+        self.add_guest(workspace.id, &mut tree);
         let cap = self.config.single_window_max_width;
         let area = if cap > 0 && tree.len() == 1 {
             area.centered(Size {
@@ -852,13 +861,13 @@ impl World {
                 .is_some_and(|w| self.games.covers(self.workspaces[w.workspace.index()].monitor))
     }
     pub fn can_drop(&self, id: WindowId) -> bool {
-        self.can_manage(id) && !self.windows[&id].floating
+        !self.is_borrowed(id) && self.can_manage(id) && !self.windows[&id].floating
     }
     pub fn can_pin(&self, id: WindowId) -> bool {
-        self.can_manage(id) && self.windows[&id].scratchpad.is_none()
+        !self.is_borrowed(id) && self.can_manage(id) && self.windows[&id].scratchpad.is_none()
     }
     pub fn can_stash(&self, id: WindowId) -> bool {
-        self.can_manage(id) && !self.windows[&id].pinned
+        !self.is_borrowed(id) && self.can_manage(id) && !self.windows[&id].pinned
     }
     fn layout_eligible(&self, window: &WindowState) -> bool {
         !window.app_dialog
@@ -953,11 +962,21 @@ impl World {
         }) {
             return Err("focus is absent or hidden".into());
         }
+        if !self.borrow_is_current() {
+            return Err("Invalid borrowed tile or workspace".into());
+        }
         Ok(())
     }
     fn set_focus(&mut self, id: Option<WindowId>) {
         let id = id.filter(|id| self.windows.get(id).is_some_and(|w| !w.suspended));
         self.focused = id;
+        if let Some(guest) = self.borrowed.filter(|guest| Some(guest.id) == id) {
+            self.active_monitor = self.workspaces[guest.host.index()].monitor;
+            if let Some(w) = self.windows.get_mut(&guest.id) {
+                w.last_focus = self.revision;
+            }
+            return;
+        }
         if let Some(id) = id
             && let Some(window) = self.windows.get_mut(&id)
         {
@@ -1014,6 +1033,9 @@ impl World {
             })
     }
     fn switch_workspace(&mut self, id: WorkspaceId) {
+        if self.borrowed.is_some_and(|guest| guest.host != id) {
+            self.return_borrow();
+        }
         let monitor = self.workspaces[id.index()].monitor;
         self.active.insert(monitor, id);
         self.active_monitor = monitor;
@@ -1158,7 +1180,9 @@ impl World {
         }
         // Tree order for tiles, then stable WindowId order for floats. Recency
         // changes on every focus event, so sorting by it would trap a cycle.
-        let mut order = self.workspaces[workspace.index()].tree.windows();
+        let mut tiles = Cow::Borrowed(&self.workspaces[workspace.index()].tree);
+        self.add_guest(workspace, &mut tiles);
+        let mut order = tiles.windows();
         order.extend(self.windows.iter().filter_map(|(&id, window)| {
             (window.floating
                 && self.window_visible(window)
@@ -1205,15 +1229,22 @@ impl World {
         target: Option<WindowId>,
     ) -> Result<(), String> {
         let focused = target.or(self.focused);
+        if focused.is_some_and(|id| self.is_borrowed(id))
+            && command.layout_label().is_some()
+            && command != Command::Balance
+        {
+            return Err("Return the borrowed tile before editing its layout".into());
+        }
         match command {
             Command::FocusNext | Command::FocusPrevious => {
                 self.cycle_focus(command == Command::FocusPrevious);
             }
             Command::Focus(direction) => {
                 let neighbor = focused.and_then(|id| {
-                    let window = &self.windows[&id];
-                    let mut tree = Cow::Borrowed(&self.workspaces[window.workspace.index()].tree);
-                    self.exclude_unavailable(window.workspace, &mut tree);
+                    let workspace = self.display_workspace(&self.windows[&id]);
+                    let mut tree = Cow::Borrowed(&self.workspaces[workspace.index()].tree);
+                    self.exclude_unavailable(workspace, &mut tree);
+                    self.add_guest(workspace, &mut tree);
                     tree.neighbor(id, direction, &|id| self.windows[&id].last_focus)
                 });
                 if let Some(next) = neighbor {
@@ -1478,6 +1509,15 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
     let mut next = world.clone();
     next.revision = next.revision.saturating_add(1);
     let mut effects = Plan::default();
+    if matches!(
+        &event,
+        Event::ConfigChanged(_)
+            | Event::MonitorsChanged(_)
+            | Event::LaunchWorkspace(_)
+            | Event::Command(Command::Restart | Command::Exit | Command::Restore)
+    ) {
+        next.return_borrow();
+    }
     match event {
         Event::WindowAdded(info) => {
             if next.windows.contains_key(&info.id) {
@@ -1568,7 +1608,9 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             next.games = games;
         }
         Event::PlacementRejected(id) => {
-            if let Some(window) = next.windows.get_mut(&id)
+            if next.is_borrowed(id) {
+                next.return_borrow();
+            } else if let Some(window) = next.windows.get_mut(&id)
                 && !window.floating
             {
                 window.placement.mode_change = Some(ModeChange::PlacementRefused);
@@ -1595,7 +1637,14 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
             {
                 return Err("Show this scratchpad window before changing it".into());
             }
-            if let Some(command) = action.into_command() {
+            if action == WindowAction::Borrow {
+                next.begin_borrow(id)?;
+            } else if action == WindowAction::ReturnBorrowed {
+                if !next.is_borrowed(id) {
+                    return Err("This tile is no longer borrowed".into());
+                }
+                next.return_borrow();
+            } else if let Some(command) = action.into_command() {
                 next.command(command, &mut effects, Some(id))?;
             } else {
                 next.focus_window(id);
@@ -1682,6 +1731,9 @@ pub fn reduce(world: &World, event: Event) -> Result<Transition, String> {
         next.reservations.clear();
     } else {
         next.reservations.retain(|id, _| !next.games.covers(next.workspaces[id.index()].monitor));
+    }
+    if !next.borrow_is_current() {
+        next.return_borrow();
     }
     next.check()?;
     let mut plan = next.plan();

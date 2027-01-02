@@ -3637,6 +3637,110 @@ for (const visual of [
   });
 }
 
+test("Borrow from a hidden workspace and return from the host while preserving draft edits", async ({
+  page,
+}) => {
+  const host = await open(page);
+  await change(page, "Inner gap", "27");
+  const tile = host.desktop.windows[2]!;
+  Object.assign(tile.state, { can_borrow: true });
+  await navigate(page, "Overview");
+  await page.getByRole("button", { name: "Options for Project notes" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("button", { name: "Borrow here" })).toHaveCount(
+    0,
+  );
+  await page.keyboard.press("Escape");
+  const options = page.getByRole("button", {
+    name: "Options for Second project",
+  });
+  await options.click();
+  const borrow = dialog.getByRole("button", { name: "Borrow here" });
+  await expect(borrow).toHaveAccessibleDescription(
+    /temporary room on workspace 1/,
+  );
+  expect((await borrow.boundingBox())!.height).toBeGreaterThanOrEqual(24);
+  const normal = { ...tile.state };
+  const rect = { ...tile.rect };
+  Object.assign(tile.state, {
+    can_borrow: false,
+    can_drop: false,
+    can_pin: false,
+    can_stash: false,
+    borrowed_to: "1",
+    home_rect: rect,
+    focused: true,
+    visible: true,
+  });
+  host.desktop.windows[0]!.state.focused = false;
+  host.desktop.windows[0]!.rect.width = 480;
+  tile.rect = { ...rect, x: 480, width: 480 };
+  await borrow.press("Enter");
+  await expect(options).toBeFocused();
+  const home = page.locator('.workspace-card[data-workspace="2"]');
+  const active = page.locator('.workspace-card[data-workspace="1"]');
+  await expect(home.locator(".borrowed-home .preview-app")).toHaveText(
+    "Borrowed",
+  );
+  await expect(home).toContainText("Borrowed on 1");
+  await expect(
+    home.getByRole("button", { name: "Move Second project" }),
+  ).toBeDisabled();
+  await expect(active.locator(".window-preview")).toHaveCount(3);
+  await expect(
+    page.locator('.window-preview[data-window-id="9007199254740995"]'),
+  ).toHaveCount(1);
+  await expect(
+    active.getByRole("button", { name: "Return to 2" }),
+  ).toHaveAccessibleDescription(/Second project/);
+  await page.getByRole("button", { name: "Jump", exact: true }).click();
+  const label = await home
+    .getByRole("button", { name: /Activate Second project/ })
+    .locator(".jump-key")
+    .textContent();
+  await expect(home.locator(".borrowed-home .jump-key")).toHaveText(label!);
+  await expect(active.locator(".window-preview .jump-key")).toHaveCount(2);
+  await page.keyboard.press("Escape");
+  await page.screenshot({
+    path: "../../target/settings-polish/borrowed.png",
+    animations: "disabled",
+  });
+  await options.click();
+  await expect(dialog.getByRole("button", { name: "Move window" })).toHaveCount(
+    0,
+  );
+  await expect(
+    dialog.getByRole("button", { name: "Return to 2" }),
+  ).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await home.getByRole("button", { name: "Activate Second project" }).click();
+  await expect
+    .poll(() => host.calls.filter((c) => c.method === "window-action").length)
+    .toBe(2);
+  tile.state = normal;
+  tile.rect = rect;
+  host.desktop.windows[0]!.rect.width = 960;
+  await active.getByRole("button", { name: "Return to 2" }).click();
+  await expect(home.locator(".borrowed-home")).toHaveCount(0);
+  const calls = host.calls.filter((c) => c.method === "window-action");
+  expect(calls.map((c) => c.params.action)).toEqual([
+    { type: "borrow" },
+    { type: "focus" },
+    { type: "return-borrowed" },
+  ]);
+  for (const call of calls)
+    expect(call.params.target).toEqual({
+      id: tile.id,
+      process_id: tile.process_id,
+      process_birth: tile.process_birth,
+    });
+  await navigate(page, "General");
+  await expect(
+    page.getByRole("spinbutton", { name: "Inner gap", exact: true }),
+  ).toHaveValue("27");
+  expect(saveCalls(host)).toHaveLength(0);
+});
+
 test("Pinning, scratchpad and release use guarded window actions while preserving drafts", async ({
   page,
 }) => {

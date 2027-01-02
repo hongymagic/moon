@@ -64,6 +64,22 @@ mod tests {
             assert!(request("tile-drop", &params).is_err());
         }
     }
+
+    #[test]
+    fn borrow_checks_the_complete_window_request() {
+        for action in [json!({"type":"borrow"}), json!({"type":"return-borrowed"})] {
+            let mut params = json!({"generation":"7:42","revision":"3",
+                "target":{"id":"9007199254740993","process_id":"2","process_birth":"134391580679147115"},
+                "action":action});
+            let parsed = request("window-action", &params).unwrap();
+            assert_eq!(parsed["method"], "window");
+            assert_eq!(parsed["target"], params["target"]);
+            assert_eq!(parsed["action"], action);
+            params["action"]["commands"] = json!(["exit"]);
+            assert!(request("window-action", &params).is_err());
+        }
+    }
+
     #[test]
     fn host_cannot_override_the_protocol_or_inject_commands() {
         for params in [

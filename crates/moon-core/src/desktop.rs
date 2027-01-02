@@ -72,6 +72,11 @@ pub struct CatalogWindow {
 #[derive(Debug, Serialize)]
 pub struct WindowStatus {
     pub can_drop: bool,
+    pub can_borrow: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub borrowed_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_rect: Option<Rect>,
     pub can_pin: bool,
     pub can_stash: bool,
     pub pinned: bool,
@@ -184,6 +189,7 @@ pub fn catalog(
         let workspace = &world.workspaces[window.workspace.index()];
         let monitor = world.monitor(workspace.monitor).expect("validated workspace monitor");
         let placement = placements.get(&id);
+        let guest = world.borrowed.filter(|b| b.id == id);
         let rect = placement.map(|p| p.rect).unwrap_or_else(|| {
             if window.fullscreen {
                 monitor.bounds
@@ -270,6 +276,9 @@ pub fn catalog(
             rect,
             state: WindowStatus {
                 can_drop: !session_suspended && world.can_drop(id),
+                can_borrow: !session_suspended && world.can_borrow(id),
+                borrowed_to: guest.map(|g| world.workspaces[g.host.index()].name.clone()),
+                home_rect: guest.and_then(|g| world.home_tile(g.id)),
                 can_pin: !session_suspended && world.can_pin(id),
                 can_stash: !session_suspended && world.can_stash(id),
                 pinned: window.pinned,
@@ -414,6 +423,7 @@ struct HistoryContext {
     monitors: Vec<crate::world::Monitor>,
     identities: BTreeMap<WindowId, (u32, bool, bool)>,
     native_fullscreen: Option<(WindowId, MonitorId)>,
+    borrowed: Option<crate::world::Borrowed>,
     fullscreen_presenters: BTreeMap<MonitorId, WindowId>,
     game_sessions: BTreeMap<WindowId, crate::gaming::Game>,
 }
@@ -501,6 +511,7 @@ impl LayoutUndo {
                 .map(|(&id, w)| (id, (w.info.process_id, w.suspended, w.app_dialog)))
                 .collect(),
             native_fullscreen: before.native_fullscreen,
+            borrowed: before.borrowed,
             fullscreen_presenters: before.fullscreen_presenters.clone(),
             game_sessions: before.games.sessions.clone(),
         });
@@ -547,6 +558,7 @@ impl LayoutUndo {
             saved.config == world.config
                 && saved.monitors == world.monitors
                 && saved.native_fullscreen == world.native_fullscreen
+                && saved.borrowed == world.borrowed
                 && saved.fullscreen_presenters == world.fullscreen_presenters
                 && saved.game_sessions == world.games.sessions
                 && saved.identities.len() == world.windows.len()
@@ -703,6 +715,40 @@ mod tests {
     }
     fn births(world: &World) -> BTreeMap<WindowId, u64> {
         world.windows.keys().map(|&id| (id, 134391580679147114 + id.0)).collect()
+    }
+
+    #[test]
+    fn borrow_transitions_clear_history_and_edits_preserve_the_guest() {
+        let initial = action(
+            &fixture(),
+            3,
+            WindowAction::MoveToWorkspace { workspace: "4".into(), follow: false },
+        )
+        .world;
+        let edited = action(&initial, 1, WindowAction::Float).world;
+        let mut history = LayoutUndo::default();
+        assert!(history.record(&initial, &edited, "Float window"));
+
+        let borrowed = action(&edited, 3, WindowAction::Borrow).world;
+        assert!(history.step(&borrowed, HistoryStep::Undo).is_err());
+        history.reconcile(&borrowed);
+        assert!(history.is_empty());
+
+        let tiled = action(&borrowed, 1, WindowAction::Tile).world;
+        assert!(history.record(&borrowed, &tiled, "Tile window"));
+        let undone = history.step(&tiled, HistoryStep::Undo).unwrap().world;
+        assert_eq!(undone.borrowed, borrowed.borrowed);
+        assert_eq!(Layout::capture(&undone), Layout::capture(&borrowed));
+        history.committed(HistoryStep::Undo);
+        let redone = history.step(&undone, HistoryStep::Redo).unwrap().world;
+        assert_eq!(redone.borrowed, borrowed.borrowed);
+        assert_eq!(Layout::capture(&redone), Layout::capture(&tiled));
+        history.committed(HistoryStep::Redo);
+
+        let returned = action(&redone, 3, WindowAction::ReturnBorrowed).world;
+        assert!(history.step(&returned, HistoryStep::Undo).is_err());
+        history.reconcile(&returned);
+        assert!(history.is_empty());
     }
 
     #[test]

@@ -197,6 +197,7 @@ impl Journal {
         saved.config.remove_retired_workspace_commands();
         saved.config.validate().map_err(anyhow::Error::msg)?;
         saved.check().map_err(anyhow::Error::msg)?;
+        saved.return_borrow();
         Ok(saved)
     }
 
@@ -921,6 +922,27 @@ mod tests {
         assert_eq!(plan.placements, live.plan().placements);
         assert!(plan.placements.iter().any(|p| p.visible && p.floating));
         assert_eq!(plan.placements.iter().filter(|p| !p.visible).count(), 3);
+
+        // A checkpoint can be taken while a borrowed window is visible.
+        // Restart must close the temporary split without rewriting either tree.
+        let guest = world::reduce(
+            &live,
+            Event::WindowAction {
+                id: WindowId(2),
+                action: moon_core::command::WindowAction::Borrow,
+            },
+        )
+        .unwrap()
+        .world;
+        assert!(guest.borrowed.is_some());
+        checkpoint.world = serde_json::to_value(&guest).unwrap();
+        let returned = checkpoint.restart_world().unwrap();
+        assert!(returned.borrowed.is_none());
+        returned.check().unwrap();
+        assert_eq!(returned.plan(), live.plan());
+        // App history is persisted independently of this journal.
+        assert_eq!(guest.app_workspaces, live.app_workspaces);
+        assert_eq!(returned.app_workspaces, restored.app_workspaces);
     }
 
     #[test]
